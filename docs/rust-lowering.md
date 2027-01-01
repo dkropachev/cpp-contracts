@@ -1,8 +1,65 @@
 # Preservation through optimized Rust MIR
 
-Run Rust MIR lowering preservation via `cargo contracts verify --suite preservation`
-and `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-exec`
-in the pinned proof image for capture, negative controls, and dual-kernel replay.
+## Checking an ordinary library build
+
+Run this command in the pinned proof image with the matching compiler wrapper.
+
+```sh
+contracts --root "$repo" --output "$out" exec rust \
+  --manifest-path "$repo/Cargo.toml" --package "$package" \
+  --profiles rust-dev,rust-release --json
+```
+
+The command resolves each declared Cargo profile, adds its cfgs, rustflags
+and features, and checks the extracted target triple. It reads the typed
+source and both MIR graphs during the same codegen run. The profile digest
+in the kernel input covers the build configuration, compiler evidence,
+claims and artifact hashes, including profiles with no semantic claims.
+
+When a matrix receipt carries semantic claims, `contracts scorecard`
+rebuilds that package from the root Cargo manifest and reruns both kernels.
+The comparison checks every definition's source and signature, extracted
+lowering, compiler settings, LLVM partition digest, symbol, object digest
+and instructions. It uses paths relative to the private Cargo target
+directory. Each build separately seals its full extraction and archive
+hashes because rustc's provider hashes and archive metadata can vary
+between builds. Direct proofs admit no call or drop edges.
+
+Each entry in `profiles[].source_to_optimized` identifies a directly emitted
+monomorphic Rust definition by its compiler identity, source digest, symbol
+and codegen units. The current adapter accepts safe, single-block integer
+AND, OR and XOR operations on two same-width arguments. It independently
+follows source parameter bindings and MIR local copies, moves, storage ends
+and return assignments. These operators act independently at each bit
+position. Each kernel checks equality for arbitrary Boolean input bits at
+each stage and for the composition from source to optimized MIR.
+
+For unoptimized 64-bit instances with one codegen unit and LTO off, the
+adapter also reads the compiler's LLVM partitions and the corresponding
+ELF function from the rlib. It checks the partition inventory, signature,
+layout and instruction semantics. The `llvm`, `object` and `source_object`
+theorems compare optimized MIR with LLVM, LLVM with the symbolic x86-64
+return value, and source with that return value. Each theorem is bound to
+the exact evidence. The CPU model assumes the baseline Linux x86-64 ABI.
+A missing direct emission, an unsupported form or a missing stage supplies
+no proof for that stage. A reported correspondence must replay in both
+kernels. The live negative control takes a fresh receipt in
+`CONTRACTS_RUST_M2_REPORT` and runs with the following command.
+
+```sh
+cargo test --release --locked --manifest-path rust/Cargo.toml \
+  -p contracts-cli --lib changes_to_optimized_mir -- --ignored
+```
+
+The certificate covers the observed stages. Linking, inlining into other
+callers, runtime bindings and loaded code identity remain separate
+obligations. The scorecard retains every end-to-end obligation. Evaluation
+with `--eval-only` emits no semantic claims.
+
+## Broader preservation model
+
+The following sections describe the requirements for extending the adapter
+beyond its current direct integer operations.
 
 ## Endpoints and composition
 

@@ -25,12 +25,30 @@ pub mod verify_cmd;
 pub mod verify_macros_cmd;
 
 use clap::Parser;
-use contracts_schema::ExitCode;
+use contracts_schema::{discover_config, load_config, ContractsConfig, ExitCode, SchemaError};
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{Cli, Commands};
+
+fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsConfig>, String> {
+    let contracts_root = resolve_contracts_root(cli, root);
+    if let Some(ref explicit) = cli.config {
+        let cfg = load_config(explicit)
+            .map_err(|e| format!("failed to load config `{}`: {e}", explicit.display()))?;
+        return Ok(Some(cfg));
+    }
+    match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
+        Ok(path) => {
+            let cfg = load_config(&path)
+                .map_err(|e| format!("failed to load config `{}`: {e}", path.display()))?;
+            Ok(Some(cfg))
+        }
+        Err(SchemaError::ConfigNotFound { .. }) => Ok(None),
+        Err(e) => Err(format!("config discovery failed: {e}")),
+    }
+}
 
 /// Execute the `contracts` CLI with arbitrary `argv` and custom stdout/stderr sinks.
 pub fn run_with_io<I, T, W1, W2>(args: I, out: &mut W1, err: &mut W2) -> ExitCode

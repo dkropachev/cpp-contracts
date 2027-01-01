@@ -10,8 +10,7 @@ use contracts_gate::{
     render_scorecard_markdown, render_scorecard_table, VerificationScorecard,
 };
 use contracts_schema::{
-    atomic_write_text, discover_config, load_config, read_regular_to_string, ContractsConfig,
-    ExitCode, ProjectLanguage, SchemaError,
+    atomic_write_text, read_regular_to_string, ContractsConfig, ExitCode, ProjectLanguage,
 };
 use contracts_sidecar::{
     scanner::scan_files, summarize_spec_richness, ScanOptions, SpecRichnessSummary,
@@ -22,25 +21,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::cli::{Cli, OutputFormat, ScorecardArgs};
-use crate::{resolve_contracts_root, resolve_root};
-
-fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsConfig>, String> {
-    let contracts_root = resolve_contracts_root(cli, root);
-    if let Some(ref explicit) = cli.config {
-        let cfg = load_config(explicit)
-            .map_err(|e| format!("failed to load config `{}`: {e}", explicit.display()))?;
-        return Ok(Some(cfg));
-    }
-    match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
-        Ok(path) => {
-            let cfg = load_config(&path)
-                .map_err(|e| format!("failed to load config `{}`: {e}", path.display()))?;
-            Ok(Some(cfg))
-        }
-        Err(SchemaError::ConfigNotFound { .. }) => Ok(None),
-        Err(e) => Err(format!("config discovery failed: {e}")),
-    }
-}
+use crate::{resolve_root, try_load_optional_config};
 
 fn scan_repo_spec_richness(
     root: &Path,
@@ -218,7 +199,7 @@ pub fn run<W1: Write, W2: Write>(
             _ => &[],
         };
         for item in receipts {
-            if let Err(e) = crate::exec_cmd::validate_rust_accounting(item) {
+            if let Err(e) = crate::exec_cmd::check_rust_matrix_entry(cli, item) {
                 let _ = writeln!(err, "contracts scorecard: invalid artifact accounting: {e}");
                 return ExitCode::ToolOrIntegrityError;
             }

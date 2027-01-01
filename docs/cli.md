@@ -641,7 +641,7 @@ contracts exec ebpf   --object <PATH> [--program <SECTION>] [--allowed-helper <I
 | `exec pilot` | Declarative 4-stage axiom-clean pilot execution from `[exec.pilots.<name>]` in `contracts.toml`, emitting a sealed `PilotEvidenceReceipt`. |
 | `exec verify` | Re-verifies a sealed `PilotEvidenceReceipt` against live on-disk inputs across all **10 invalidation axes** (header, sidecar, harness, models, profile, compiler/flags, LLVM IR, ELF64 object, kernel digests, receipt seal). |
 | `exec matrix` | Evaluates the 5-stage executable coverage matrix (with optional clean-vs-incremental equivalence) and replays `ExecutableMatrix.antt` across both kernels (or schema-only with `--eval-only`). |
-| `exec rust` | Generic Rust M2 executable assurance across `rust-dev` and `rust-release` (LLVM IR, ELF64, x86-64, `#341` accounting, and optional dual-kernel AnTT certificate replay). |
+| `exec rust` | Rust M2 artifact accounting and [per-function lowering proofs](rust-lowering.md) for supported integer operations. Per-profile claims bind the compiler settings, source, MIR and observed artifacts. All end-to-end obligations stay open pending linked code validation. |
 | `exec ebpf` | Standalone fail-closed eBPF ELF64 (`EM_BPF = 247`) verifier checking bounded packet/context/stack accesses, bounded forward CFG / loop termination, deny-by-default BPF helper allowlists (`--allowed-helper`), and safe `EXIT` reachability, emitting a sealed `EbpfVerificationWitness`. |
 
 ---

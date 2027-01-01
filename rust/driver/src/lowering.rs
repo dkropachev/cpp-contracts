@@ -69,6 +69,16 @@ fn settings(tcx: TyCtxt<'_>) -> Json {
     Json::obj(vec![
         ("mir_opt_level", num(tcx.sess.mir_opt_level())),
         (
+            "cpu",
+            Json::Str(
+                opts.cg
+                    .target_cpu
+                    .clone()
+                    .unwrap_or_else(|| tcx.sess.target.cpu.to_string()),
+            ),
+        ),
+        ("features", Json::Str(opts.cg.target_feature.clone())),
+        (
             "mir_enable_passes",
             Json::Arr(
                 z.mir_enable_passes

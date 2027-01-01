@@ -7217,8 +7217,6 @@ fn extract_function<'tcx>(
     let exits = env::var("CPP_CONTRACTS_RUST_EXIT_ROOTS")
         .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
 
-    let preserve = env::var("CPP_CONTRACTS_RUST_PRESERVATION_ROOTS")
-        .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
     let is_generic = has_type_or_const_generics(tcx, def_id);
     let is_async = tcx.asyncness(def_id).is_async();
 
@@ -7227,6 +7225,30 @@ fn extract_function<'tcx>(
     let arg_idents = tcx.fn_arg_idents(def_id);
 
     let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
+    // Discover candidates from the compiler's types, including the byte
+    // buffer projections used by the preservation extractor.
+    let byte_slice = |ty: Ty<'tcx>, mutable: bool| {
+        matches!(ty.kind(), TyKind::Ref(_, inner, mode)
+            if mode.is_mut() == mutable && matches!(inner.kind(), TyKind::Slice(elem) if *elem == tcx.types.u8))
+    };
+    let byte_cursor = |ty: Ty<'tcx>| {
+        matches!(ty.kind(), TyKind::Ref(_, inner, mode)
+            if mode.is_mut() && matches!(inner.kind(), TyKind::Tuple(fields)
+                if fields.len() == 2 && byte_slice(fields[0], true) && fields[1] == tcx.types.usize))
+    };
+    // Unsupported bodies and absent instances remain in the inventory.
+    let preserve = env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some()
+        && !is_generic
+        && !is_async
+        && !is_unsafe
+        && (sig
+            .inputs_and_output
+            .iter()
+            .all(|ty| matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)))
+            || sig
+                .inputs()
+                .first()
+                .is_some_and(|ty| byte_cursor(*ty) || byte_slice(*ty, false)));
     let generic_record = is_generic && generic_record_input(tcx, &body);
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
@@ -7253,43 +7275,42 @@ fn extract_function<'tcx>(
         if (!is_generic || generic_record) && !name.is_empty() {
             let mut observations = None;
             let shape = match ty.kind() {
-                _ if preserve && idx == 0 && ty.to_string() == "&mut (&mut [u8], usize)" => {
-                    Some(Projection {
-                        shared: false,
-                        record: true,
-                        variants: vec![],
-                        fields: vec![
-                            (format!("{name}.cap"), tcx.types.usize),
-                            (format!("{name}.len"), tcx.types.usize),
-                            (format!("{name}.byte"), tcx.types.u8),
-                        ],
-                        field_slots: vec![Some(0), Some(1), Some(2)],
-                        nested_fields: HashMap::new(),
-                        tagged_fields: HashMap::new(),
-                        slice_len_slots: HashMap::new(),
-                        vec_len_slots: HashMap::new(),
-                        field_variants: HashMap::new(),
-                    })
-                }
-                _ if preserve && idx == 0 && ty.to_string() == "&[u8]" => {
-                    Some(Projection {
-                        shared: true,
-                        record: true,
-                        variants: vec![],
-                        fields: vec![
-                            (format!("{name}.len"), tcx.types.usize),
-                            (format!("{name}.byte"), tcx.types.u8),
-                        ],
-                        field_slots: vec![Some(0), Some(1)],
-                        nested_fields: HashMap::new(),
-                        tagged_fields: HashMap::new(),
-                        slice_len_slots: HashMap::new(),
-                        vec_len_slots: HashMap::new(),
-                        field_variants: HashMap::new(),
-                    })
-                }
-                TyKind::Ref(_, inner, mode) if !mode.is_mut() && matches!(inner.kind(),
-                    TyKind::Slice(element) if *element == tcx.types.u8) => {
+                _ if preserve && idx == 0 && byte_cursor(*ty) => Some(Projection {
+                    shared: false,
+                    record: true,
+                    variants: vec![],
+                    fields: vec![
+                        (format!("{name}.cap"), tcx.types.usize),
+                        (format!("{name}.len"), tcx.types.usize),
+                        (format!("{name}.byte"), tcx.types.u8),
+                    ],
+                    field_slots: vec![Some(0), Some(1), Some(2)],
+                    nested_fields: HashMap::new(),
+                    tagged_fields: HashMap::new(),
+                    slice_len_slots: HashMap::new(),
+                    vec_len_slots: HashMap::new(),
+                    field_variants: HashMap::new(),
+                }),
+                _ if preserve && idx == 0 && byte_slice(*ty, false) => Some(Projection {
+                    shared: true,
+                    record: true,
+                    variants: vec![],
+                    fields: vec![
+                        (format!("{name}.len"), tcx.types.usize),
+                        (format!("{name}.byte"), tcx.types.u8),
+                    ],
+                    field_slots: vec![Some(0), Some(1)],
+                    nested_fields: HashMap::new(),
+                    tagged_fields: HashMap::new(),
+                    slice_len_slots: HashMap::new(),
+                    vec_len_slots: HashMap::new(),
+                    field_variants: HashMap::new(),
+                }),
+                TyKind::Ref(_, inner, mode)
+                    if !mode.is_mut()
+                        && matches!(inner.kind(),
+                    TyKind::Slice(element) if *element == tcx.types.u8) =>
+                {
                     let offsets = slice_offsets(tcx, &body);
                     let mut fields = vec![(format!("{name}.len"), tcx.types.usize)];
                     fields.extend(offsets.iter().map(|i| (format!("{name}[{i}]"), tcx.types.u8)));

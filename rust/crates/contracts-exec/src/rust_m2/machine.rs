@@ -652,6 +652,10 @@ fn translate_xexpr(
                     lhs: Box::new(a),
                     rhs: Box::new(b),
                 }),
+                "or" => Ok(PreservationExpr::UnionBits {
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                }),
                 "xor" => Ok(PreservationExpr::XorBits {
                     lhs: Box::new(a),
                     rhs: Box::new(b),
