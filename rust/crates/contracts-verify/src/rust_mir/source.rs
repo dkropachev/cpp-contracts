@@ -703,17 +703,12 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 
     // WS-2: Fail-closed inter-procedural exits(unwind) propagation before closure promotion.
     if target_filter.is_none() {
-        let dep_names: std::collections::BTreeSet<String> = if is_dep_crate {
-            report
-                .extraction
-                .functions
-                .iter()
-                .map(|f| f.qualified_name.clone())
-                .collect()
+        let dep_ids: std::collections::BTreeSet<String> = if is_dep_crate {
+            report.units.iter().map(|unit| unit.id.clone()).collect()
         } else {
             std::collections::BTreeSet::new()
         };
-        crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_names);
+        crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_ids);
         crate::rust_mir::closure::verify_iterator_error_progress(&mut verdicts, &[report]);
         // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
         // (promotes pure acyclic caller chains from Conditional to Proved).

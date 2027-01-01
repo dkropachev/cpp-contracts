@@ -184,7 +184,7 @@ fn is_unwind_verdict(v: &TargetVerdict) -> bool {
 /// `exits(unwind)` callee (local, workspace-sibling, or `--verify-dep`) or a panicking
 /// local `Drop::drop` fails closed as `ProofStatus::Violated`.
 ///
-/// Dependency functions in `dep_qualified_names` carry no user-declared panic-freedom
+/// Dependency functions in `dependency_target_ids` carry no user-declared panic-freedom
 /// claim: if a dep function calls an `exits(unwind)` dep function, it is downgraded to
 /// `mir-exits-unwind-cleanup-only` (`Conditional`) so its unwind propagates to workspace
 /// callers without spuriously marking the upstream dependency crate `Violated`.
@@ -193,7 +193,7 @@ fn is_unwind_verdict(v: &TargetVerdict) -> bool {
 pub fn propagate_unwind_exits(
     verdicts: &mut [TargetVerdict],
     extractions: &[&RustExtractionReport],
-    dep_qualified_names: &BTreeSet<String>,
+    dependency_target_ids: &BTreeSet<String>,
 ) -> usize {
     let mut unwind_set = BTreeSet::new();
     let mut graph = Graph::new();
@@ -202,11 +202,11 @@ pub fn propagate_unwind_exits(
             if !raw.mir_safety.is_object() {
                 continue;
             }
-            let mut info = FunctionClosureInfo {
-                is_acyclic: true,
-                ..Default::default()
-            };
-            collect_closure_info(&raw.mir_safety, &mut info);
+            // This is a conservative rejection pass. If displays collide,
+            // keep every possible unwind edge. Only a compiler target ID
+            // can exempt a dependency from a workspace panic-free claim.
+            let info = graph.entry(&raw.qualified_name).or_default();
+            collect_closure_info(&raw.mir_safety, info);
             // A failed panic-free contract has no unwind boundary. Preserve
             // the explicit external risk when analyzing its callers anyway.
             super::structural::visit_mir_summaries(&raw.mir_safety, &mut |body| {
@@ -217,10 +217,8 @@ pub fn propagate_unwind_exits(
                     unwind_set.insert(raw.qualified_name.clone());
                 }
             });
-            graph.insert(&raw.qualified_name, info);
         }
     }
-
 
     let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, v) in verdicts.iter().enumerate() {
@@ -256,7 +254,6 @@ pub fn propagate_unwind_exits(
             let Some(indices) = verdict_indices.get(&caller) else {
                 continue;
             };
-            let is_dep = dep_qualified_names.contains(&caller);
             for &idx in indices {
                 let v = &mut verdicts[idx];
                 if !matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
@@ -264,7 +261,7 @@ pub fn propagate_unwind_exits(
                 {
                     continue;
                 }
-                if is_dep {
+                if dependency_target_ids.contains(&v.target_id) {
                     v.proof_status = ProofStatus::Conditional;
                     v.active_boundaries.push(crate::model::ActiveBoundary {
                         boundary_id: UNWIND_BOUNDARY_ID.to_string(),
@@ -1557,7 +1554,7 @@ mod tests {
             ),
         ];
 
-        let deps = BTreeSet::from(["dep::wrapper".to_string(), "dep::panics".to_string()]);
+        let deps = BTreeSet::from([verdicts[5].target_id.clone(), verdicts[6].target_id.clone()]);
         let violated = propagate_unwind_exits(&mut verdicts, &[&rep_ws, &rep_dep], &deps);
         assert_eq!(violated, 3);
         assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
