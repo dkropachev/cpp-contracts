@@ -145,6 +145,22 @@ impl Response {
     ) -> Result<Value, ScalarError> {
         let binding =
             canonical_json_sha256(&(self, digest, kernel, steps)).map_err(|err| err.to_string())?;
+        let receipt = Self::check_kernel(&binding, &["segment", "bound", "response"])?;
+        Ok(json!({"binding":binding,"services":self,"steps":steps,"kernel":receipt}))
+    }
+
+    pub(super) fn refute(
+        &self,
+        digest: &str,
+        conditions: &[VcResult],
+    ) -> Result<Value, ScalarError> {
+        let binding =
+            canonical_json_sha256(&(self, digest, conditions)).map_err(|err| err.to_string())?;
+        let receipt = Self::check_kernel(&binding, &["stalled"])?;
+        Ok(json!({"binding":binding,"services":self,"cycle":"idle","kernel":receipt}))
+    }
+
+    fn check_kernel(binding: &str, theorems: &[&str]) -> Result<Value, ScalarError> {
         let mut project = AnTTProjectInput::new("progress");
         let source = format!(
             "-- Checked transition binding SHA-256: {binding}\n{}",
@@ -152,7 +168,7 @@ impl Response {
         );
         let digest = contracts_schema::sha256_bytes(source.as_bytes());
         project.add_file("src/Lib.antt", source);
-        for theorem in ["segment", "bound", "response"] {
+        for theorem in theorems {
             project.show_theorem(format!("progress.{theorem}"));
         }
         let receipt = AnTTRunner::discover()
@@ -166,6 +182,6 @@ impl Response {
         {
             return Err("response theorem mismatch".to_string().into());
         }
-        Ok(json!({"binding":binding,"services":self,"steps":steps,"kernel":receipt}))
+        Ok(json!(receipt))
     }
 }

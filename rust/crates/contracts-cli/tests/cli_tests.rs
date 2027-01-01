@@ -2222,6 +2222,11 @@ fn replay_requires_the_same_profile_scope_and_complete_inventory() {
     fs::write(&receipt, &report).unwrap();
     let replay = ["--all-profiles", "--replay", receipt.to_str().unwrap()];
     assert_eq!(check(&replay).0, ExitCode::Pass);
+    let mut table_replay = replay.to_vec();
+    table_replay.extend(["--format", "table"]);
+    let (code, table, err) = check(&table_replay);
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    assert!(table.contains("retain    cpp23-dev"));
     assert_eq!(check(&replay[1..]).0, ExitCode::ToolOrIntegrityError);
     fs::write(&receipt, report.replacen('{', r#"{"stage":"Validate","#, 1)).unwrap();
     assert_eq!(check(&replay).0, ExitCode::ToolOrIntegrityError);

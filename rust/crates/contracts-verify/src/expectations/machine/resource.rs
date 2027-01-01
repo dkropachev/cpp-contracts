@@ -7,6 +7,7 @@ mod proof;
 use super::*;
 use contracts_frontend_cpp::transitions::effects::{Effect, Program};
 use execute::State as ResourceState;
+pub(crate) use proof::Campaign;
 use serde::{Deserialize, Serialize};
 
 const MAX: i128 = u64::MAX as i128;

@@ -1,6 +1,6 @@
 //! Only a checked baseline authorizes a fresh source mutation proof.
 use super::*;
-use machine::resource::Model;
+use machine::resource::{Campaign, Model};
 use mutations::{Edit, Outcome, OPERATOR_VERSION};
 use sources::Record;
 
@@ -34,8 +34,11 @@ impl Record {
         self.check_baseline(profile, flags)?;
         let mut receipt = self.evidence(binding).map_err(ScalarError::Unsupported)?;
         let model = Model::load(root, inputs, e, binding)?;
+        let mut pool = Campaign::default();
         let baseline = match &model {
-            Some(m) => m.verify(self, e, None).map(|(_, receipt)| receipt),
+            Some(m) => m
+                .verify(self, e, None, &mut pool)
+                .map(|(_, receipt)| receipt),
             None => self.receiver_proof(e),
         };
         let mut safety = match baseline {
@@ -91,7 +94,7 @@ impl Record {
                     e,
                     method,
                     &edit,
-                    model.as_ref(),
+                    model.as_ref().map(|m| (m, &mut pool)),
                     &mut observation,
                     (compile, passed),
                 )?;
@@ -104,7 +107,10 @@ impl Record {
         }
         assessment.skipped = observations.is_empty() || !skipped.is_empty();
         assessment.receipt["operator_version"] = json!(OPERATOR_VERSION);
-        assessment.receipt["mutations"] = json!(observations);
+        if let Some(receipt) = pool.finish(&observations)? {
+            assessment.receipt["mutation_proof"] = receipt;
+        }
+        assessment.receipt["mutations"] = Value::Array(observations);
         assessment.receipt["skipped"] = json!(skipped);
         Ok(assessment)
     }
@@ -114,7 +120,7 @@ impl Record {
         e: &Expectation,
         method: &Method,
         edit: &Edit,
-        model: Option<&Model>,
+        model: Option<(&Model, &mut Campaign)>,
         observation: &mut Value,
         (compile, passed): (bool, bool),
     ) -> Result<(Outcome, String), ScalarError> {
@@ -146,13 +152,14 @@ impl Record {
             ));
         }
         let result = match model {
-            Some(m) => m
-                .verify(self, e, Some((method, edit)))
-                .and_then(|(outcome, evidence)| {
-                    outcome
-                        .map(|o| (o, evidence))
-                        .ok_or_else(|| ScalarError::Invalid("missing resource outcome".into()))
-                }),
+            Some((m, pool)) => {
+                m.verify(self, e, Some((method, edit)), pool)
+                    .and_then(|(outcome, evidence)| {
+                        outcome
+                            .map(|o| (o, evidence))
+                            .ok_or_else(|| ScalarError::Invalid("missing resource outcome".into()))
+                    })
+            }
             None => self.receiver_mutant(e, method, edit),
         };
         match result {
