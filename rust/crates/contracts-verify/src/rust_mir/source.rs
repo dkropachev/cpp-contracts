@@ -668,6 +668,10 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
             .collect::<Result<Vec<_>, _>>()?
     };
 
+    // A target filter limits verdicts, but the complete crate's callee
+    // preconditions are still present in this compiler extraction.
+    crate::rust_mir::closure::verify_call_site_preconditions(&mut verdicts, &[report]);
+
     // WS-2: Fail-closed inter-procedural exits(unwind) propagation before closure promotion.
     if target_filter.is_none() {
         let dep_names: std::collections::BTreeSet<String> = if is_dep_crate {
@@ -681,7 +685,6 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
             std::collections::BTreeSet::new()
         };
         crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_names);
-        crate::rust_mir::closure::verify_call_site_preconditions(&mut verdicts, &[report]);
         crate::rust_mir::closure::verify_iterator_error_progress(&mut verdicts, &[report]);
         // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
         // (promotes pure acyclic caller chains from Conditional to Proved).
