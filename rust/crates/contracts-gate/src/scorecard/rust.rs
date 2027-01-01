@@ -655,6 +655,37 @@ pub(super) fn compare(
             regressions.push(format!("missing Rust profile {name}"));
             continue;
         };
+        // Removing a call also removes its proof obligation. Only an
+        // increase in unresolved edges is a dependency regression.
+        let a = &now.dependencies;
+        let b = &prior.dependencies;
+        for (label, after, before) in [
+            (
+                "workspace obligations",
+                a.workspace_outstanding,
+                b.workspace_outstanding,
+            ),
+            (
+                "provider mismatches",
+                a.provider_mismatch,
+                b.provider_mismatch,
+            ),
+            ("unclassified dependencies", a.unclassified, b.unclassified),
+            (
+                "open dispatch targets",
+                a.open_dispatch_targets,
+                b.open_dispatch_targets,
+            ),
+            (
+                "unresolved drop targets",
+                a.unresolved_drop_targets,
+                b.unresolved_drop_targets,
+            ),
+        ] {
+            if after > before {
+                regressions.push(format!("{name} {label} increased from {before} to {after}"));
+            }
+        }
         let before = prior.specifications.concrete_functional as u128;
         let after = now.specifications.concrete_functional as u128;
         if now.target_count < prior.target_count
