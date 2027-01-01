@@ -453,8 +453,10 @@ and joins each verdict to exactly one inventory entry.
 adequacy and executable preservation counts and per-target results. The
 source boundary IDs and progress premises are separate. A structural termination
 result requires a checked `mir_cfg_returns` derivation. Every reachable arm
-must return, including the otherwise branch. For a direct, non-generic local
-call the derivation includes the callee body and the remaining control flow.
+must return, including the otherwise branch. For a direct local call the
+derivation includes the callee body and the remaining control flow. A
+resolved item may have lifetime parameters. Type and const parameters on
+the item or any enclosing impl still prevent expansion.
 The cache key covers that derivation and the transitive MIR digests.
 Ambiguous dispatch, recursion and unproved drops leave progress open.
 A loop needs evidence for every backedge. Seeing a subtraction or an iterator
