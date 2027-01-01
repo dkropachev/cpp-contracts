@@ -7,6 +7,7 @@ mod proof;
 use super::*;
 use contracts_frontend_cpp::transitions::effects::{Effect, Program};
 use execute::State as ResourceState;
+pub use proof::validate_resource_campaign;
 pub(crate) use proof::Campaign;
 use serde::{Deserialize, Serialize};
 

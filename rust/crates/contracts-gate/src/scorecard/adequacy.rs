@@ -56,10 +56,23 @@ pub(super) fn reconcile(gate: &Value) -> Result<(Adequacy, ExpectationCoverage),
             }
             coverage.profile_pairs += 1;
             let evidence = &row["profiles"][p];
+            let pool = &evidence["mutation_proof"];
             let Some(edits) = evidence["mutations"].as_array() else {
+                if !pool.is_null() {
+                    return Err(invalid());
+                }
                 coverage.missing_campaigns += 1;
                 continue;
             };
+            let resource = e
+                .pointer("/binding/implementation/resource_model")
+                .is_some_and(Value::is_string);
+            if resource {
+                contracts_verify::expectations::validate_resource_campaign(edits, pool)
+                    .map_err(|err| GateError::Integrity(format!("{id} {p}: {err}")))?;
+            } else if !pool.is_null() {
+                return Err(invalid());
+            }
             coverage.missing_campaigns += usize::from(edits.is_empty());
             coverage.skipped += evidence["skipped"].as_array().ok_or_else(invalid)?.len();
             for edit in edits {
@@ -73,10 +86,11 @@ pub(super) fn reconcile(gate: &Value) -> Result<(Adequacy, ExpectationCoverage),
                 let outcome = edit["outcome"].as_str().ok_or_else(invalid)?;
                 match outcome {
                     "detected"
-                        if edit
-                            .pointer("/evidence/result/conditions")
-                            .and_then(Value::as_array)
-                            .is_some_and(|c| !c.is_empty()) => {}
+                        if resource
+                            || edit
+                                .pointer("/evidence/result/conditions")
+                                .and_then(Value::as_array)
+                                .is_some_and(|c| !c.is_empty()) => {}
                     "survived" | "unsupported" | "inconclusive" | "invalid" => (),
                     "equivalent"
                         if edit
@@ -146,6 +160,21 @@ impl ExpectationCoverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resource_detection_cannot_substitute_inline_conditions_for_the_shared_proof() {
+        let mut a = crate::expectations::Assessment::default();
+        a.adequacy.candidates = 1;
+        a.adequacy.required_mutations = 1;
+        a.adequacy.detected_mutations = 1;
+        a.results.push(json!({
+            "expectation":{"id":"one","profiles":["dev"],"binding":{"implementation":{"resource_model":"object.json"}}},
+            "approved":false, "profiles":{"dev":{"skipped":[],"mutations":[{
+                "id":"1".repeat(64),"outcome":"detected","evidence":{"result":{"conditions":[{}]}}
+            }]}}
+        }));
+        assert!(reconcile(&json!({"expectations":a})).is_err());
+    }
+
     #[test]
     fn rejects_deleted_results_and_zeroed_denominators() {
         let mut assessment = crate::expectations::Assessment::default();
