@@ -96,6 +96,13 @@ observations such as `bytes[1]` can appear in postconditions when the
 compiler has exposed that constant offset. Guard reads using the length,
 for example `requires(bytes.len >= 2)`.
 
+An immutable slice field of a shared struct also exposes its length. For
+example, `self.items.len` corresponds to the metadata of the borrowed
+`items: &[T]` field. The extractor follows the compiler's field index,
+reference copy and shared reborrow into the slice length or emptiness
+operation. Only the length is available through this projection. Reading
+elements and mutating the field require additional evidence.
+
 For supported enum inputs, `v.tag` denotes the logical discriminant.
 Shared inputs can use dense wire codes declared out of numeric order.
 For directly constructed fieldless results with unsigned representation,
