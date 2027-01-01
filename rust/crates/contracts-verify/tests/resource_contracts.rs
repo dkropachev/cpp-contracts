@@ -13,6 +13,7 @@ struct Depot {
   Depot() noexcept {}
   bool reserve() noexcept { if (bell) return false; ++units; return true; }
   Bell *finish() noexcept { bell = std::make_optional(Bell()); if (!units) bell->ring(); return bell->status(); }
+  void consume() noexcept { --units; if (!units && bell) bell->ring(); }
   struct Pass {
     Depot *depot;
     Pass(Depot& store) : depot(&store) { ++depot->units; }
@@ -23,7 +24,7 @@ struct Depot {
 };
 "#;
 
-fn fixture(root: &Path) -> (Implementation, Value, Method) {
+fn fixture(root: &Path) -> (Implementation, Value, Method, Method) {
     fs::write(root.join("source.cc"), SOURCE).unwrap();
     let mut sidecar = String::new();
     let mut bind = |name: &str, scope: &str, symbol: &str, signature: &str, pattern: &str| {
@@ -68,6 +69,13 @@ fn fixture(root: &Path) -> (Implementation, Value, Method) {
         "Bell *() noexcept",
         "Bell *finish",
     );
+    let consume = bind(
+        "consume",
+        "Depot",
+        "_ZN5Depot7consumeEv",
+        "void () noexcept",
+        "void consume",
+    );
     let copy = bind(
         "Pass",
         "Depot::Pass",
@@ -100,7 +108,7 @@ fn fixture(root: &Path) -> (Implementation, Value, Method) {
         resource_model: Some("object.json".into()),
         methods: [("cancel".into(), cancel)].into(),
     };
-    (binding, model, copy)
+    (binding, model, copy, consume)
 }
 
 fn check(
@@ -129,7 +137,7 @@ fn check(
 fn resource_observations_require_live_updates_and_sufficient_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (binding, mut model, _) = fixture(root);
+    let (binding, mut model, _, _) = fixture(root);
     let original = model.clone();
     model["operations"]["cancel"]["ensures"] = json!("!next_live");
     let result = check(root, &binding, &model, None).unwrap();
@@ -184,7 +192,7 @@ fn release_covers_the_full_unsigned_range_and_mutants_need_a_checked_prefix() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (binding, model, _) = fixture(root);
+    let (binding, model, _, _) = fixture(root);
     let result = check(root, &binding, &model, Some(ReceiverCampaign::Diagnostics)).unwrap();
     let safety = &result["safety"];
     assert_eq!(safety["passed"], true, "{}", safety["gaps"]);
@@ -208,8 +216,35 @@ fn release_covers_the_full_unsigned_range_and_mutants_need_a_checked_prefix() {
     let step = &r["steps"][r["violation"].as_u64().unwrap() as usize];
     assert_eq!(step["prefix"]["delta"], 1);
     assert_eq!(step["execution"]["delta"], 0);
+    let pool = &result["mutation_proof"];
+    for obs in result["mutations"].as_array().unwrap() {
+        let row = &obs["evidence"]["result"];
+        if let Some(indices) = row["kernel_conditions"].as_array() {
+            assert_eq!(row["paths"].as_array().unwrap().len(), indices.len());
+            assert_eq!(row["conditions_sha256"].as_str().unwrap().len(), 64);
+            assert!(indices
+                .iter()
+                .all(|idx| idx.as_u64().unwrap()
+                    < pool["conditions"].as_array().unwrap().len() as u64));
+        }
+    }
+    let idx = r["kernel_conditions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_u64()
+        .unwrap() as usize;
+    assert!(pool["conditions"][idx]["vc"]["description"]
+        .as_str()
+        .unwrap()
+        .ends_with(" violated"));
     assert_eq!(
-        r["kernel"]["batches"][0]["receipt"]["dual_kernel"]["terminal_passed"],
+        pool["observations_sha256"],
+        contracts_schema::canonical_json_sha256(&result["mutations"]).unwrap()
+    );
+    assert_eq!(
+        pool["kernel"]["batches"][0]["receipt"]["dual_kernel"]["terminal_passed"],
         true
     );
     assert_eq!(fs::read_to_string(root.join("source.cc")).unwrap(), SOURCE);
@@ -219,7 +254,7 @@ fn release_covers_the_full_unsigned_range_and_mutants_need_a_checked_prefix() {
 fn response_requires_both_services_and_all_closed_steps() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut binding, mut model, copy) = fixture(root);
+    let (mut binding, mut model, copy, _) = fixture(root);
     model["copy"] = json!(copy);
     let cancel = &mut model["operations"]["cancel"];
     cancel["ensures"] = json!(format!(
@@ -263,7 +298,14 @@ fn response_requires_both_services_and_all_closed_steps() {
             "binding":{"kind":"transition","variables":{"count":"integer","closed":"bool","done":"bool","finite":"bool","service":"bool"},
             "operations":binding.methods.keys().collect::<Vec<_>>(),"fairness":fairness,"implementation":binding}
         })).unwrap();
-        record.assess_receiver(&mut inputs, root, &e, "dev", &flags, None)
+        record.assess_receiver(
+            &mut inputs,
+            root,
+            &e,
+            "dev",
+            &flags,
+            Some(ReceiverCampaign::Diagnostics),
+        )
     };
     for single in [["finite"], ["service"]] {
         assert!(matches!(
@@ -295,5 +337,76 @@ fn response_requires_both_services_and_all_closed_steps() {
         json!(["progress.segment", "progress.bound", "progress.response"])
     );
     assert_eq!(proof["kernel"]["dual_kernel"]["axioms_none_count"], 3);
+    let sites = receipt["mutations"].as_array().unwrap();
+    let suppressed = sites
+        .iter()
+        .find(|s| s["operation"] == "seal" && s["operator"] == "suppress-branch")
+        .unwrap();
+    assert_eq!(
+        suppressed["outcome"], "detected",
+        "{}",
+        suppressed["reason"]
+    );
+    let lasso = &suppressed["evidence"]["result"]["progress_counterexample"];
+    assert_eq!(lasso["cycle"], "idle");
+    assert_eq!(
+        lasso["kernel"]["dual_kernel"]["shown_theorems"],
+        json!(["progress.stalled"])
+    );
+    // Signaling early does not by itself violate eventual signaling.
+    assert!(sites.iter().any(|s| s["operation"] == "seal"
+        && s["operator"] == "remove-guard"
+        && s["outcome"] != "detected"));
+    inputs.verify_live().unwrap();
+}
+
+#[test]
+fn a_completed_value_cannot_reopen_the_resource() {
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut binding, mut model, _, consume) = fixture(root);
+    model["operations"] = json!({"consume":{"role":"decrement","method":consume,
+        "requires":"count > 0",
+        "ensures":"next_closed == closed && next_count == count - 1 && ready == (next_closed && next_count == 0)"}});
+    binding.methods = [("consume".into(), consume)].into();
+    fs::write(root.join("object.json"), model.to_string()).unwrap();
+    let e=serde_json::from_value(json!({
+        "id":"sealed","behavior":"Consuming a ticket keeps the store sealed.",
+        "profiles":["dev"],"assumptions":[],"exclusions":[],"evidence":["object.json"],
+        "require_executable":false,"trigger":"closed && count > 0","property":"next_closed",
+        "binding":{"kind":"transition","variables":{"closed":"bool","next_closed":"bool","count":"integer"},
+        "operations":["consume"],"fairness":[],"implementation":binding}
+    })).unwrap();
+    let flags = ["-std=c++20".to_owned()];
+    let mut inputs = CompilationInputs::default();
+    let mut record = inputs
+        .record_methods(root, &binding, "dev", &flags, None)
+        .unwrap();
+    let result = record
+        .assess_receiver(
+            &mut inputs,
+            root,
+            &e,
+            "dev",
+            &flags,
+            Some(ReceiverCampaign::Diagnostics),
+        )
+        .unwrap();
+    let reset = result.receipt["mutations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["operator"] == "clear-receiver")
+        .unwrap();
+    assert_eq!(reset["outcome"], "detected", "{}", reset["reason"]);
+    let path = &reset["evidence"]["result"]["steps"][0];
+    assert_eq!(path["input"]["lo"], 1);
+    assert_eq!(path["prefix"]["closed"], true);
+    assert_eq!(path["execution"]["closed"], false);
+    assert_eq!(path["execution"]["ready"], true);
     inputs.verify_live().unwrap();
 }

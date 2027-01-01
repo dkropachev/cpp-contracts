@@ -387,6 +387,12 @@ impl Runner<'_> {
                 Pointer(true)
             }
             (Unary(op), [v]) if op == "*" && matches!(v.effect, This) => Item::Object(frame.object),
+            (Binary(op), [a, b]) if op == "," => {
+                if self.eval(frame, a)? != Unit || self.state.raised {
+                    return Err("unsupported left operand of comma".into());
+                }
+                self.eval(frame, b)?
+            }
             (Binary(op), [a, b]) if op == "&&" => {
                 Flag(self.flag(frame, a)? && self.flag(frame, b)?)
             }
@@ -531,17 +537,37 @@ impl Runner<'_> {
             {
                 Item::Engaged
             }
-            (ExternalCall { name, .. }, [lhs, rhs])
-                if name == "operator="
-                    && self.eval(frame, lhs)? == Item::Optional
-                    && self.eval(frame, rhs)? == Item::Engaged =>
+            (Construct(sig), [])
+                if sig == "void () noexcept"
+                    && t.ty.strip_prefix("std::").unwrap_or(&t.ty)
+                        == format!("optional<{}>", m.value_type) =>
             {
-                if self.state.closed {
-                    return Err("replacing an engaged value".into());
+                Item::Empty
+            }
+            (ExternalCall { name, signature }, [lhs, rhs])
+                if name == "operator="
+                    && signature
+                        == &format!("optional<{0}> &(optional<{0}> &&) noexcept", m.value_type) =>
+            {
+                let value = self.eval(frame, rhs)?;
+                if self.eval(frame, lhs)? != Item::Optional {
+                    return Err("unmodeled assignment receiver".into());
                 }
-                self.state.closed = true;
-                self.state.ready = false;
-                self.state.trace.push(json!({"engage":true,"span":t.span}));
+                match value {
+                    Item::Engaged if !self.state.closed => {
+                        self.state.closed = true;
+                        self.state.ready = false;
+                    }
+                    // Reset after fulfillment disengages the status field.
+                    // The result of the already signaled handle persists.
+                    Item::Empty if self.state.closed && self.state.ready => {
+                        self.state.closed = false;
+                    }
+                    _ => return Err("unsupported completion replacement".into()),
+                }
+                self.state
+                    .trace
+                    .push(json!({"engage":self.state.closed,"span":t.span}));
                 Unit
             }
             _ => return Err(format!("unmodeled {:?} at {}", t.effect, t.span)),

@@ -306,6 +306,7 @@ struct Evidence {
     rejected: bool,
     divergence: Option<usize>,
     deferred: BTreeSet<String>,
+    temporal_edit: bool,
 }
 
 impl Evidence {
@@ -508,6 +509,41 @@ impl Evidence {
                 )?;
             }
             implementation.push(trigger.clone());
+            // An arbitrary failed ranking step is not a liveness failure.
+            // Check a reachable suffix with no live unit, no unfulfilled
+            // release duty, and an observed handle that remains pending.
+            let idle = self.temporal_edit
+                && witnessed.is_some()
+                && state.closed
+                && !state.ready
+                && !state.dest
+                && !state.peer
+                && input.lo + state.delta == 0
+                && state.signals == 0
+                && match c.role {
+                    Role::Seal => input.lo == 0 && state.returned_handle,
+                    Role::Decrement => input.lo == 1 && input.closed,
+                    Role::Release => input.lo == 1 && input.closed && input.live,
+                    _ => false,
+                };
+            if idle {
+                let mut premises = implementation.clone();
+                premises.push(eq(count(), number(input.lo)));
+                self.check.obligation(
+                    op,
+                    "closed and empty pending suffix",
+                    VcKind::Assertion,
+                    &path,
+                    premises,
+                    VcExpr::and(vec![
+                        variable("next_closed"),
+                        eq(VcExpr::var("next_count", VcType::math_int()), number(0)),
+                        VcExpr::not(variable("ready")),
+                        VcExpr::not(variable("next_live")),
+                        VcExpr::not(variable("peer_live")),
+                    ]),
+                )?;
+            }
             let violated = self.check.obligation(
                 op,
                 "observation",
@@ -516,7 +552,11 @@ impl Evidence {
                 implementation,
                 property.clone(),
             )?;
-            if violated && witnessed.is_some() && !at(&apply(&property, &out), input.lo)? {
+            if violated
+                && (!self.temporal_edit || idle)
+                && witnessed.is_some()
+                && !at(&apply(&property, &out), input.lo)?
+            {
                 self.check.violation.get_or_insert(index);
             }
             self.check.steps.push(json!({"operation":op,"input":input,"execution":state,"prefix":witnessed,"conditions":(start..self.check.conditions.len())}));
@@ -537,6 +577,7 @@ impl Model {
         record: &Record,
         e: &Expectation,
         edit: Option<(&Method, &mutations::Edit)>,
+        campaign: &mut Campaign,
     ) -> Result<(Option<Outcome>, Value), ScalarError> {
         let Binding::Transition {
             implementation: Some(i),
@@ -558,7 +599,10 @@ impl Model {
             _ => None,
         };
         let mut step_goals = BTreeMap::new();
-        let mut proof = Evidence::default();
+        let mut proof = Evidence {
+            temporal_edit: response.is_some() && edit.is_some(),
+            ..Evidence::default()
+        };
         let mut order = i.methods.keys().collect::<Vec<_>>();
         if let Some((method, _)) = edit {
             order.sort_by_key(|op| i.methods[*op].symbol != method.symbol);
@@ -580,13 +624,28 @@ impl Model {
         }
         if response.is_some()
             && edit.is_some()
-            && (proof.check.violation.is_some() || proof.divergence.is_some())
+            && proof.check.violation.is_none()
+            && proof.divergence.is_some()
         {
             return Err(ScalarError::Unsupported(
                 "changed step needs a fair temporal trace".into(),
             ));
         }
-        let check = proof.check;
+        let mut check = proof.check;
+        // Refutation is existential. An unrelated path may be unsupported
+        // or need a different witness. Retain only the complete, reachable
+        // violating path and check every obligation in its prefix.
+        if let Some(index) = check.violation.filter(|_| edit.is_some()) {
+            let mut step = check.steps.swap_remove(index);
+            let start = step["conditions"]["start"]
+                .as_u64()
+                .ok_or("missing witness conditions".to_string())? as usize;
+            check.conditions.drain(..start);
+            step["conditions"] = json!(0..check.conditions.len());
+            check.steps = vec![step];
+            check.violation = Some(0);
+            proof.divergence = None;
+        }
         let source = match edit {
             Some((_, edit)) => contracts_schema::sha256_bytes(edit.apply(&record.text)?.as_bytes()),
             None => record.source_sha256.clone(),
@@ -641,12 +700,26 @@ impl Model {
         if certified.iter().any(|c| !c.outcome.is_proved()) {
             return Err(ScalarError::Failed("unproved resource obligation".into()));
         }
-        let receipt = discharge_resource(&digest, &certified)?;
-        let mut evidence = json!({"cfg":digest,"steps":check.steps,"conditions":check.conditions,"violation":check.violation,
-            "difference":proof.divergence,"kernel":receipt,"conditional":true,"premises":self.premises,"deferred":proof.deferred});
+        let mut evidence = json!({"cfg":digest,"steps":check.steps,"violation":check.violation,
+            "difference":proof.divergence,"conditional":true,"premises":self.premises,"deferred":proof.deferred});
         if edit.is_some() {
-            evidence["kernel_conditions"] = json!(certified);
+            if check.violation.is_some() {
+                if let Some(response) = response {
+                    evidence["progress_counterexample"] = response.refute(&digest, &certified)?;
+                }
+                evidence["refutation"] = json!(check.conditions.last());
+                evidence["programs"] = json!(image);
+            }
+            evidence["conditions_sha256"] =
+                json!(canonical_json_sha256(&certified).map_err(|e| e.to_string())?);
+            evidence["paths"] = json!(certified
+                .iter()
+                .map(|c| (&c.vc.id, &c.vc.cfg_path))
+                .collect::<Vec<_>>());
+            evidence["kernel_conditions"] = json!(campaign.register(certified)?);
         } else {
+            evidence["kernel"] = discharge_resource(&digest, &certified)?;
+            evidence["conditions"] = json!(check.conditions);
             if let Some(response) = response {
                 evidence["progress"] = response.prove(&digest, &evidence["kernel"], &step_goals)?;
             }
@@ -691,4 +764,51 @@ fn discharge_resource(digest: &str, conditions: &[VcResult]) -> Result<Value, Sc
         );
     }
     Ok(json!({"binding":binding,"indices":indices,"batches":batches}))
+}
+
+// A campaign lives for one expectation and one compilation profile. The
+// table keeps a representative for each identical named proposition.
+// Per-edit IDs and paths are retained separately from the shared table.
+// Bind all observation IDs, edited source digests, traces, outcomes and
+// per-edit indices in the kernel project. Never consult a prior campaign.
+#[derive(Default)]
+pub(crate) struct Campaign {
+    index: BTreeMap<Vec<u8>, usize>,
+    conditions: Vec<VcResult>,
+}
+
+impl Campaign {
+    fn register(&mut self, certified: Vec<VcResult>) -> Result<Vec<usize>, ScalarError> {
+        let mut indices = Vec::with_capacity(certified.len());
+        for condition in certified {
+            let vc = &condition.vc;
+            let key = serde_json::to_vec(&(
+                &vc.description,
+                &vc.kind,
+                &vc.free_vars,
+                &vc.premises,
+                &vc.goal,
+                &vc.observed_exprs,
+            ))
+            .map_err(|err| err.to_string())?;
+            let id = *self.index.entry(key).or_insert_with(|| {
+                let id = self.conditions.len();
+                self.conditions.push(condition);
+                id
+            });
+            indices.push(id);
+        }
+        Ok(indices)
+    }
+
+    pub(crate) fn finish(self, observations: &[Value]) -> Result<Option<Value>, ScalarError> {
+        if self.conditions.is_empty() {
+            return Ok(None);
+        }
+        let binding = canonical_json_sha256(&observations).map_err(|err| err.to_string())?;
+        let proof = discharge_resource(&binding, &self.conditions)?;
+        Ok(Some(
+            json!({"observations_sha256":binding,"conditions":self.conditions,"kernel":proof}),
+        ))
+    }
 }

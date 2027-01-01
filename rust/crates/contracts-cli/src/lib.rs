@@ -258,10 +258,19 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                         assessment.gaps.push("project declares no profiles".into());
                     }
                 }
-                let report = serde_json::json!({
+                // The profile evidence can contain thousands of edited object
+                // traces. Move it into the report without copying the full tree.
+                let results = std::mem::take(&mut assessment.results);
+                let mut document = serde_json::json!({
                     "stage":format!("{stage:?}"), "all_profiles":all_profiles,
                     "declared_profiles":cfg.profiles, "assessment":assessment,
-                }).to_string();
+                });
+                document["assessment"]["results"] = serde_json::Value::Array(results);
+                let report = if replay.is_some() || cli.format != cli::OutputFormat::Table {
+                    document.to_string()
+                } else {
+                    String::new()
+                };
                 if let Some(path) = replay {
                     let raw = contracts_schema::read_regular_to_string(path)
                         .map_err(|e| e.to_string())?;
@@ -273,7 +282,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                 }
                 if cli.format == cli::OutputFormat::Table {
                     writeln!(out, "Expectation    Profile    Evidence").map_err(|e| e.to_string())?;
-                    for item in &assessment.results {
+                    for item in document["assessment"]["results"].as_array().into_iter().flatten() {
                         let id = item["expectation"]["id"].as_str().unwrap_or("?");
                         for profile in item["expectation"]["profiles"].as_array().into_iter()
                             .flatten().filter_map(serde_json::Value::as_str) {

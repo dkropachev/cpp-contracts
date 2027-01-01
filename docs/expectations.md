@@ -265,3 +265,30 @@ Induction on the count at that time produces a time with a ready result.
 The proof permits arbitrary finite waits and gives no deadline. Its kernel
 receipt binds the checked step receipts and service mapping. A changed
 step alone cannot establish a temporal counterexample.
+
+### Mutation proof receipts
+
+For one counted-resource expectation in one profile, `mutation_proof`
+contains a table of named conditions and the kernel batches that check
+them. Each edited result maps `kernel_conditions` into this table in path
+order. The parallel `paths` list records the original VC identifier and
+block path. The table stores one representative per identical named
+proposition. The individual result binds its complete ordered conditions
+and the campaign binds every observation, including the edited source
+digest. Replay rebuilds the entire mapping from current compiler output.
+
+A detected result includes the original refutation and the freshly
+extracted edited programs. The certified conditions prove the concrete
+prefix and the negated observation at its reached input. One such path
+suffices for refutation. Equivalence requires the entire supported domain.
+An unsupported path precludes equivalence even when other inputs agree.
+
+For a response counterexample, a ranking failure alone is insufficient.
+The verifier can certify a fair infinite wait after sealing an empty
+resource or consuming the last unit. The edited source must reach a closed
+state with a pending handle, count zero and no remaining owner. The caller
+can then idle forever. Idle steps preserve the observed state, so the
+suffix has no copies or outstanding release obligations and never becomes
+ready. The receipt binds this separate temporal theorem to the edited
+path and its terminal state. Other changed steps remain unsupported
+unless they have a separate proof.
