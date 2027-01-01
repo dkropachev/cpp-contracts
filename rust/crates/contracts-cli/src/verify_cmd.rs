@@ -731,6 +731,67 @@ fn apply_verify_dep_env(
 
 mod feature_plan;
 
+fn compiler_digest(
+    extraction: &contracts_frontend_rust::RustExtractionReport,
+    pinned: &PinnedDriver,
+    dcfg: &DriverConfig,
+) -> Result<String, String> {
+    // Bind the complete compiler inventory before closure. Omit transient
+    // wrapper nonces and Cargo scratch paths, never the actual function MIR.
+    let raw = &extraction.extraction;
+    contracts_schema::canonical_json_sha256(&(
+        (
+            &pinned.sha256,
+            &raw.driver_version,
+            &raw.mir_stage,
+            &raw.crate_name,
+            &dcfg.profile,
+        ),
+        (
+            &raw.target_triple,
+            &raw.opt_level,
+            &raw.panic,
+            raw.pointer_width,
+            raw.debug_assertions,
+            raw.overflow_checks,
+        ),
+        (&raw.cfg, &raw.features, &dcfg.rustflags, &dcfg.extra_cfgs),
+        &raw.functions,
+        &raw.compiler_items,
+        &raw.proc_macros,
+        &raw.missing_error_sources,
+        &raw.events,
+    ))
+    .map_err(|e| format!("failed to bind compiler evidence for {}: {e}", raw.crate_name))
+}
+
+fn rust_build_evidence(
+    extraction: &contracts_frontend_rust::RustExtractionReport,
+    pinned: &PinnedDriver,
+    dcfg: &DriverConfig,
+    pkg: &str,
+    profile: &str,
+) -> Result<contracts_verify::evidence::RustBuild, String> {
+    let raw = &extraction.extraction;
+    let compiler_sha256 = compiler_digest(extraction, pinned, dcfg)?;
+    Ok(contracts_verify::evidence::RustBuild {
+        cargo_profile: dcfg.profile.clone(),
+        crate_name: raw.crate_name.clone(),
+        profile: profile.to_owned(),
+        package: pkg.to_owned(),
+        target: dcfg.target_kind.cargo_args(),
+        features: dcfg.features.clone(),
+        no_default_features: dcfg.no_default_features,
+        compiler_sha256,
+        target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
+        annotations: extraction
+            .units
+            .iter()
+            .map(|u| u.annotation.clone())
+            .collect(),
+    })
+}
+
 fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
@@ -905,6 +966,7 @@ fn verify_rust_manifest(
     };
 
     let mut all_verdicts = Vec::new();
+    let mut rust_builds = Vec::new();
     let mut cell_summaries: Vec<String> = Vec::new();
     let mut verified_dep_crates = BTreeSet::new();
     let mut built_in_shared: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1014,6 +1076,9 @@ fn verify_rust_manifest(
                     cell_features.join("+")
                 }
             );
+            rust_builds.push(rust_build_evidence(
+                &extraction, &pinned, &dcfg, pkg, prof_label,
+            )?);
             let pkg_verdicts = verify_rust_extraction_verdicts(
                 &extraction,
                 engine,
@@ -1143,7 +1208,7 @@ fn verify_rust_manifest(
     } else {
         format!("{}:{}cells", args.profile, cell_summaries.len())
     };
-    VerificationReceipt::build(suite_label, effective_profile, all_verdicts)
+    VerificationReceipt::build_with_inventory(suite_label, effective_profile, all_verdicts, rust_builds)
         .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
 }
 

@@ -125,9 +125,64 @@ See [Behavioral expectations](expectations.md) for supported claims and current 
 
 ---
 
+## Rust target scorecards
+
+For each Cargo profile, `rust_profiles` joins verdicts to compiler target IDs
+and parsed annotations from `rust_builds`. Each build is keyed by its compiler
+evidence digest. Missing, repeated or unmatched target IDs fail the join.
+The report seal protects the supplied inventory. Establishing freshness and
+scope also requires replaying verification on the intended source and builds.
+
+Each target has five independent obligations. The JSON, table and Markdown
+outputs show applicability, status, assumptions and the matching kernel
+receipt digests and theorems. All five apply to every live definition.
+Source evidence provides no checked exemptions. An absent annotation or proof
+therefore leaves a gap in the denominator.
+
+| Dimension | Required evidence |
+| --- | --- |
+| Safety | A checked MIR safety or exit proof, or a scalar contract that also proves successful execution |
+| Functional correctness | A nontrivial compiler-extracted postcondition and the corresponding checked source theorem |
+| Progress | A separate MIR return derivation, or the conditional polling theorem and both premise omission checks |
+| Specification adequacy | Independently approved requirements from a trusted integration baseline and their checked adequacy evidence |
+| Executable preservation | A checked proof linking that source obligation to the compiled executable |
+
+Both AnTT kernels must pass with zero axioms and holes for each credited
+proof. A scheduling premise appears only on the progress obligation.
+External source assumptions stay attached to the affected source proofs.
+Each build and profile counts `proved`, `conditional` and `outstanding`
+separately. Their sum for each dimension is exactly its target count.
+The project totals count each target once per profile, including for the
+specification denominator. Only the explicitly named per-profile minima use
+the smallest count. A profile comparison checks unconditional coverage
+separately from the total with assumptions.
+
+A general library identity or a specialization theorem that assumes the
+generic law provides no proof of the method's postcondition. The scorecard
+keeps that functional obligation open and counts any independently checked
+exit proof under safety.
+
+The Rust `trust.overall_verdict` summarizes the source verification reports.
+Those reports carry neither independent human approvals nor executable
+proofs. The last two dimensions remain unproved and both
+`whole_project_complete` and `unconditional_proved` stay false, even with a
+passing artifact accounting matrix. Comparison baselines can omit the detailed
+rows while retaining their digest, all build totals and all denominators.
+
+To exercise the cross-obligation controls, use an unfiltered production report
+that includes an async polling proof with checked exits and a functional proof.
+
+```sh
+CONTRACTS_RUST_REPORT=/absolute/path/to/verify.json cargo test \
+  --manifest-path rust/Cargo.toml -p contracts-gate --test rust_dimensions \
+  -- --ignored --nocapture
+```
+
+---
+
 ## Single-Meaning Verdict Taxonomy
 
-Every target carries a single unambiguous `ProofStatus` (strictly disjoint from `AnnotationStatus` `ready` / `pending`):
+The full coverage gate uses the following `ProofStatus` values. A Rust source scorecard reports them separately for each obligation. Annotation readiness remains independent.
 
 | Verdict | Scope | Cached (`Full`)? | Blocks Gate? | Meaning & Required Evidence |
 | --- | --- | --- | --- | --- |
