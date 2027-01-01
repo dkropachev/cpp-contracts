@@ -5954,6 +5954,7 @@ fn extract_mir_safety<'tcx>(
     // switch. Omit the whole graph if any terminator needs extra semantics.
     let mut termination_cfg = Vec::new();
     let mut termination_calls = Vec::new();
+    let mut termination_subtractions = Vec::new();
 
     for bb in body.basic_blocks.indices() {
         if !reachable.contains(&bb) {
@@ -5975,9 +5976,17 @@ fn extract_mir_safety<'tcx>(
             TerminatorKind::Assert {
                 cond,
                 expected,
+                target,
                 msg,
                 ..
             } => {
+                if let Some(fact) = counted::guarded_subtraction(tcx, body, bb, &preds) {
+                    termination_subtractions.push(fact);
+                    termination_cfg.push(Json::Arr(vec![
+                        Json::Uint(bb.index() as u128),
+                        Json::Uint(target.index() as u128),
+                    ]));
+                }
                 let discharged_interval = exit_states.get(&bb).is_some_and(|st| {
                     eval_operand_interval(tcx, body, st, cond).is_some_and(|iv| {
                         let target_val = if *expected { 1 } else { 0 };
@@ -6668,6 +6677,7 @@ fn extract_mir_safety<'tcx>(
             Json::obj(vec![
                 ("blocks", Json::Arr(termination_cfg)),
                 ("calls", Json::Arr(termination_calls)),
+                ("guarded_subtractions", Json::Arr(termination_subtractions)),
             ])
         } else {
             Json::Null
