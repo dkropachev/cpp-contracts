@@ -33,6 +33,7 @@ fn order_types(n: usize) -> Vec<Vec<i128>> {
 struct Inputs<'a> {
     bools: Vec<&'a str>,
     integers: Vec<&'a str>,
+    signed: bool,
 }
 
 impl<'a> Inputs<'a> {
@@ -57,12 +58,32 @@ impl<'a> Inputs<'a> {
                 _ => return Err("unsupported Rust predicate input".into()),
             }
         }
-        Ok(Self { bools, integers })
+        let signed = matches!(integer_type, Some(SharedType::Integer { signed: true, .. }));
+        Ok(Self {
+            bools,
+            integers,
+            signed,
+        })
     }
 
-    fn rows(&self) -> impl Iterator<Item = BTreeMap<String, i128>> + '_ {
-        order_types(self.integers.len())
+    fn rows(&self, zero: bool) -> impl Iterator<Item = BTreeMap<String, i128>> + '_ {
+        // When zero is observed, include it as one more ordered value.
+        // Shift all ranks to place its rank at 0. Unsigned inputs cannot
+        // precede that rank. All representatives lie in -4..=4.
+        order_types(self.integers.len() + usize::from(zero))
             .into_iter()
+            .filter_map(move |mut ranks| {
+                if zero {
+                    let origin = ranks.pop()?;
+                    if !self.signed && origin != 0 {
+                        return None;
+                    }
+                    for rank in &mut ranks {
+                        *rank -= origin;
+                    }
+                }
+                Some(ranks)
+            })
             .flat_map(move |ranks| {
                 (0..1usize << self.bools.len()).map(move |bits| {
                     self.bools
@@ -83,7 +104,7 @@ impl<'a> Inputs<'a> {
 
 // The parser promotes integer operands to mathematical integers by default.
 // This conversion preserves order. A machine cast or arithmetic need not.
-fn integer_symbol(expr: &ContractExpr) -> Option<&ContractType> {
+fn integer_operand(expr: &ContractExpr, zero: &mut bool) -> bool {
     let inner = match expr {
         ContractExpr::Cast {
             kind: ContractCastKind::ToMath,
@@ -94,40 +115,55 @@ fn integer_symbol(expr: &ContractExpr) -> Option<&ContractType> {
     };
     match inner {
         ContractExpr::Symbol {
-            ty: ty @ ContractType::Integer { .. },
+            ty: ContractType::Integer { .. },
             ..
-        } => Some(ty),
-        _ => None,
+        } => true,
+        ContractExpr::IntLit { value, .. } if value.is_zero() => {
+            *zero = true;
+            true
+        }
+        _ => false,
     }
 }
 
-fn predicate(expr: &ContractExpr) -> bool {
+fn mir_integer_operand(expr: &SharedExpr, zero: &mut bool) -> bool {
+    match expr {
+        SharedExpr::Parameter { .. } => true,
+        SharedExpr::Literal { value, .. } if value.as_i64() == Some(0) => {
+            *zero = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn predicate(expr: &ContractExpr, zero: &mut bool) -> bool {
     use ContractBinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
     use ContractExpr::*;
     expr.ty() == &ContractType::Bool
         && match expr {
             BoolLit { .. } | Symbol { .. } => true,
-            Unary { operand, .. } => predicate(operand),
+            Unary { operand, .. } => predicate(operand, zero),
             Binary {
                 operator: Eq | Ne | Lt | Le | Gt | Ge,
                 left,
                 right,
                 ..
             } if left.ty() != &ContractType::Bool => {
-                integer_symbol(left).is_some_and(|ty| Some(ty) == integer_symbol(right))
+                integer_operand(left, zero) && integer_operand(right, zero)
             }
-            Binary { left, right, .. } => predicate(left) && predicate(right),
+            Binary { left, right, .. } => predicate(left, zero) && predicate(right, zero),
             _ => false,
         }
 }
 
-fn boolean_body(expr: &SharedExpr) -> bool {
+fn boolean_body(expr: &SharedExpr, zero: &mut bool) -> bool {
     use SharedExpr::*;
     matches!(expr.ty(), SharedType::Bool { .. })
         && match expr {
             Literal { value, .. } => value.is_boolean(),
             Parameter { .. } => true,
-            Unary { operand, .. } => boolean_body(operand),
+            Unary { operand, .. } => boolean_body(operand, zero),
             Binary {
                 operator,
                 left,
@@ -141,10 +177,10 @@ fn boolean_body(expr: &SharedExpr) -> bool {
                     && if matches!(left.ty(), SharedType::Integer { .. }) {
                         matches!(operator.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
                             && left.ty() == right.ty()
-                            && matches!(**left, Parameter { .. })
-                            && matches!(**right, Parameter { .. })
+                            && mir_integer_operand(left, zero)
+                            && mir_integer_operand(right, zero)
                     } else {
-                        boolean_body(left) && boolean_body(right)
+                        boolean_body(left, zero) && boolean_body(right, zero)
                     }
             }
             Conditional {
@@ -152,7 +188,11 @@ fn boolean_body(expr: &SharedExpr) -> bool {
                 then_expr,
                 else_expr,
                 ..
-            } => boolean_body(condition) && boolean_body(then_expr) && boolean_body(else_expr),
+            } => {
+                boolean_body(condition, zero)
+                    && boolean_body(then_expr, zero)
+                    && boolean_body(else_expr, zero)
+            }
             _ => false,
         }
 }
@@ -183,6 +223,7 @@ pub(super) fn check(
         .ok_or("requires a passing live Rust library proof of the exact Boolean definition")?;
     unit.validate().map_err(|e| e.to_string())?;
     let body = unit.body.as_ref().ok_or("missing Rust body")?;
+    let mut zero = false;
     if unit.language != SharedLanguage::Rust
         || unit.id != *target
         || unit.qualified_name != *qualified_name
@@ -190,7 +231,7 @@ pub(super) fn check(
         || parameters.len() > 10
         || !unit.parameters.iter().map(|p| &p.name).eq(parameters)
         || !matches!(unit.return_type, SharedType::Bool { .. })
-        || !boolean_body(body)
+        || !boolean_body(body, &mut zero)
         || !unit.contract.modifies.is_empty()
         || !unit.contract.invariants.is_empty()
         || !unit.contract.assumptions.is_empty()
@@ -221,7 +262,7 @@ pub(super) fn check(
         .chain(outputs.map(|s| (s, ContractPhase::Ensures)))
     {
         let expr = parse_rust_contract_expr(text, &types, phase).map_err(|err| err.to_string())?;
-        if !predicate(&expr) {
+        if !predicate(&expr, &mut zero) {
             return Err(format!("unsupported Boolean clause {text}"));
         }
     }
@@ -230,7 +271,7 @@ pub(super) fn check(
     let mut detected = 0;
     let mut non_vacuous = false;
     let domain = Inputs::new(&unit.parameters)?;
-    for mut env in domain.rows() {
+    for mut env in domain.rows(zero) {
         let pre = |text: &String| {
             evaluate_contract_clause(unit, text, false, &env).map_err(|err| err.to_string())
         };
@@ -299,7 +340,7 @@ pub(super) fn check(
         implication_proved: prove,
         source_proved: prove,
         evidence: json!({"target":target,"source_sha256":unit.source_sha256,"body_sha256":body_hash,
-            "status":status, "contract":unit.contract, "integer_rank_parameters":domain.integers, "rows":rows,"single_row_controls":controls}),
+            "status":status, "contract":unit.contract, "integer_rank_parameters":domain.integers, "zero_anchored":zero, "rows":rows,"single_row_controls":controls}),
         ..Default::default()
     };
     Ok((
@@ -347,8 +388,9 @@ mod tests {
         let inputs = Inputs {
             bools: vec!["flag", "other"],
             integers: vec!["x", "y"],
+            signed: true,
         };
-        let rows: BTreeSet<_> = inputs.rows().collect();
+        let rows: BTreeSet<_> = inputs.rows(false).collect();
         assert_eq!(rows.len(), 12);
         for flag in 0..=1 {
             for other in 0..=1 {
@@ -363,6 +405,36 @@ mod tests {
     }
 
     #[test]
+    fn anchored_orders_match_integer_sign_and_equality() {
+        let mut inputs = Inputs {
+            bools: vec![],
+            integers: vec!["x", "y"],
+            signed: true,
+        };
+        for signed in [true, false] {
+            inputs.signed = signed;
+            let cases: Vec<_> = inputs.rows(true).collect();
+            assert_eq!(cases.len(), if signed { 13 } else { 6 });
+            let min = if signed { -2 } else { 0 };
+            for a in min..=2 {
+                for b in min..=2 {
+                    assert_eq!(
+                        cases
+                            .iter()
+                            .filter(|r| {
+                                a.cmp(&b) == r["x"].cmp(&r["y"])
+                                    && a.cmp(&0) == r["x"].cmp(&0)
+                                    && b.cmp(&0) == r["y"].cmp(&0)
+                            })
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_direct_integer_comparisons_are_invariant() {
         let mut env = ContractTypeEnv::new(None);
         for name in ["x", "y"] {
@@ -371,13 +443,14 @@ mod tests {
         env.set_result_type(ContractType::Bool);
         let accepts = |s: &str| {
             let expr = parse_rust_contract_expr(s, &env, ContractPhase::Ensures).unwrap();
-            predicate(&expr)
+            predicate(&expr, &mut false)
         };
         for op in ["==", "!=", "<", "<=", ">", ">="] {
             assert!(accepts(&format!("result == (x {op} y)")));
         }
+        assert!(accepts("x < 0"));
         for text in [
-            "x < 0",
+            "x < 2",
             "x + y >= y",
             "result == (x == 1)",
             "x < y || x > 42",

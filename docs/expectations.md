@@ -91,16 +91,20 @@ a pure expression with a Boolean result and at most ten inputs. Up to four
 inputs may be integers of one fixed-width Rust type (8, 16, 32 or 64 bits,
 signed or unsigned). The remaining inputs must be Boolean. The body, contract,
 assumptions, trigger and property may compare integer inputs directly with
-one another. Calls, projections, arithmetic, comparisons with integer
-constants, narrowing conversions and remapped source are outside this fragment.
+one another or with zero. Calls, projections, arithmetic, comparisons with
+nonzero constants, machine casts and remapped source are outside this fragment.
 
 The checker pairs every Boolean assignment with every ordering of the integer
 inputs, including ties. Each integer in a row is the rank of its value among
 the distinct values in that row, starting at zero. The receipt names these
-inputs in `integer_rank_parameters`. Every ordering occurs in the original
+inputs in `integer_rank_parameters`. If any clause or the implementation
+compares with zero, `zero_anchored` is true. The checker includes zero in
+the ordered values and subtracts its rank from every input rank. Unsigned
+inputs cannot precede zero. Every retained ordering occurs in the original
 type, and replacing values by their ranks preserves every allowed comparison.
 Boolean operators and branches preserve that equivalence. Two integers and
-one Boolean therefore require six rows even for 64-bit inputs.
+one Boolean therefore require six rows when the integers are compared only
+with each other, even for 64-bit inputs.
 
 Pass `--rust-coverage build/coverage.json` to `contracts expectations` for
 validation, proofs and controls. Each run rebuilds the libraries and requires
