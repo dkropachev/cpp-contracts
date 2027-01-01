@@ -27,6 +27,18 @@ pub struct FeatureSelection {
     pub request: usize,
 }
 
+/// Separate rustc invocation emitted by a requested dependency during a
+/// parent Cargo build. Never infer dependency membership from display paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustDependency {
+    pub package: String,
+    pub crate_name: String,
+    pub provider: String,
+    pub compiler_sha256: String,
+    pub target_ids: Vec<String>,
+}
+
 /// One Cargo invocation in a source verification run. The digest covers
 /// compiler inputs and the extracted functions, independently of the verdicts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +46,8 @@ pub struct FeatureSelection {
 pub struct RustBuild {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_selection: Option<FeatureSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<RustDependency>,
     pub profile: String,
     pub package: String,
     pub target: Vec<String>,

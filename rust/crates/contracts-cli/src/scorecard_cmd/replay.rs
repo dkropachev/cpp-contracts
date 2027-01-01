@@ -46,9 +46,64 @@ fn compare(submitted: &VerificationReceipt, live: &VerificationReceipt) -> Resul
     Ok(())
 }
 
+/// Rebuild the parent Cargo package and every recorded dependency. A
+/// benchmark in the parent may have a different crate name from the library.
+fn dependency_args(
+    report: &VerificationReceipt,
+    config: &ContractsConfig,
+    target_dir: Option<&Path>,
+    cache_dir: &Path,
+) -> Result<VerifyArgs, String> {
+    report.verify_integrity().map_err(|e| e.to_string())?;
+    let first = report
+        .rust_builds
+        .first()
+        .ok_or("missing dependency parent")?;
+    let package_name = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    };
+    let mut verify_dep = Vec::new();
+    if !config.profiles.contains_key(&first.profile) || !package_name(&first.package) {
+        return Err("invalid dependency parent or profile".into());
+    }
+    for build in &report.rust_builds {
+        if build.profile != first.profile
+            || build.package != first.package
+            || build.no_default_features != first.no_default_features
+            || build.feature_selection.is_some()
+        {
+            return Err("mixed dependency package or profile".into());
+        }
+        for dep in &build.dependencies {
+            if !package_name(&dep.package) || dep.package.replace('-', "_") != dep.crate_name {
+                return Err("invalid dependency package".into());
+            }
+            verify_dep.push(dep.package.clone());
+        }
+    }
+    if verify_dep.is_empty() {
+        return Err("no compiler-linked dependencies to replay".into());
+    }
+    Ok(VerifyArgs {
+        package: Some(first.package.clone()),
+        profile: first.profile.clone(),
+        features: first.features.clone(),
+        no_default_features: first.no_default_features,
+        verify_dep,
+        target_dir: target_dir.map(Path::to_owned),
+        cache_dir: Some(cache_dir.to_owned()),
+        ..Default::default()
+    })
+}
+
 pub(super) fn check(
     cli: &Cli,
-    verify: &Value,
+    verify: &mut Value,
+    dependencies: &[std::path::PathBuf],
     target_dir: Option<&Path>,
     cache_report: Option<&Path>,
 ) -> Result<Vec<Value>, String> {
@@ -133,7 +188,9 @@ pub(super) fn check(
         if cache_report.is_some() {
             // Keep only one typed reference receipt through the warm pass.
             if submitted != live {
-                return Err(format!("submitted and clean Rust receipts differ for {name}"));
+                return Err(format!(
+                    "submitted and clean Rust receipts differ for {name}"
+                ));
             }
             drop(submitted);
             let (cached, warm) = run()?;
@@ -160,6 +217,39 @@ pub(super) fn check(
             );
             budgets.push(json!(evaluation));
         }
+    }
+    // Load dependency inventories only after measuring both source passes.
+    // Only newly checked proofs may be shared across dependency builds.
+    if !dependencies.is_empty() {
+        let work = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let cache = work.path().join("proofs");
+        let engine = make_engine()?
+            .with_check_error_sources(config.lints.as_ref().is_some_and(|l| l.check_error_sources));
+        let mut checked = Vec::new();
+        for path in dependencies {
+            let raw = read_regular_to_string(path).map_err(|e| e.to_string())?;
+            let submitted: VerificationReceipt =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            drop(raw);
+            let args = dependency_args(&submitted, &config, target_dir, &cache)?;
+            let (fresh, _) = verify_rust_manifest(
+                cli,
+                &root,
+                &args,
+                &engine,
+                &toolchain,
+                Some(&config),
+                Path::new("Cargo.toml"),
+            )?;
+            if fresh != submitted {
+                return Err(format!(
+                    "dependency evidence differs for {}",
+                    path.display()
+                ));
+            }
+            checked.push(serde_json::to_value(fresh).map_err(|e| e.to_string())?);
+        }
+        verify["dep_reports"] = Value::Array(checked);
     }
     if let Some(path) = cache_report {
         contracts_schema::atomic_write_json(path, &measurements).map_err(|e| e.to_string())?;

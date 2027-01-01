@@ -115,13 +115,12 @@ pub fn run<W1: Write, W2: Write>(
             return ExitCode::ToolOrIntegrityError;
         }
     };
-    let dep_verify_vals = match read_json_vec(&args.dep_verify, "dep-verify report") {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = writeln!(err, "contracts scorecard: {e}");
-            return ExitCode::ToolOrIntegrityError;
-        }
-    };
+    if verify_vals.iter().any(|report| {
+        report["kind"] == "rust-verification-bundle" && report.get("dep_reports").is_some()
+    }) {
+        let _ = writeln!(err, "contracts scorecard: supply Rust dependency reports separately with --dep-verify for compiler replay");
+        return ExitCode::ToolOrIntegrityError;
+    }
     let budget_vals = match read_json_vec(&args.budget, "budget report") {
         Ok(v) => v,
         Err(e) => {
@@ -248,7 +247,7 @@ pub fn run<W1: Write, W2: Write>(
     let mut verify_val: Value = if is_rust_reports
         && (args.rust_cache_report.is_some()
             || verify_vals.len() > 1
-            || !dep_verify_vals.is_empty()
+            || !args.dep_verify.is_empty()
             || !budget_vals.is_empty()
             || !boundary_classes.is_empty())
     {
@@ -259,7 +258,6 @@ pub fn run<W1: Write, W2: Write>(
             "boundary_classes": boundary_classes,
         });
         bundle["reports"] = Value::Array(verify_vals);
-        bundle["dep_reports"] = Value::Array(dep_verify_vals);
         bundle["budgets"] = Value::Array(budget_vals);
         bundle
     } else if verify_vals.len() == 1 {
@@ -280,14 +278,15 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
     let rust = matches!(verify_val["kind"].as_str(), Some("contracts-verification-report" | "rust-verification-bundle"));
-    if args.replay_rust
+    if !args.dep_verify.is_empty()
+        || args.replay_rust
         || args.compact_rust_baseline
         || args.rust_target_dir.is_some()
         || limits.is_some()
         || (args.fail_on_regression && rust)
     {
         match replay::check(
-            cli, &verify_val, args.rust_target_dir.as_deref(), args.rust_cache_report.as_deref(),
+            cli, &mut verify_val, &args.dep_verify, args.rust_target_dir.as_deref(), args.rust_cache_report.as_deref(),
         ) {
             Ok(budgets) if args.rust_cache_report.is_some() => verify_val["budgets"] = Value::Array(budgets),
             Ok(_) => (),

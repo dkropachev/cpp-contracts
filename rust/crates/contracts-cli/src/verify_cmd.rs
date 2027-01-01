@@ -735,18 +735,15 @@ mod schedule;
 mod feature_plan;
 pub(crate) mod reconcile;
 
-fn rust_build_evidence(
+fn compiler_digest(
     extraction: &contracts_frontend_rust::RustExtractionReport,
     pinned: &PinnedDriver,
     dcfg: &DriverConfig,
-    pkg: &str,
-    profile: &str,
-    feature_selection: Option<contracts_verify::evidence::FeatureSelection>,
-) -> Result<contracts_verify::evidence::RustBuild, String> {
+) -> Result<String, String> {
     // Bind the complete compiler inventory before closure. Omit transient
     // wrapper nonces and Cargo scratch paths, never the actual function MIR.
     let raw = &extraction.extraction;
-    let compiler_sha256 = contracts_schema::canonical_json_sha256(&(
+    contracts_schema::canonical_json_sha256(&(
         (
             &pinned.sha256,
             &raw.driver_version,
@@ -768,9 +765,22 @@ fn rust_build_evidence(
         &raw.missing_error_sources,
         &raw.events,
     ))
-    .map_err(|e| format!("failed to bind compiler evidence for {pkg}: {e}"))?;
+    .map_err(|e| format!("failed to bind compiler evidence for {}: {e}", raw.crate_name))
+}
+
+fn rust_build_evidence(
+    extraction: &contracts_frontend_rust::RustExtractionReport,
+    pinned: &PinnedDriver,
+    dcfg: &DriverConfig,
+    pkg: &str,
+    profile: &str,
+    feature_selection: Option<contracts_verify::evidence::FeatureSelection>,
+) -> Result<contracts_verify::evidence::RustBuild, String> {
+    let raw = &extraction.extraction;
+    let compiler_sha256 = compiler_digest(extraction, pinned, dcfg)?;
     Ok(contracts_verify::evidence::RustBuild {
         feature_selection,
+        dependencies: Vec::new(),
         profile: profile.to_owned(),
         package: pkg.to_owned(),
         target: dcfg.target_kind.cargo_args(),
@@ -1134,6 +1144,7 @@ pub(crate) fn verify_rust_manifest(
                     plan_sha256: plans[cell.profile].fingerprint.clone(),
                     request: cell.request,
                 });
+                let dep_config = (!pending_verify_deps.is_empty()).then(|| dcfg.clone());
                 let check = move || -> Result<_, String> {
                     let pkg_verdicts = if contracts_verify::rust_mir::source::matches_build(
                         &extraction,
@@ -1176,7 +1187,7 @@ pub(crate) fn verify_rust_manifest(
                 }
 
                 // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
-                for (_, dep_crate) in &pending_verify_deps {
+                for (requested, dep_crate) in &pending_verify_deps {
                     let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
                     if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
                         let dep_text = read_regular_to_string(&dep_json)
@@ -1196,6 +1207,26 @@ pub(crate) fn verify_rust_manifest(
                         {
                             continue;
                         }
+                        let raw = &dep_report.extraction;
+                        let provider = raw.functions.first()
+                            .and_then(|f| f.mir_safety["provider_hash"].as_str())
+                            .filter(|p| !p.is_empty())
+                            .ok_or_else(|| format!("missing compiler provider for {dep_crate}"))?;
+                        if raw.crate_name != *dep_crate || raw.functions.iter().any(|f| {
+                            f.crate_name != *dep_crate || f.mir_safety["provider_hash"] != provider
+                        }) {
+                            return Err(format!("wrong compiler provider for {dep_crate}"));
+                        }
+                        let dependency = contracts_verify::evidence::RustDependency {
+                            package: requested.clone(),
+                            crate_name: raw.crate_name.clone(),
+                            provider: provider.to_owned(),
+                            compiler_sha256: compiler_digest(
+                                &dep_report, pinned, dep_config.as_ref().ok_or("missing dependency config")?,
+                            )?,
+                            target_ids: dep_report.units.iter().map(|u| u.id.clone()).collect(),
+                        };
+                        rust_builds.last_mut().ok_or("missing parent build")?.dependencies.push(dependency);
                         let dep_verdicts = verify_dep_extraction_verdicts(
                             &dep_report,
                             engine,
@@ -1232,6 +1263,10 @@ pub(crate) fn verify_rust_manifest(
         all_verdicts.extend(cell_verdicts);
     }
 
+    let missing = pending_verify_dep_crates(&args.verify_dep, &verified_dep_crates);
+    if !missing.is_empty() {
+        return Err(format!("no compiler extraction for requested dependencies {missing:?}"));
+    }
     if let Some(filter) = &args.target {
         if all_verdicts.is_empty() {
             return Err(format!(

@@ -399,7 +399,11 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
         let mut unsafe_assumptions = BTreeMap::new();
         for build in cell {
             let n = build.target_ids.len();
-            if n == 0 || build.delegations.len() != n || build.annotations.len() != n {
+            if !build.dependencies.is_empty()
+                || n == 0
+                || build.delegations.len() != n
+                || build.annotations.len() != n
+            {
                 return Err(invalid("incomplete feature build"));
             }
             for (i, id) in build.target_ids.iter().enumerate() {
@@ -442,6 +446,73 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
     Ok(result)
 }
 
+/// A package may contain library, binary, and benchmark builds. Only rustc
+/// invocations explicitly requested as dependencies contribute imports.
+pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<String>), GateError> {
+    let mut crates = BTreeMap::<String, usize>::new();
+    let mut receipts = BTreeSet::new();
+    for value in reports {
+        let report = VerificationReceipt::deserialize(value)?;
+        report
+            .verify_integrity()
+            .map_err(|e| invalid(e.to_string()))?;
+        if !receipts.insert(report.receipt_sha256)
+            || report.violated_count + report.unproved_count + report.tool_error_count != 0
+            || report.unlowered_clause_count != 0
+        {
+            return Err(invalid("duplicate or failed Rust dependency report"));
+        }
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut verdicts = report.verdicts.iter();
+        let mut consume = |ids: &[String]| -> Result<usize, GateError> {
+            let mut outstanding = 0;
+            for id in ids {
+                let v = verdicts
+                    .next()
+                    .ok_or_else(|| invalid("missing Cargo verdict"))?;
+                if id.trim().is_empty() || *id != v.target_id || !seen.insert(id.clone()) {
+                    return Err(invalid("mismatched or repeated Cargo target"));
+                }
+                outstanding += usize::from(!v.proof_status.is_discharged());
+            }
+            Ok(outstanding)
+        };
+        for build in report.rust_builds {
+            if build.feature_selection.is_some()
+                || !contracts_schema::is_valid_sha256_hex(&build.compiler_sha256)
+                || build.target_ids.len() != build.annotations.len()
+                || build.target_ids.len() != build.delegations.len()
+                || consume(&build.target_ids)? != 0
+            {
+                return Err(invalid("incomplete dependency parent build"));
+            }
+            for dep in build.dependencies {
+                if dep.crate_name.is_empty()
+                    || dep.package.replace('-', "_") != dep.crate_name
+                    || !names.insert(dep.crate_name.clone())
+                    || dep.provider.trim().is_empty()
+                    || dep.target_ids.is_empty()
+                    || !contracts_schema::is_valid_sha256_hex(&dep.compiler_sha256)
+                {
+                    return Err(invalid("missing or duplicate dependency compiler evidence"));
+                }
+                *crates.entry(dep.crate_name).or_default() += consume(&dep.target_ids)?;
+            }
+        }
+        if names.is_empty() || verdicts.next().is_some() {
+            return Err(invalid("missing or unmatched dependency inventory"));
+        }
+    }
+    let verified = crates.values().filter(|n| **n == 0).count();
+    let residual = crates
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(name, count)| format!("{name} ({count} unsupported)"))
+        .collect();
+    Ok((verified, residual))
+}
+
 pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile>, GateError> {
     let mut result = BTreeMap::new();
     for report in reports {
@@ -457,6 +528,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         let mut builds = BTreeSet::new();
         for build in &receipt.rust_builds {
             if build.feature_selection.is_some()
+                || !build.dependencies.is_empty()
                 || build.profile != name
                 || build.package.trim().is_empty()
                 || build.target.is_empty()
@@ -710,5 +782,55 @@ pub(super) fn compare(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CONTRACTS_RUST_DEP_REPORT from a package with a benchmark and dependencies"]
+    fn only_extracted_imports_count_as_dependencies() {
+        let path = std::env::var_os("CONTRACTS_RUST_DEP_REPORT").unwrap();
+        let mut report: VerificationReceipt =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        report.verify_integrity().unwrap();
+        assert!(report
+            .rust_builds
+            .iter()
+            .any(|b| { b.target.iter().any(|arg| arg == "--bench") && !b.target_ids.is_empty() }));
+        let expected = report
+            .rust_builds
+            .iter()
+            .map(|b| b.dependencies.len())
+            .sum::<usize>();
+        let original = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            imported_dependencies(std::slice::from_ref(&original)).unwrap(),
+            (expected, vec![])
+        );
+        assert!(imported_dependencies(&[original.clone(), original]).is_err());
+
+        let reject = |r: &mut VerificationReceipt| {
+            r.receipt_sha256 = r.compute_sha256().unwrap();
+            r.verify_integrity().unwrap();
+            assert!(imported_dependencies(&[serde_json::to_value(r).unwrap()]).is_err());
+        };
+        let i = report
+            .rust_builds
+            .iter()
+            .position(|b| !b.dependencies.is_empty())
+            .unwrap();
+        let dep = &mut report.rust_builds[i].dependencies[0];
+        dep.target_ids.swap(0, 1);
+        reject(&mut report);
+        let dep = &mut report.rust_builds[i].dependencies[0];
+        dep.target_ids.swap(0, 1);
+        let provider = std::mem::take(&mut dep.provider);
+        reject(&mut report);
+        report.rust_builds[i].dependencies[0].provider = provider;
+        report.rust_builds[i].dependencies.remove(0);
+        reject(&mut report);
     }
 }

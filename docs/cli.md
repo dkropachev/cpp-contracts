@@ -495,6 +495,14 @@ nothing. This inventory measures what the project declares. Functional
 proofs still require checked theorems, and independent provenance still
 requires separate evidence.
 
+A synchronous return proof can include a checked unsigned subtraction.
+For the branch `if x >= bound { ... } else { minuend - x }`, the compiler
+must show that the comparison and subtraction read the same input or
+direct field. Only the false edge may enter the subtraction block. With
+constant bounds, the kernels check that every input below the bound is at
+most the minuend and that both paths return. The functional postcondition
+and the interval safety check remain separate obligations.
+
 For suspending futures, the scheduler proof covers the path from a wake at a
 saved pending state to the next poll. The receipt checks both assumptions
 individually by exhibiting what fails when each is omitted. This gives no
@@ -520,6 +528,17 @@ or a Rust `--fail-on-regression` gate also requests replay. The
 report-only path checks internal consistency and cannot establish freshness.
 Feature shards and dependency-only reports have different scopes and cannot
 replace either workspace profile.
+
+Pass one `--dep-verify <report>` per dependency group. Each report must
+come from a single parent package and a configured profile. These inputs
+trigger live replay. The verifier rebuilds each requested dependency from
+the offline Cargo graph after the measured workspace passes. It compares
+the parent, compiler digests, providers, ordered target IDs and verdicts
+against the sealed report. Only explicitly extracted dependencies count.
+For example, a benchmark with its own crate name remains a parent build.
+Missing dependencies or duplicate reports fail the check. Conditional
+dependency coverage retains its premises and cannot discharge a workspace
+call by name.
 
 Use `--rust-cache-report cache-replay.json` together with `--rust-target-dir`
 to measure two live passes per profile. The first starts with an empty proof
