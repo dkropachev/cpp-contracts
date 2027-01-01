@@ -126,10 +126,11 @@ impl RustTargetKind {
         }
     }
 
-    /// Expected `rustc --crate-name` for this target.
-    pub fn target_crate_name(&self, default_pkg: &str) -> String {
+    /// Expected `rustc --crate-name` for this target. For libraries,
+    /// supply the target name resolved by [library_crate_name].
+    pub fn target_crate_name(&self, library: &str) -> String {
         match self {
-            Self::Lib => default_pkg.replace('-', "_"),
+            Self::Lib => library.to_owned(),
             Self::Bin(name) | Self::Example(name) | Self::Bench(name) => name.replace('-', "_"),
         }
     }
@@ -622,7 +623,80 @@ pub(crate) fn is_safe_cargo_identifier(s: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
 }
 
-/// Construct the exact Cargo invocation plan without side effects.
+/// Resolve Cargo's actual library target, including explicit `[lib].name`,
+/// for the selected workspace package. Never infer it from the package name.
+pub fn library_crate_name(
+    manifest: &Path,
+    package: &str,
+    toolchain: Option<&str>,
+) -> Result<String, RustFrontendError> {
+    #[derive(Deserialize)]
+    struct Workspace {
+        packages: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        targets: Vec<Target>,
+    }
+    #[derive(Deserialize)]
+    struct Target {
+        name: String,
+        kind: Vec<String>,
+    }
+
+    let _ = open_regular_no_symlink(manifest)?;
+    let mut cmd = Command::new("cargo");
+    if let Some(tc) = toolchain {
+        if !is_safe_cargo_identifier(tc) {
+            return Err(RustFrontendError::Driver(format!(
+                "invalid Rust toolchain specifier `{tc}`"
+            )));
+        }
+        cmd.arg(format!("+{tc}"));
+    }
+    let output = cmd
+        .args([
+            "metadata",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+        .map_err(|e| RustFrontendError::Driver(format!("cargo metadata failed: {e}")))?;
+    if !output.status.success() {
+        return Err(RustFrontendError::Driver(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let workspace: Workspace = serde_json::from_slice(&output.stdout)
+        .map_err(|e| RustFrontendError::Driver(format!("invalid cargo metadata: {e}")))?;
+    let mut libs = workspace
+        .packages
+        .into_iter()
+        .filter(|p| p.name == package)
+        .flat_map(|p| p.targets)
+        .filter(|t| {
+            t.kind.iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "cdylib" | "dylib" | "staticlib" | "proc-macro"
+                )
+            })
+        });
+    match (libs.next(), libs.next()) {
+        (Some(lib), None) => Ok(lib.name),
+        _ => Err(RustFrontendError::Driver(format!(
+            "expected one Cargo library target for package `{package}`"
+        ))),
+    }
+}
+
+/// Construct the driver plan and resolve ordinary library targets with Cargo metadata.
 ///
 /// - When using `Check` or `Build`: requires exactly one package and a file `output_path`.
 /// - When using `Coverage`: requires one or more distinct valid packages and a
@@ -772,14 +846,17 @@ pub fn build_driver_plan(
         nonce.clone(),
     );
     let target_crates: Vec<String> = match &config.target_kind {
+        RustTargetKind::Lib if config.mode != DriverMode::Coverage => vec![library_crate_name(
+            &config.manifest_path,
+            &config.packages[0],
+            config.toolchain.as_deref(),
+        )?],
         RustTargetKind::Lib => config
             .packages
             .iter()
             .map(|p| p.replace('-', "_"))
             .collect(),
-        other => vec![other.target_crate_name(
-            config.packages.first().map(String::as_str).unwrap_or(""),
-        )],
+        other => vec![other.target_crate_name("")],
     };
     env.insert(
         "CPP_CONTRACTS_RUST_TARGET_CRATE".to_string(),
@@ -1016,7 +1093,18 @@ fn selected_crate(plan: &DriverInvocationPlan, profile: &str) -> Result<String, 
             }
             name.replace('-', "_")
         }
-        None => package.replace('-', "_"),
+        None if has_lib => {
+            let manifest = argument("--manifest-path").ok_or_else(|| {
+                RustFrontendError::Driver("expected one manifest in driver plan".into())
+            })?;
+            let toolchain = plan.args.first().and_then(|arg| arg.strip_prefix('+'));
+            library_crate_name(Path::new(manifest), package, toolchain)?
+        }
+        None => {
+            return Err(RustFrontendError::Driver(
+                "missing Cargo target selection".into(),
+            ))
+        }
     };
     let env = |key: &str| plan.env.get(key).map(String::as_str);
     if !valid_package(package)

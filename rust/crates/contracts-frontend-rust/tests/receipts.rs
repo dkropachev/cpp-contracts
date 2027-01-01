@@ -347,6 +347,8 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
         "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
+    fs::create_dir(temp.path().join("src")).unwrap();
+    fs::write(temp.path().join("src/lib.rs"), "").unwrap();
     let pinned = PinnedDriver::locate_and_pin(&manifest, None).unwrap();
     let cfg = DriverConfig {
         manifest_path: manifest,
@@ -396,6 +398,12 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
     );
     assert!(execute_driver_plan(&cov_plan, "dev").is_err());
     let mut plan = build(&cfg).unwrap();
+    assert_eq!(plan.env["CPP_CONTRACTS_RUST_TARGET_CRATE"], "other");
+    assert!(build(&DriverConfig {
+        packages: vec!["absent".into()],
+        ..cfg.clone()
+    })
+    .is_err());
     // Substitute a fixed compiler response so its nonce matches but its crate does not.
     plan.program = "sh".into();
     plan.args.splice(

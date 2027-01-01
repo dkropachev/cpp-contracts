@@ -7747,7 +7747,9 @@ fn main() {
         .is_some_and(|wanted| wanted.split(',').any(|name| name == crate_name));
     let include_proc_macros =
         coverage || explicitly_targeted || env::var_os("CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS").is_some();
-    if (crate_type == "proc-macro" && !include_proc_macros) || crate_name == "build_script_build" {
+    if (crate_type == "proc-macro" && !include_proc_macros)
+        || (crate_type == "bin" && crate_name == "build_script_build")
+    {
         pass_through(actual_rustc, rustc_args);
     }
     if !is_verified_dep {

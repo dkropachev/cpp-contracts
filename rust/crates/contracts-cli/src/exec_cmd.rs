@@ -2001,7 +2001,12 @@ fn run_rust_m2_pipeline(
     let codegen_antt_digests = packaged_codegen_antt_digests()
         .map_err(|e| format!("failed to load packaged M2 codegen AnTT digests: {e}"))?;
 
-    let crate_ident = package.replace('-', "_");
+    let crate_ident = contracts_frontend_rust::driver::library_crate_name(
+        &manifest_path,
+        package,
+        Some(PINNED_NIGHTLY),
+    )
+    .map_err(|e| format!("M2 library target selection failed: {e}"))?;
     let work_dir = tempfile::tempdir().map_err(|e| format!("tempdir error: {e}"))?;
     let mut prof_evidence = Vec::new();
     let mut total_rlib_members = 0usize;

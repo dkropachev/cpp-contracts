@@ -204,13 +204,17 @@ fn pinned_driver_sha256_symlink_and_plan() {
         assert!(PinnedDriver::locate_and_pin(&link, Some(&expected_sha)).is_err());
     }
 
-    // Build deterministic Cargo invocation plan
+    // Build deterministic Cargo invocation plans for an explicit binary
+    // and for the workspace library, which has a custom target name.
     let manifest = tmp.path().join("Cargo.toml");
     fs::write(
         &manifest,
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\n[lib]\nname = \"custom_core\"\n",
     )
     .unwrap();
+    fs::create_dir(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    fs::write(tmp.path().join("src/main.rs"), "fn main() {}").unwrap();
     let cfg = DriverConfig {
         manifest_path: manifest,
         packages: vec!["demo-core".to_string()],
@@ -220,11 +224,12 @@ fn pinned_driver_sha256_symlink_and_plan() {
         toolchain: Some("nightly-2026-08-20".to_string()),
         target_dir: tmp.path().join("target"),
         mode: DriverMode::Build,
-        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        target_kind: contracts_frontend_rust::RustTargetKind::Bin("demo-core".into()),
         extra_cfgs: Vec::new(),
         rustflags: Vec::new(),
     };
-    let plan = build_driver_plan(&cfg, pinned, tmp.path().join("out.json"), "nonce-42").unwrap();
+    let plan =
+        build_driver_plan(&cfg, pinned.clone(), tmp.path().join("out.json"), "nonce-42").unwrap();
     assert_eq!(plan.program, "cargo");
     assert!(plan.args.contains(&"+nightly-2026-08-20".to_string()));
     assert!(plan.args.contains(&"--no-default-features".to_string()));
@@ -245,6 +250,23 @@ fn pinned_driver_sha256_symlink_and_plan() {
             .map(String::as_str),
         Some("demo_core")
     );
+
+    let lib = DriverConfig {
+        toolchain: None,
+        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        ..cfg
+    };
+    let plan = build_driver_plan(&lib, pinned, tmp.path().join("lib.json"), "lib").unwrap();
+    assert_eq!(plan.env["CPP_CONTRACTS_RUST_TARGET_CRATE"], "custom_core");
+    // Cargo now resolves the default `demo_core` name. Reject the stale
+    // serialized selection before any driver invocation.
+    fs::write(
+        &lib.manifest_path,
+        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let err = contracts_frontend_rust::execute_driver_plan(&plan, "dev").unwrap_err();
+    assert!(err.to_string().contains("driver plan disagrees"), "{err}");
 }
 
 fn build_test_feature_space() -> FeatureSpace {

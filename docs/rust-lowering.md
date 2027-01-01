@@ -1,7 +1,10 @@
 # Preservation through optimized Rust MIR
 
 `contracts exec rust --check-mir` checks the library of one Cargo package.
-The default profiles are `rust-dev` and `rust-release`. Each profile has
+The driver resolves the exact workspace package and library target from
+locked Cargo metadata, including a custom `[lib]` name. It rechecks the
+selection before executing the plan. The default profiles are `rust-dev`
+and `rust-release`. Each profile has
 its own build identity and result. The endpoint is the MIR that rustc
 supplies to code generation. LLVM, object code, executable correctness,
 source contracts and progress remain separate obligations.
@@ -81,8 +84,9 @@ direct reads and writes. Each write appears in order, including overwritten
 values. The checker tracks storage on each MIR path. Locals without
 storage markers are always live. A `StorageLive` starts a fresh,
 uninitialized lifetime and `StorageDead` ends it. Reads and writes to
-dead slots block the proof. A normal exit includes the return value and final cell. The source
-implicitly drops one untouched owned parameter that requires destruction.
+dead slots block the proof. A normal exit includes the return value and
+final cell. The source implicitly drops one untouched owned parameter that
+requires destruction.
 Each MIR graph must explicitly drop that same argument at the right point.
 A drop is an observable interaction with normal and panic continuations.
 The proof compares both continuations, including unwind or abort. The

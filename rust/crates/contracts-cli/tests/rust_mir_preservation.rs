@@ -53,6 +53,7 @@ fn run(cmd: &mut Command, expected: i32) -> Value {
 
 fn check_profile(profile: &Value, count: usize) {
     let build = &profile["build"];
+    assert_eq!(build["compiler"]["crate"], "renamed_exchange");
     let instances = profile["instances"].as_object().unwrap();
     let rows = build["inventory"]["instances"].as_array().unwrap();
     assert_eq!(rows.len(), instances.len());
