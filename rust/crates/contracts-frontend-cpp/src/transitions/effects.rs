@@ -11,6 +11,9 @@ pub struct Program {
     pub functions: BTreeMap<String, Function>,
     pub fields: BTreeMap<String, Field>,
     pub gaps: BTreeSet<String>,
+    /// Records whose storage or implicit subobject effects require a richer model.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsupported_layouts: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +45,10 @@ pub struct Term {
 #[serde(rename_all = "kebab-case", tag = "kind", content = "value")]
 pub enum Effect {
     Sequence,
+    DefaultValue,
+    DoWhile,
+    Text,
+    NoReturn,
     Branch,
     Conditional,
     Return,
@@ -59,6 +66,7 @@ pub enum Effect {
     Delegate(String),
     Invoke(String),
     ExternalMember(String),
+    Virtual { symbol: String, signature: String },
     ExternalCall { name: String, signature: String },
     Standard(String),
     Cast(String),
@@ -94,6 +102,7 @@ fn offset(n: &Value) -> Option<u64> {
 
 #[derive(Default)]
 pub struct Index<'a> {
+    unsupported_layouts: BTreeSet<String>,
     members: BTreeMap<&'a str, (String, &'a Value)>,
     locals: BTreeMap<&'a str, u64>,
     constructors: BTreeMap<(String, String), Vec<&'a str>>,
@@ -111,6 +120,19 @@ impl<'a> Index<'a> {
     }
 
     fn collect(&mut self, record: &'a Value, owner: &str) {
+        if record["tagUsed"] == "union"
+            || record["bases"]
+                .as_array()
+                .is_some_and(|bases| !bases.is_empty())
+            || inner(record).any(|field| {
+                field["kind"] == "FieldDecl"
+                    && (field["isBitfield"] == true
+                        || field["name"].as_str().is_none()
+                        || offset(field).is_none())
+            })
+        {
+            self.unsupported_layouts.insert(owner.into());
+        }
         for n in inner(record) {
             if n["isImplicit"] == true {
                 continue;
@@ -147,6 +169,7 @@ impl<'a> Index<'a> {
             functions: BTreeMap::new(),
             fields: BTreeMap::new(),
             gaps: BTreeSet::new(),
+            unsupported_layouts: self.unsupported_layouts.clone(),
         };
         if self.function(text(method, "id"), &mut p).is_none() {
             p.gaps.insert("missing entry definition".into());
@@ -257,6 +280,17 @@ impl<'a> Index<'a> {
             {
                 Branch
             }
+            "CXXDefaultInitExpr" if count == 0 || (count == 1 && n["hasRewrittenInit"] == true) => {
+                DefaultValue
+            }
+            "DoStmt" if count == 2 => DoWhile,
+            "StringLiteral" if count == 0 => Text,
+            "PredefinedExpr" if count == 1 && args[0]["kind"] == "StringLiteral" => Text,
+            "CXX11NoReturnAttr" if count == 0 => NoReturn,
+            "AttributedStmt" if count == 2 && args[0]["kind"] == "UnlikelyAttr" => {
+                args.remove(0);
+                Sequence
+            }
             "ConditionalOperator" if count == 3 => Conditional,
             "ReturnStmt" if count <= 1 => Return,
             "CXXThrowExpr" => Throw,
@@ -266,6 +300,17 @@ impl<'a> Index<'a> {
             "CXXBoolLiteralExpr" if count == 0 => Boolean(n["value"].as_bool()?),
             "ParmVarDecl" if count == 0 => Parameter(offset(n)?),
             "VarDecl" if count == 1 && n.get("storageClass").is_none() => Local(offset(n)?),
+            "DeclRefExpr"
+                if count == 0
+                    && n["referencedDecl"]["kind"] == "VarDecl"
+                    && n["referencedDecl"]["name"] == "nullopt"
+                    && self.standard.contains(&(
+                        "nullopt".into(),
+                        n["referencedDecl"]["id"].as_str()?.to_owned(),
+                    )) =>
+            {
+                Standard("nullopt".into())
+            }
             "DeclRefExpr" if count == 0 => {
                 Read(*self.locals.get(n["referencedDecl"]["id"].as_str()?)?)
             }
@@ -296,8 +341,15 @@ impl<'a> Index<'a> {
                 };
                 args[0] = receiver;
                 let id = callee["referencedMemberDecl"].as_str()?;
-                if self.members.contains_key(id) {
-                    Invoke(self.function(id, p)?)
+                if let Some((_, decl)) = self.members.get(id) {
+                    if decl["virtual"] == true {
+                        Virtual {
+                            symbol: decl["mangledName"].as_str()?.into(),
+                            signature: ty(decl).into(),
+                        }
+                    } else {
+                        Invoke(self.function(id, p)?)
+                    }
                 } else {
                     ExternalMember(callee["name"].as_str()?.into())
                 }
@@ -324,12 +376,16 @@ impl<'a> Index<'a> {
                 let name = decl["name"].as_str()?;
                 args.remove(0);
                 let found = &f["foundReferencedDecl"];
-                if found["kind"] == "FunctionTemplateDecl"
+                let rethrow = name == "rethrow_exception"
+                    && self
+                        .standard
+                        .contains(&(name.to_owned(), decl["id"].as_str()?.to_owned()));
+                let template = found["kind"] == "FunctionTemplateDecl"
                     && found["name"] == name
-                    && found["id"]
-                        .as_str()
-                        .is_some_and(|id| self.standard.contains(&(name.to_owned(), id.to_owned())))
-                {
+                    && found["id"].as_str().is_some_and(|id| {
+                        self.standard.contains(&(name.to_owned(), id.to_owned()))
+                    });
+                if rethrow || template {
                     Standard(name.into())
                 } else {
                     ExternalCall {

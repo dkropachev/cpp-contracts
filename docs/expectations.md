@@ -189,3 +189,54 @@ match the global standard library in that translation unit. The source
 digest covers the actual file or isolated edit. The compilation identity
 also binds the probe and included files. Missing semantic support for a
 resource model leaves the expectation unproved.
+
+### Conditional proofs for counted resources
+
+A reviewed resource model can describe a serial client of one unsigned
+64-bit counter, one optional completion object and handles that point to
+that resource. The model is a supplementary component contract. Its
+requires and ensures expressions are checked against the implementation
+and the expectation separately. The model pins the entire adjacent
+sidecar by SHA-256. This proof concerns the projected contract. It does
+not discharge unrelated clauses or establish the behavior of external
+library code.
+
+Select the resource and owner by qualified type, the pointer, counter and
+optional by qualified field, and setup operations by their full method
+bindings. Declare initialization, direct acquisition, acquisition through
+a handle constructor and sealing. The operation map uses the same method
+bindings as the inventory. Its roles distinguish a Boolean attempt, a
+throwing admission, direct and optional factories, a retaining copy, a
+transfer, release, a matching decrement and a single seal. Roles specify
+the valid caller state and argument types. The extracted program determines
+what actually happens on each path.
+
+The caller excludes overflow, unmatched decrements and repeated sealing.
+A live handle owns one unit and implies a positive count. A transfer
+uses a fresh destination. Declare all assumptions, including serial use,
+the exception provider, observer-only bookkeeping and completion semantics.
+The verifier resolves the standard move, exchange, optional construction,
+null sentinel and rethrow declarations in the same translation unit.
+Unsupported effects on executed paths block proof. Calls on the reviewed
+observer fields and the completion object are explicit conditional
+boundaries. No external library implementation earns credit from these
+assumptions.
+
+The input observations are `count`, `closed`, `live`, `attempting`, `closing`
+and `matching`. The last three describe the current call. Outputs are
+`next_count`, `next_closed`, `next_live`, `peer_live`, `ready` and `admitted`.
+The verifier separates zero, one, two, the remaining interior counts and
+the largest representable value. It keeps the count symbolic throughout
+each interval and checks each zero test and intermediate update. It also
+checks conservation of units, completion readiness, the component contract,
+domain coverage and implication. Each operation needs a reachable trigger.
+A witness starts with the actual constructor and executes the required
+calls. The witness search uses up to two outstanding units. A missing
+witness blocks the proof, even when the universal conditions hold.
+
+Every condition retains its original inputs, goal and path. Within a
+proof, identical quantified propositions share a theorem. The receipt
+maps every condition to its theorem and binds the complete condition list
+to the freshly compiled programs and kernel batches. For a refutation the
+edited program must also reach the observation. An incomplete classification
+cannot establish equivalence.

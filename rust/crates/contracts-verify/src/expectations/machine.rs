@@ -1,6 +1,7 @@
 //! Exhaustive receiver traces, with separate verification conditions for
 //! each source step, contract, invariant, domain and behavioral observation.
 mod equivalence;
+pub(super) mod resource;
 use super::*;
 use contracts_frontend_cpp::transitions::{Edge, Flow, Predicate};
 use contracts_ir::BlockId;

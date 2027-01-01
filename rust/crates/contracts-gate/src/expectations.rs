@@ -684,6 +684,7 @@ pub(crate) fn assess_inputs(
                 if let Binding::Transition { implementation, .. } = &e.binding {
                     if prove {
                         if let Some(i) = implementation {
+                            out.conditional |= i.resource_model.is_some();
                             let Some(flags) = profile_overrides.get(profile) else {
                                 // A coverage scan may run before any build has supplied
                                 // its header settings. Keep that profile unverified.

@@ -1,5 +1,6 @@
 //! Only a checked baseline authorizes a fresh source mutation proof.
 use super::*;
+use machine::resource::Model;
 use mutations::{Edit, Outcome, OPERATOR_VERSION};
 use sources::Record;
 
@@ -32,7 +33,12 @@ impl Record {
         };
         self.check_baseline(profile, flags)?;
         let mut receipt = self.evidence(binding).map_err(ScalarError::Unsupported)?;
-        let safety = match self.receiver_proof(e) {
+        let model = Model::load(root, inputs, e, binding)?;
+        let baseline = match &model {
+            Some(m) => m.verify(self, e, None).map(|(_, receipt)| receipt),
+            None => self.receiver_proof(e),
+        };
+        let safety = match baseline {
             Ok(receipt) => receipt,
             Err(ScalarError::Invalid(reason)) => return Err(ScalarError::Invalid(reason)),
             Err(err) => json!({"passed":false,"gaps":[err.to_string()]}),
@@ -75,8 +81,14 @@ impl Record {
                 let mut observation = json!(edit);
                 observation["id"] = json!(id);
                 observation["operation"] = json!(op);
-                let (outcome, reason) =
-                    self.evaluate_edit(e, method, &edit, compile, passed, &mut observation)?;
+                let (outcome, reason) = self.evaluate_edit(
+                    e,
+                    method,
+                    &edit,
+                    model.as_ref(),
+                    &mut observation,
+                    (compile, passed),
+                )?;
                 observation["outcome"] = json!(outcome);
                 observation["reason"] = json!(reason);
                 assessment.required += usize::from(outcome != Outcome::Equivalent);
@@ -96,9 +108,9 @@ impl Record {
         e: &Expectation,
         method: &Method,
         edit: &Edit,
-        compile: bool,
-        passed: bool,
+        model: Option<&Model>,
         observation: &mut Value,
+        (compile, passed): (bool, bool),
     ) -> Result<(Outcome, String), ScalarError> {
         if compile {
             let compiled = self
@@ -127,7 +139,17 @@ impl Record {
                 "transition baseline lacks a checked implementation proof".into(),
             ));
         }
-        match self.receiver_mutant(e, method, edit) {
+        let result = match model {
+            Some(m) => m
+                .verify(self, e, Some((method, edit)))
+                .and_then(|(outcome, evidence)| {
+                    outcome
+                        .map(|o| (o, evidence))
+                        .ok_or_else(|| ScalarError::Invalid("missing resource outcome".into()))
+                }),
+            None => self.receiver_mutant(e, method, edit),
+        };
+        match result {
             Ok((outcome, evidence)) => {
                 observation["evidence"]["result"] = evidence;
                 let reason = match outcome {
