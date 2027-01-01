@@ -428,6 +428,7 @@ pub fn build_scorecard_from_reports(
             vec![verify]
         };
         let rust_profiles = rust::collect(&reports)?;
+        let spec_richness = Some(rust::specifications(&rust_profiles));
         let mut card = aggregate_rust_metrics(
             verify,
             matrix,

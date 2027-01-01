@@ -1084,6 +1084,7 @@ pub(crate) fn verify_rust_manifest(
                 no_default_features: *cell_no_default,
                 compiler_sha256,
                 target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
+                annotations: extraction.units.iter().map(|u| u.annotation.clone()).collect(),
                 delegations: extraction.units.iter().map(|unit| {
                     let f = &raw.functions[unit.function_index];
                     contracts_verify::rust_mir::delegations::Delegations::extract(f)

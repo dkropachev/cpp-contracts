@@ -50,6 +50,7 @@ fn inventory(
                     selection.plan_sha256 == plan.fingerprint && selection.request == cell.request
                 })
                 || build.target_ids.len() != build.delegations.len()
+                || build.target_ids.len() != build.annotations.len()
                 || build.target_ids.is_empty()
             {
                 return Err(format!(

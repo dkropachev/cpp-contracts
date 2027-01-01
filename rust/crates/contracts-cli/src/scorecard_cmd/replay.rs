@@ -201,6 +201,12 @@ mod tests {
         let card = score(&live).unwrap();
         let profile = card.rust_profiles.values().next().unwrap();
         assert_eq!(profile.targets.len(), live.target_count);
+        assert_eq!(profile.specifications.total_targets, live.target_count);
+        assert_eq!(
+            card.depth.l2_spec_richness.as_ref(),
+            Some(&profile.specifications)
+        );
+        assert_eq!(profile.specifications.provenance.independent, 0);
         assert_eq!(
             profile.counts.executable_preservation.outstanding,
             live.target_count
@@ -247,6 +253,31 @@ mod tests {
         reseal(&mut changed);
         compare(&changed, &live).unwrap();
 
+        let mut shortened = live.clone();
+        shortened.rust_builds[0].annotations.pop();
+        reseal(&mut shortened);
+        assert!(score(&shortened).is_err());
+        assert!(compare(&shortened, &live).is_err());
+
+        let mut erased = live.clone();
+        let annotation = erased
+            .rust_builds
+            .iter_mut()
+            .flat_map(|b| &mut b.annotations)
+            .find(|a| {
+                a.as_ref().is_some_and(|m| {
+                    m.ensures
+                        .iter()
+                        .any(|e| !contracts_sidecar::parser::is_trivial_tautology(e))
+                })
+            })
+            .expect("the live project must have a concrete specification");
+        *annotation = None;
+        reseal(&mut erased);
+        assert!(compare(&erased, &live).is_err());
+        let weakened = score(&erased).unwrap();
+        assert!(!compare_scorecards(&weakened, &card).passed);
+
         let ids = &mut changed.rust_builds[0].target_ids;
         ids.push(ids[0].clone());
         reseal(&mut changed);
@@ -287,6 +318,7 @@ mod tests {
             {
                 build.target_ids.remove(i);
                 build.delegations.remove(i);
+                build.annotations.remove(i);
             }
         }
         reseal(&mut omitted);

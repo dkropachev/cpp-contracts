@@ -41,6 +41,8 @@ pub struct RustBuild {
     pub no_default_features: bool,
     pub compiler_sha256: String,
     pub target_ids: Vec<String>,
+    /// Metadata from the same rustc definitions, in target_ids order.
+    pub annotations: Vec<Option<contracts_frontend_rust::ContractMetadata>>,
     pub delegations: Vec<crate::rust_mir::delegations::Delegations>,
 }
 

@@ -16,6 +16,7 @@ pub struct RustProfile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub targets: BTreeMap<String, RustTarget>,
     pub counts: Dimensions<Counts>,
+    pub specifications: SpecRichnessSummary,
     pub dependencies: DependencyCounts,
 }
 
@@ -79,11 +80,60 @@ pub struct RustTarget {
     pub delegations: Delegations,
     pub qualified_name: String,
     pub source_file: String,
+    pub specification: Specification,
     pub dimensions: Dimensions<ProofStatus>,
     pub source_boundaries: Vec<String>,
     pub progress_premises: Vec<String>,
     pub proofs: BTreeMap<String, Vec<String>>,
     pub structural_termination: bool,
+}
+
+/// A nontrivial postcondition is a declaration. Its proof and independent
+/// adequacy are separate dimensions, even when the contract comes from a derive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Specification {
+    Pending,
+    Unwind,
+    Placeholder,
+    Postcondition,
+}
+
+impl Specification {
+    fn read(annotation: Option<&contracts_frontend_rust::ContractMetadata>) -> Self {
+        match annotation {
+            None => Self::Pending,
+            Some(a)
+                if a.ensures
+                    .iter()
+                    .any(|e| !contracts_sidecar::parser::is_trivial_tautology(e)) =>
+            {
+                Self::Postcondition
+            }
+            Some(a) if a.exits.is_some() => Self::Unwind,
+            Some(_) => Self::Placeholder,
+        }
+    }
+
+    fn record(self, counts: &mut SpecRichnessSummary) {
+        counts.total_targets += 1;
+        // The inline annotation does not establish independent provenance.
+        counts.provenance.unspecified += 1;
+        match self {
+            Self::Pending => counts.pending += 1,
+            Self::Unwind => counts.throws_or_decl_only += 1,
+            Self::Placeholder => counts.opaque_placeholder += 1,
+            Self::Postcondition => counts.concrete_functional += 1,
+        }
+    }
+}
+
+pub(super) fn specifications(profiles: &BTreeMap<String, RustProfile>) -> SpecRichnessSummary {
+    let mut counts = SpecRichnessSummary::default();
+    for target in profiles.values().flat_map(|p| p.targets.values()) {
+        target.specification.record(&mut counts);
+    }
+    counts
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +217,7 @@ impl RustTarget {
         v: &TargetVerdict,
         compiler_sha256: String,
         delegations: Delegations,
+        specification: Specification,
     ) -> Result<Self, GateError> {
         use ProofStatus::{Conditional, Proved, Unproved};
         let checked = matches!(v.proof_status, Proved | Conditional);
@@ -254,6 +305,7 @@ impl RustTarget {
         Ok(Self {
             compiler_sha256,
             delegations,
+            specification,
             qualified_name: v.qualified_name.clone(),
             source_file: v.source_file.clone(),
             dimensions: Dimensions {
@@ -294,6 +346,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 || build.package.trim().is_empty()
                 || build.target.is_empty()
                 || build.delegations.len() != build.target_ids.len()
+                || build.annotations.len() != build.target_ids.len()
                 || build.target_ids.is_empty()
                 || !contracts_schema::is_valid_sha256_hex(&build.compiler_sha256)
                 || !builds.insert((
@@ -305,9 +358,15 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
             {
                 return Err(invalid(format!("invalid or duplicate build in {name}")));
             }
-            for (id, links) in build.target_ids.iter().zip(&build.delegations) {
+            for ((id, links), annotation) in build
+                .target_ids
+                .iter()
+                .zip(&build.delegations)
+                .zip(&build.annotations)
+            {
+                let spec = Specification::read(annotation.as_ref());
                 if inventory
-                    .insert(id, (&build.compiler_sha256, links))
+                    .insert(id, (&build.compiler_sha256, links, spec))
                     .is_some()
                 {
                     return Err(invalid(format!(
@@ -318,14 +377,16 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         }
         let mut targets = BTreeMap::new();
         let mut counts = Dimensions::default();
+        let mut specifications = SpecRichnessSummary::default();
         for verdict in &receipt.verdicts {
-            let (digest, links) = inventory.remove(&verdict.target_id).ok_or_else(|| {
+            let (digest, links, spec) = inventory.remove(&verdict.target_id).ok_or_else(|| {
                 invalid(format!(
                     "unmatched or duplicate target {} in {name}",
                     verdict.target_id
                 ))
             })?;
-            let target = RustTarget::read(verdict, digest.clone(), links.clone())?;
+            let target = RustTarget::read(verdict, digest.clone(), links.clone(), spec)?;
+            spec.record(&mut specifications);
             counts.record(&target.dimensions);
             if verdict.target_id.trim().is_empty()
                 || targets.insert(verdict.target_id.clone(), target).is_some()
@@ -348,6 +409,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 dependencies: dependencies(&targets)?,
                 targets,
                 counts,
+                specifications,
             },
         );
     }
@@ -387,7 +449,15 @@ pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateErr
         return Err(invalid("wrong baseline fingerprint"));
     }
     for profile in card.rust_profiles.values() {
-        if profile.target_count == 0
+        let s = &profile.specifications;
+        if s.total_targets != profile.target_count
+            || s.deleted_compile_time != 0
+            || s.concrete_functional
+                .checked_add(s.opaque_placeholder)
+                .and_then(|n| n.checked_add(s.throws_or_decl_only))
+                .and_then(|n| n.checked_add(s.pending))
+                != Some(profile.target_count)
+            || profile.target_count == 0
             || !contracts_schema::is_valid_sha256_hex(&profile.targets_sha256)
             || !contracts_schema::is_valid_sha256_hex(&profile.receipt_sha256)
             || (!profile.targets.is_empty()
@@ -426,6 +496,9 @@ pub(super) fn render(card: &VerificationScorecard) -> String {
                 count.proved, count.conditional, count.outstanding
             );
         }
+        let s = &profile.specifications;
+        let _ = writeln!(out, "\nCompiler declarations include {} postconditions, {} placeholders, {} unwind-only and {} pending targets.",
+            s.concrete_functional, s.opaque_placeholder, s.throws_or_decl_only, s.pending);
         let deps = &profile.dependencies;
         let _ = writeln!(out,
             "\nWorkspace calls and drops have {} unconditional safety proofs, {} outstanding obligations and {} provider mismatches. {} edges have no matching workspace definition. {} targets have unresolved dispatch and {} have unresolved drop glue.",
@@ -467,6 +540,17 @@ pub(super) fn compare(
             regressions.push(format!("missing Rust profile {name}"));
             continue;
         };
+        let before = prior.specifications.concrete_functional as u128;
+        let after = now.specifications.concrete_functional as u128;
+        if now.target_count < prior.target_count
+            || after < before
+            || after * (prior.target_count as u128) < before * (now.target_count as u128)
+        {
+            regressions.push(format!(
+                "{name} specification coverage regressed from {before}/{} to {after}/{}",
+                prior.target_count, now.target_count
+            ));
+        }
         for ((label, a), (_, b)) in now.counts.entries().into_iter().zip(prior.counts.entries()) {
             let before = (b.proved + b.conditional) as u128;
             let after = (a.proved + a.conditional) as u128;

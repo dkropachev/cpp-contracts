@@ -483,6 +483,16 @@ glue are counted separately, even if other calls are resolved.
 When rustc skips HIR hashes for an executable, local references are
 restricted to that single extraction.
 
+Each Cargo build includes the decoded rustc contract metadata in the same
+order as its target identities. Missing metadata stays in the denominator.
+The per-profile `specifications` counts distinguish nontrivial postconditions,
+placeholders, unwind-only annotations and missing annotations. The L2 summary
+counts target occurrences across profiles. A generated method contributes
+its own annotation. Source comments and disabled declarations contribute
+nothing. This inventory measures what the project declares. Functional
+proofs still require checked theorems, and independent provenance still
+requires separate evidence.
+
 For suspending futures, the scheduler proof covers the path from a wake at a
 saved pending state to the next poll. The receipt checks both assumptions
 individually by exhibiting what fails when each is omitted. This gives no
