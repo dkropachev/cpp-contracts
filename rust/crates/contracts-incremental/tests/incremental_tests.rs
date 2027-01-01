@@ -2579,6 +2579,7 @@ fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
     v3.target_id = "clang:t3".to_string();
     v3.qualified_name = "demo::with_gate".to_string();
     let receipt = contracts_verify::VerificationReceipt {
+        rust_builds: Vec::new(),
         schema_version: 1,
         kind: "contracts-verification-receipt".to_string(),
         profile: "c++23-dev".to_string(),

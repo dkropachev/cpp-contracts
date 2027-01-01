@@ -402,6 +402,7 @@ fn resolve_manifest_targets(
     include_bins: bool,
     include_examples: bool,
     include_benches: bool,
+    schedule: Option<&mut BTreeMap<String,usize>>,
 ) -> Result<Vec<(String, RustTargetKind, Vec<String>)>, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
@@ -528,6 +529,9 @@ fn resolve_manifest_targets(
             "manifest `{}` defines no matching Cargo targets to verify",
             manifest_path.display()
         ));
+    }
+    if let Some(order) = schedule {
+        *order = schedule::package_order(&meta, &selected);
     }
     Ok(selected)
 }
@@ -726,9 +730,12 @@ fn apply_verify_dep_env(
     );
 }
 
+mod grouped;
+mod schedule;
 mod feature_plan;
+pub(crate) mod reconcile;
 
-fn verify_rust_manifest(
+pub(crate) fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
     args: &VerifyArgs,
@@ -769,6 +776,8 @@ fn verify_rust_manifest(
     let want_examples =
         args.examples || args.all_targets || cfg_kinds.iter().any(|k| k == "example");
     let want_benches = args.benches || args.all_targets || cfg_kinds.iter().any(|k| k == "bench");
+    let mut schedule = BTreeMap::new();
+    let reorder = args.cargo_check && args.verify_dep.is_empty() && args.library_inventory.is_none();
     let targets = resolve_manifest_targets(
         &manifest_path,
         args.package.as_deref(),
@@ -776,6 +785,7 @@ fn verify_rust_manifest(
         want_bins,
         want_examples,
         want_benches,
+        reorder.then_some(&mut schedule),
     )?;
     let packages: Vec<String> = targets
         .iter()
@@ -828,7 +838,7 @@ fn verify_rust_manifest(
     // C-1 (#502): Build the `(profile_label, cargo_profile, features, no_default_features)` matrix
     // and track any `#339` excluded/omitted unstable features from `contracts.toml`.
     let mut excluded_unstable_features: Vec<String> = Vec::new();
-    let (profiles, requests) = if args.feature_plan {
+    let (profiles, plans) = if args.feature_plan {
         let mut profiles: Vec<(String, String)> = Vec::new();
         if let Some(cfg_path) = cli.config.clone().or_else(|| discover_config(root).ok()) {
             if let Ok(cfg) = load_config(&cfg_path) {
@@ -852,31 +862,42 @@ fn verify_rust_manifest(
             profiles.push(("rust-release".to_string(), "release".to_string()));
         }
         let profiles = select_feature_plan_profiles(profiles, &args.profile)?;
-        // With Cargo unification probes disabled, only fingerprints and labels
-        // depend on the profile. Share just the projected requests for this run.
-        let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &profiles[0].0)?;
-        (profiles, planned)
+        let plans = profiles.iter().map(|(_, cargo)| {
+            crate::features_cmd::compute_feature_plan_cells(cli, root, cargo)
+        }).collect::<Result<Vec<_>, _>>()?;
+        (profiles, plans)
     } else {
         if args.shard.is_some() {
             return Err("--shard is only supported together with --feature-plan".to_string());
         }
-        let cargo_profile = match args.profile.as_str() {
-            "default" | "rust-dev" | "dev" => "dev",
-            "rust-release" | "release" => "release",
-            other => other,
-        };
+        let cargo_profile = loaded_cfg.and_then(|cfg| cfg.profiles.get(&args.profile))
+            .and_then(|p| p.cargo_profile.as_deref())
+            .unwrap_or(match args.profile.as_str() {
+                "default" | "rust-dev" | "dev" => "dev",
+                "rust-release" | "release" => "release",
+                other => other,
+            });
         (
             vec![(args.profile.clone(), cargo_profile.to_string())],
-            vec![(args.features.clone(), args.no_default_features)],
+            vec![crate::features_cmd::VerificationPlan {
+                fingerprint: String::new(),
+                requests: vec![(args.features.clone(), args.no_default_features)],
+            }],
         )
     };
-    let run_cells = feature_plan::plan(
-        &profiles,
-        &requests,
-        &targets,
-        loaded_cfg,
-        args.shard.as_deref(),
-    )?;
+    // Cargo unification is profile-dependent. Plan each matrix separately,
+    // including its required-feature supplements and shard assignment.
+    let mut run_cells = Vec::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let mut cells = feature_plan::plan(
+            std::slice::from_ref(&profiles[index]),
+            &plan.requests, &targets, loaded_cfg, args.shard.as_deref(),
+        )?;
+        for cell in &mut cells {
+            cell.profile = index;
+        }
+        run_cells.extend(cells);
+    }
     let cell_count = run_cells.len();
 
     let work_dir =
@@ -902,13 +923,13 @@ fn verify_rust_manifest(
     };
 
     let mut all_verdicts = Vec::new();
+    let mut rust_builds = Vec::new();
     let mut cell_summaries: Vec<String> = Vec::new();
     let mut verified_dep_crates = BTreeSet::new();
-    let mut built_in_shared: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for (cell_idx, cell) in run_cells.into_iter().enumerate() {
+    for (cell_idx, mut cell) in run_cells.into_iter().enumerate() {
         let (prof_label, cargo_profile) = &profiles[cell.profile];
-        let (cell_features, cell_no_default) = &requests[cell.request];
+        let (cell_features, cell_no_default) = &plans[cell.profile].requests[cell.request];
         let profile_target_dir = shared_target_root.join(cargo_profile);
         fs::create_dir_all(&shared_target_root).map_err(|e| {
             format!(
@@ -934,13 +955,24 @@ fn verify_rust_manifest(
             .map(|p| p.rustflags.clone())
             .unwrap_or_default();
 
-        for (target_idx, pkg_features) in cell.builds {
+        // Cargo clean -p removes every target in the package. Distinct
+        // examples and benches in this cell need only one cleanup. A library
+        // can already have been built as a dependency, so always clean before
+        // its own extraction. Every invocation still requires a fresh nonce.
+        let mut cleaned = BTreeSet::new();
+        let mut grouped_reports = BTreeMap::new();
+        let mut scheduled = BTreeMap::new();
+        if reorder {
+            // Check each library before examples and benches can build it
+            // with additional dev-dependencies and feature combinations.
+            cell.builds.sort_by_key(|(index, _)| {
+                let (package, kind, _) = &targets[*index];
+                (!matches!(kind, RustTargetKind::Lib), schedule.get(package))
+            });
+        }
+        for (position, (target_idx, pkg_features)) in cell.builds.iter().cloned().enumerate() {
             let (pkg, target_kind, _) = &targets[target_idx];
-            // Always clean only `pkg` when reusing a shared target dir so `RUSTC_WRAPPER`
-            // emits a fresh MIR extraction receipt with this cell's nonce while keeping
-            // all compiled external dependencies warm in `profile_target_dir`.
-            let shared_key = (cargo_profile.clone(), pkg.clone());
-            if !built_in_shared.insert(shared_key) || args.target_dir.is_some() || std::env::var_os("CARGO_TARGET_DIR").is_some() {
+            if cleaned.insert(pkg) || matches!(target_kind, RustTargetKind::Lib) {
                 clean_package_in_shared_target(
                     &manifest_path,
                     &profile_target_dir,
@@ -995,8 +1027,19 @@ fn verify_rust_manifest(
                 );
             }
             apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
-            let extraction = execute_driver_plan(&plan, cargo_profile)
-                .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
+            if args.cargo_check && args.verify_dep.is_empty() && grouped_reports.is_empty()
+                && matches!(target_kind, RustTargetKind::Example(_) | RustTargetKind::Bench(_))
+            {
+                let group = grouped::group(position, &cell.builds, &targets);
+                if group.len() > 1 {
+                    grouped_reports = grouped::extract(&dcfg, &plan, &group, &targets)?;
+                }
+            }
+            let extraction = match grouped_reports.remove(&target_idx) {
+                Some(report) => report,
+                None => execute_driver_plan(&plan, cargo_profile)
+                    .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?,
+            };
             // Only this private primary receipt is consumed. The validated report
             // owns all evidence needed for closure. TempDir retries any failed cleanup.
             let _ = fs::remove_file(&plan.output_path);
@@ -1018,6 +1061,40 @@ fn verify_rust_manifest(
                 proof_cache.as_ref(),
             )
             .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
+            // Bind the complete compiler inventory before closure. Omit transient
+            // wrapper nonces and Cargo scratch paths, never the actual function MIR.
+            let raw = &extraction.extraction;
+            let compiler_sha256 = contracts_schema::canonical_json_sha256(&(
+                (&pinned.sha256, &raw.driver_version, &raw.mir_stage, &raw.crate_name),
+                (&raw.target_triple, &raw.opt_level, &raw.panic, raw.pointer_width,
+                 raw.debug_assertions, raw.overflow_checks),
+                (&raw.cfg, &raw.features, &dcfg.rustflags, &dcfg.extra_cfgs),
+                &raw.functions, &raw.compiler_items, &raw.proc_macros,
+                &raw.missing_error_sources, &raw.events,
+            )).map_err(|e| format!("failed to bind compiler evidence for {pkg}: {e}"))?;
+            let build = contracts_verify::evidence::RustBuild {
+                feature_selection: args.feature_plan.then(|| contracts_verify::evidence::FeatureSelection {
+                    plan_sha256: plans[cell.profile].fingerprint.clone(),
+                    request: cell.request,
+                }),
+                profile: prof_label.clone(),
+                package: pkg.clone(),
+                target: target_kind.cargo_args(),
+                features: dcfg.features.clone(),
+                no_default_features: *cell_no_default,
+                compiler_sha256,
+                target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
+                delegations: extraction.units.iter().map(|unit| {
+                    let f = &raw.functions[unit.function_index];
+                    contracts_verify::rust_mir::delegations::Delegations::extract(f)
+                        .ok_or_else(|| format!("incomplete call and drop evidence for {}", f.qualified_name))
+                }).collect::<Result<_, _>>()?,
+            };
+            if reorder {
+                scheduled.insert(target_idx, (build, cell_profile_tag, pkg_verdicts, extraction));
+                continue;
+            }
+            rust_builds.push(build);
             cell_summaries.push(cell_profile_tag);
             cell_verdicts.extend(pkg_verdicts);
             if args.target.is_none() {
@@ -1057,6 +1134,16 @@ fn verify_rust_manifest(
             }
         }
 
+        // Keep verdicts, proof edges and compiler receipts in the original
+        // plan order, independent of Cargo scheduling.
+        for (build, tag, verdicts, extraction) in scheduled.into_values() {
+            rust_builds.push(build);
+            cell_summaries.push(tag);
+            cell_verdicts.extend(verdicts);
+            if args.target.is_none() {
+                cell_extractions.push(extraction);
+            }
+        }
         if cell_extractions.len() > 1 && args.target.is_none() {
             check_workspace_edges(&cell_extractions, &mut cell_verdicts, &cell_dep_qnames);
         }
@@ -1140,7 +1227,7 @@ fn verify_rust_manifest(
     } else {
         format!("{}:{}cells", args.profile, cell_summaries.len())
     };
-    VerificationReceipt::build(suite_label, effective_profile, all_verdicts)
+    VerificationReceipt::build_with_inventory(suite_label, effective_profile, all_verdicts, rust_builds)
         .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
 }
 
@@ -1469,7 +1556,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn manifest_feature_requests_are_profile_independent_with_required_bin_features() {
+    fn manifest_feature_plans_bind_the_cargo_profile_and_required_bin_features() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let manifest = root.join("Cargo.toml");
@@ -1496,7 +1583,7 @@ required-features = ["extra"]
             r#"fn main() { println!("{}", cfg!(feature = "extra")); }"#,
         )
         .unwrap();
-        let targets = resolve_manifest_targets(&manifest, None, false, true, false, false).unwrap();
+        let targets = resolve_manifest_targets(&manifest, None, false, true, false, false, None).unwrap();
         assert_eq!(
             targets,
             [(
@@ -1507,8 +1594,14 @@ required-features = ["extra"]
         );
         let cli = Cli::try_parse_from(["contracts", "verify", "--feature-plan"]).unwrap();
         let plan = |profile| crate::features_cmd::compute_feature_plan_cells(&cli, root, profile);
-        let dev = plan("rust-dev").unwrap();
-        assert_eq!(dev, plan("rust-release").unwrap());
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        assert!(Command::new("cargo").args(["generate-lockfile", "--offline"]).current_dir(root)
+            .status().unwrap().success());
+        let dev_plan = plan("dev").unwrap();
+        let release_plan = plan("release").unwrap();
+        assert_ne!(dev_plan.fingerprint, release_plan.fingerprint);
+        let dev = dev_plan.requests;
+        assert_eq!(dev, release_plan.requests);
         assert!(dev.contains(&(vec![], true)));
         assert!(dev.contains(&(vec![], false)));
         assert!(dev.contains(&(vec!["demo/extra".into()], true)));

@@ -335,6 +335,11 @@ fn render_plan_human(plan: &FeatureBuildPlan, out: &mut impl Write) -> std::io::
         "  Planned builds           : {}",
         plan.planned_builds.len()
     )?;
+    writeln!(
+        out,
+        "  Unplanned raw requests   : {} (equivalence {})",
+        plan.unplanned_raw_requests, plan.proof_status
+    )?;
     for (idx, b) in plan.planned_builds.iter().enumerate() {
         writeln!(
             out,
@@ -736,13 +741,16 @@ fn load_profile_coverage_from_receipt_dir(
     })
 }
 
-/// Compute planned `(features, no_default_features)` build cells for a given
-/// workspace & profile using `contracts.toml`'s `[features]` FIM planner (#502 C-1).
+pub(crate) struct VerificationPlan {
+    pub fingerprint: String,
+    pub requests: Vec<(Vec<String>, bool)>,
+}
+
 pub(crate) fn compute_feature_plan_cells(
     cli: &Cli,
     root: &Path,
     profile: &str,
-) -> Result<Vec<(Vec<String>, bool)>, String> {
+) -> Result<VerificationPlan, String> {
     let loaded = load_workspace_features(cli, root, &[], &[])?;
     let fim = build_feature_interference_matrix(
         &loaded.workspace_root,
@@ -750,7 +758,7 @@ pub(crate) fn compute_feature_plan_cells(
         &loaded.space,
         &loaded.package_dirs,
         profile,
-        false,
+        true,
     )
     .map_err(|e| e.to_string())?;
     let plan = plan_feature_builds(&fim, &loaded.features_cfg, loaded.usage_cfg.as_ref())
@@ -763,9 +771,9 @@ pub(crate) fn compute_feature_plan_cells(
         cells.push((feats, !build.request.defaults));
     }
     if cells.is_empty() {
-        cells.push((Vec::new(), false));
+        return Err("empty Rust feature plan".into());
     }
-    Ok(cells)
+    Ok(VerificationPlan { fingerprint: plan.fingerprint, requests: cells })
 }
 
 pub fn run<W1: Write, W2: Write>(
@@ -783,6 +791,11 @@ pub fn run<W1: Write, W2: Write>(
     };
 
     let res = match &args.command {
+        FeaturesCommand::Reconcile { profile, reports, replay, target_dir } => {
+            crate::verify_cmd::reconcile::run(
+                cli, &root, profile, reports, *replay, target_dir.as_deref(), out
+            )
+        }
         FeaturesCommand::Analyze {
             profile,
             packages,

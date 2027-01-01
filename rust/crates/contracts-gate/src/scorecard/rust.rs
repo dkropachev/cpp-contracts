@@ -1,0 +1,484 @@
+//! Native Rust verification reports describe source obligations. They carry
+//! neither independent requirement approvals nor linked executable proofs.
+use super::*;
+use contracts_schema::ProofStatus;
+use contracts_verify::rust_mir::delegations::Delegations;
+use contracts_verify::rust_mir::progress::CFG_RETURNS;
+use contracts_verify::{TargetVerdict, VerificationDomain, VerificationReceipt};
+use std::fmt::Write;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustProfile {
+    pub receipt_sha256: String,
+    pub target_count: usize,
+    pub targets_sha256: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, RustTarget>,
+    pub counts: Dimensions<Counts>,
+    pub dependencies: DependencyCounts,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyCounts {
+    pub workspace_proved: usize,
+    pub workspace_outstanding: usize,
+    pub provider_mismatch: usize,
+    pub unclassified: usize,
+    pub open_dispatch_targets: usize,
+    pub unresolved_drop_targets: usize,
+}
+
+fn dependencies(targets: &BTreeMap<String, RustTarget>) -> Result<DependencyCounts, GateError> {
+    let mut definitions = BTreeMap::new();
+    for target in targets.values() {
+        let d = &target.delegations;
+        if d.provider.is_empty()
+            || d.definition.is_empty()
+            || definitions.insert(&d.definition, target).is_some()
+        {
+            return Err(invalid(format!(
+                "missing or ambiguous definition {}",
+                d.definition
+            )));
+        }
+    }
+    let mut counts = DependencyCounts::default();
+    for target in targets.values() {
+        let d = &target.delegations;
+        counts.open_dispatch_targets += usize::from(d.open_dispatch);
+        counts.unresolved_drop_targets += usize::from(d.unresolved_drop);
+        for (id, provider) in d.edges() {
+            if id.is_empty() || provider.is_empty() {
+                return Err(invalid("missing dependency identity"));
+            }
+            match definitions.get(id) {
+                None => counts.unclassified += 1,
+                Some(dep)
+                    if dep.delegations.provider != *provider
+                        || (provider.starts_with("local:")
+                            && target.compiler_sha256 != dep.compiler_sha256) =>
+                {
+                    counts.provider_mismatch += 1
+                }
+                Some(dep) if dep.dimensions.safety == ProofStatus::Proved => {
+                    counts.workspace_proved += 1
+                }
+                Some(_) => counts.workspace_outstanding += 1,
+            }
+        }
+    }
+    Ok(counts)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustTarget {
+    pub compiler_sha256: String,
+    pub delegations: Delegations,
+    pub qualified_name: String,
+    pub source_file: String,
+    pub dimensions: Dimensions<ProofStatus>,
+    pub source_boundaries: Vec<String>,
+    pub progress_premises: Vec<String>,
+    pub proofs: BTreeMap<String, Vec<String>>,
+    pub structural_termination: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dimensions<T> {
+    pub safety: T,
+    pub functional: T,
+    pub progress: T,
+    pub specification_adequacy: T,
+    pub executable_preservation: T,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Counts {
+    pub proved: usize,
+    pub conditional: usize,
+    pub outstanding: usize,
+}
+
+impl Counts {
+    fn record(&mut self, status: ProofStatus) {
+        match status {
+            ProofStatus::Proved => self.proved += 1,
+            ProofStatus::Conditional => self.conditional += 1,
+            _ => self.outstanding += 1,
+        }
+    }
+}
+
+impl Dimensions<Counts> {
+    fn entries(&self) -> [(&'static str, &Counts); 5] {
+        [
+            ("Safety", &self.safety),
+            ("Functional", &self.functional),
+            ("Progress", &self.progress),
+            ("Specification adequacy", &self.specification_adequacy),
+            ("Executable preservation", &self.executable_preservation),
+        ]
+    }
+
+    fn record(&mut self, row: &Dimensions<ProofStatus>) {
+        self.safety.record(row.safety);
+        self.functional.record(row.functional);
+        self.progress.record(row.progress);
+        self.specification_adequacy
+            .record(row.specification_adequacy);
+        self.executable_preservation
+            .record(row.executable_preservation);
+    }
+}
+
+fn invalid(reason: impl Into<String>) -> GateError {
+    GateError::Integrity(format!(
+        "invalid Rust scorecard evidence: {}",
+        reason.into()
+    ))
+}
+
+fn temporal(name: &str) -> bool {
+    matches!(
+        name,
+        CFG_RETURNS
+            | "obligations.decreases_terminates"
+            | "obligations.progress_leads_ok"
+            | "obligations.omission_refutes_progress"
+            | "obligations.missing_poll_refutes_progress"
+            | "obligations.async_protocol_refinement_ok"
+    )
+}
+
+fn exit(name: &str) -> bool {
+    matches!(
+        name,
+        "obligations.exits_panic_free_ok" | "obligations.exits_unwind_safe_ok"
+    )
+}
+
+impl RustTarget {
+    fn read(
+        v: &TargetVerdict,
+        compiler_sha256: String,
+        delegations: Delegations,
+    ) -> Result<Self, GateError> {
+        use ProofStatus::{Conditional, Proved, Unproved};
+        let checked = matches!(v.proof_status, Proved | Conditional);
+        let mut proofs = BTreeMap::new();
+        let mut shown = BTreeSet::new();
+        for check in v.antt_receipt.iter().chain(&v.conjunct_receipts) {
+            let names = &check.dual_kernel.shown_theorems;
+            if checked
+                && (!check.dual_kernel.terminal_passed
+                    || check.allow_axioms_used
+                    || check.allow_holes_used
+                    || names.is_empty())
+            {
+                return Err(invalid(format!(
+                    "failed kernel evidence for {}",
+                    v.target_id
+                )));
+            }
+            shown.extend(names.iter().map(String::as_str));
+            proofs.insert(check.receipt_sha256.clone(), names.clone());
+        }
+        let names = v
+            .theorem_names
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        if checked
+            && (names.is_empty() || !names.is_subset(&shown) || !names.iter().any(|n| !temporal(n)))
+        {
+            return Err(invalid(format!(
+                "missing source theorem for {}",
+                v.target_id
+            )));
+        }
+        let functional = matches!(
+            v.domain,
+            VerificationDomain::Scalar
+                | VerificationDomain::Structured
+                | VerificationDomain::Collections
+        );
+        if checked && functional && !names.iter().any(|n| !temporal(n) && !exit(n)) {
+            return Err(invalid(format!(
+                "missing functional theorem for {}",
+                v.target_id
+            )));
+        }
+        let progress = v.progress.outcome;
+        let leads = names.contains("obligations.progress_leads_ok");
+        let omission = names.contains("obligations.omission_refutes_progress");
+        let structural_termination = names.contains(CFG_RETURNS);
+        if (matches!(progress, Proved | Conditional) && !checked)
+            || (progress == Conditional) != (leads && omission)
+            || leads != omission
+            || leads != names.contains("obligations.missing_poll_refutes_progress")
+            || (leads
+                && !v.progress.premises.iter().map(String::as_str).eq(
+                    contracts_schema::TIER1_ASYNC_DEFAULT_PREMISES
+                        .iter()
+                        .copied(),
+                ))
+            || (progress == Proved) != structural_termination
+            || names.contains("obligations.decreases_terminates")
+        {
+            return Err(invalid(format!(
+                "inconsistent progress evidence for {}",
+                v.target_id
+            )));
+        }
+        // The scalar theorem proves succeeds together with its postcondition.
+        // A standalone field or collection equation has no such implication.
+        let safety = if !checked
+            || names.iter().any(|n| exit(n))
+            || names.iter().any(|n| {
+                matches!(
+                    *n,
+                    "obligations.source_contract"
+                        | "obligations.u2_covariant_erasure_ok"
+                        | "obligations.u2_hrtb_mut_reborrow_ok"
+                )
+            }) {
+            v.proof_status
+        } else {
+            Unproved
+        };
+        Ok(Self {
+            compiler_sha256,
+            delegations,
+            qualified_name: v.qualified_name.clone(),
+            source_file: v.source_file.clone(),
+            dimensions: Dimensions {
+                safety,
+                functional: if functional { v.proof_status } else { Unproved },
+                progress,
+                specification_adequacy: Unproved,
+                executable_preservation: Unproved,
+            },
+            source_boundaries: v
+                .active_boundaries
+                .iter()
+                .map(|b| b.boundary_id.clone())
+                .collect(),
+            progress_premises: v.progress.premises.clone(),
+            proofs,
+            structural_termination,
+        })
+    }
+}
+
+pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile>, GateError> {
+    let mut result = BTreeMap::new();
+    for report in reports {
+        let receipt: VerificationReceipt = serde_json::from_value((*report).clone())?;
+        receipt
+            .verify_integrity()
+            .map_err(|e| invalid(e.to_string()))?;
+        let name = receipt.profile.split([':', '[']).next().unwrap_or_default();
+        if name.trim().is_empty() || receipt.verdicts.is_empty() || result.contains_key(name) {
+            return Err(invalid(format!("empty or duplicate profile {name}")));
+        }
+        let mut inventory = BTreeMap::new();
+        let mut builds = BTreeSet::new();
+        for build in &receipt.rust_builds {
+            if build.feature_selection.is_some()
+                || build.profile != name
+                || build.package.trim().is_empty()
+                || build.target.is_empty()
+                || build.delegations.len() != build.target_ids.len()
+                || build.target_ids.is_empty()
+                || !contracts_schema::is_valid_sha256_hex(&build.compiler_sha256)
+                || !builds.insert((
+                    &build.package,
+                    &build.target,
+                    &build.features,
+                    build.no_default_features,
+                ))
+            {
+                return Err(invalid(format!("invalid or duplicate build in {name}")));
+            }
+            for (id, links) in build.target_ids.iter().zip(&build.delegations) {
+                if inventory
+                    .insert(id, (&build.compiler_sha256, links))
+                    .is_some()
+                {
+                    return Err(invalid(format!(
+                        "duplicate compiler identity {id} in {name}"
+                    )));
+                }
+            }
+        }
+        let mut targets = BTreeMap::new();
+        let mut counts = Dimensions::default();
+        for verdict in &receipt.verdicts {
+            let (digest, links) = inventory.remove(&verdict.target_id).ok_or_else(|| {
+                invalid(format!(
+                    "unmatched or duplicate target {} in {name}",
+                    verdict.target_id
+                ))
+            })?;
+            let target = RustTarget::read(verdict, digest.clone(), links.clone())?;
+            counts.record(&target.dimensions);
+            if verdict.target_id.trim().is_empty()
+                || targets.insert(verdict.target_id.clone(), target).is_some()
+            {
+                return Err(invalid(format!(
+                    "empty or duplicate target {} in {name}",
+                    verdict.target_id
+                )));
+            }
+        }
+        if let Some((id, _)) = inventory.first_key_value() {
+            return Err(invalid(format!("missing verdict for {id} in {name}")));
+        }
+        result.insert(
+            name.to_owned(),
+            RustProfile {
+                receipt_sha256: receipt.receipt_sha256,
+                target_count: targets.len(),
+                targets_sha256: canonical_json_sha256(&targets)?,
+                dependencies: dependencies(&targets)?,
+                targets,
+                counts,
+            },
+        );
+    }
+    Ok(result)
+}
+
+/// Retain every comparison denominator and the digest of the omitted rows.
+/// A compact baseline is never a verification report or a replay input.
+pub fn compact_baseline(
+    mut card: VerificationScorecard,
+) -> Result<VerificationScorecard, GateError> {
+    if card.rust_profiles.is_empty() {
+        return Err(invalid("cannot compact a non-Rust scorecard"));
+    }
+    for profile in card.rust_profiles.values_mut() {
+        if profile.targets.is_empty()
+            || profile.targets.len() != profile.target_count
+            || canonical_json_sha256(&profile.targets)? != profile.targets_sha256
+        {
+            return Err(invalid("incomplete Rust scorecard"));
+        }
+        profile.targets.clear();
+    }
+    card.fingerprint.clear();
+    card.fingerprint = canonical_json_sha256(&card)?;
+    Ok(card)
+}
+
+pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateError> {
+    if card.rust_profiles.is_empty() {
+        return Err(invalid("Rust comparison requires per-profile baselines"));
+    }
+    let seal = std::mem::take(&mut card.fingerprint);
+    let digest = canonical_json_sha256(&*card);
+    card.fingerprint = seal;
+    if digest? != card.fingerprint {
+        return Err(invalid("wrong baseline fingerprint"));
+    }
+    for profile in card.rust_profiles.values() {
+        if profile.target_count == 0
+            || !contracts_schema::is_valid_sha256_hex(&profile.targets_sha256)
+            || !contracts_schema::is_valid_sha256_hex(&profile.receipt_sha256)
+            || (!profile.targets.is_empty()
+                && (profile.target_count != profile.targets.len()
+                    || canonical_json_sha256(&profile.targets)? != profile.targets_sha256))
+            || profile.counts.entries().iter().any(|(_, c)| {
+                c.proved
+                    .checked_add(c.conditional)
+                    .and_then(|n| n.checked_add(c.outstanding))
+                    != Some(profile.target_count)
+            })
+        {
+            return Err(invalid("invalid baseline denominator or inventory"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn render(card: &VerificationScorecard) -> String {
+    let mut out = String::new();
+    for (name, profile) in &card.rust_profiles {
+        let _ = writeln!(
+            out,
+            "\nRust profile {name} ({} targets)\n",
+            profile.targets.len()
+        );
+        let _ = writeln!(
+            out,
+            "Dimension | Proved | Conditional | Outstanding\n--- | ---: | ---: | ---:"
+        );
+        let c = &profile.counts;
+        for (label, count) in c.entries() {
+            let _ = writeln!(
+                out,
+                "{label} | {} | {} | {}",
+                count.proved, count.conditional, count.outstanding
+            );
+        }
+        let deps = &profile.dependencies;
+        let _ = writeln!(out,
+            "\nWorkspace calls and drops have {} unconditional safety proofs, {} outstanding obligations and {} provider mismatches. {} edges have no matching workspace definition. {} targets have unresolved dispatch and {} have unresolved drop glue.",
+            deps.workspace_proved, deps.workspace_outstanding, deps.provider_mismatch, deps.unclassified,
+            deps.open_dispatch_targets, deps.unresolved_drop_targets);
+        out.push_str("\nTarget | Safety | Functional | Progress | Adequacy | Preservation\n--- | --- | --- | --- | --- | ---\n");
+        for (id, target) in &profile.targets {
+            let d = &target.dimensions;
+            let _ = writeln!(
+                out,
+                "`{}` (`{}`) | {} | {} | {}{} | {} | {}",
+                target.qualified_name.replace('|', "\\|"),
+                id,
+                d.safety,
+                d.functional,
+                d.progress,
+                if target.structural_termination {
+                    " (CFG)"
+                } else {
+                    ""
+                },
+                d.specification_adequacy,
+                d.executable_preservation
+            );
+        }
+    }
+    out
+}
+
+/// Per-profile regressions can be hidden by the minimum across profiles.
+/// Check absolute counts and the exact coverage fraction independently.
+pub(super) fn compare(
+    current: &VerificationScorecard,
+    baseline: &VerificationScorecard,
+    regressions: &mut Vec<String>,
+) {
+    for (name, prior) in &baseline.rust_profiles {
+        let Some(now) = current.rust_profiles.get(name) else {
+            regressions.push(format!("missing Rust profile {name}"));
+            continue;
+        };
+        for ((label, a), (_, b)) in now.counts.entries().into_iter().zip(prior.counts.entries()) {
+            let before = (b.proved + b.conditional) as u128;
+            let after = (a.proved + a.conditional) as u128;
+            if a.proved < b.proved
+                || after < before
+                || after * (prior.target_count as u128) < before * (now.target_count as u128)
+            {
+                regressions.push(format!(
+                    "{name} {label} regressed from {before}/{} ({} unconditional) to {after}/{} ({} unconditional)",
+                    prior.target_count, b.proved, now.target_count, a.proved
+                ));
+            }
+        }
+    }
+}

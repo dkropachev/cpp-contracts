@@ -1,6 +1,9 @@
 //! Live CLI handler for `contracts scorecard` (6-axis verification coverage
 //! scorecard, `docs/verification-metrics.md`).
 
+mod limits;
+mod replay;
+
 use contracts_boundaries::load_registry;
 use contracts_gate::{
     build_scorecard_from_reports, compare_scorecards, render_scorecard_json,
@@ -413,6 +416,22 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
+    let limits = match args.rust_limits.as_deref().map(limits::load).transpose() {
+        Ok(limits) => limits,
+        Err(e) => {
+            let _ = writeln!(err, "contracts scorecard: invalid Rust limits: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    };
+    if args.replay_rust || args.compact_rust_baseline || args.rust_target_dir.is_some() || limits.is_some()
+        || (args.fail_on_regression && !card.rust_profiles.is_empty())
+    {
+        if let Err(e) = replay::check(cli, &verify_val, args.rust_target_dir.as_deref()) {
+            let _ = writeln!(err, "contracts scorecard: Rust replay failed: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    }
+
     let comparison = match &args.baseline {
         Some(path) => {
             let raw = match read_regular_to_string(path) {
@@ -426,7 +445,7 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            let base: VerificationScorecard = match serde_json::from_str::<Value>(&raw) {
+            let mut base: VerificationScorecard = match serde_json::from_str::<Value>(&raw) {
                 Ok(mut val) => {
                     let inner = val.get_mut("scorecard").map(Value::take).unwrap_or(val);
                     match serde_json::from_value(inner) {
@@ -445,12 +464,33 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
+            if !card.rust_profiles.is_empty() {
+                if let Err(e) = contracts_gate::scorecard::rust::validate_baseline(&mut base) {
+                    let _ = writeln!(err, "contracts scorecard: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
             Some(compare_scorecards(&card, &base))
         }
         None => None,
     };
 
     let fmt = args.format.unwrap_or(cli.format);
+    let card = if args.compact_rust_baseline {
+        if !matches!(fmt, OutputFormat::Json) {
+            let _ = writeln!(err, "contracts scorecard: --compact-rust-baseline requires JSON");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        match contracts_gate::scorecard::rust::compact_baseline(card) {
+            Ok(card) => card,
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        card
+    };
     let rendered = match fmt {
         OutputFormat::Json => match render_scorecard_json(&card, comparison.as_ref()) {
             Ok(s) => s,
@@ -487,6 +527,13 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::ToolOrIntegrityError;
     }
 
+    let mut failed = false;
+    if let Some(limits) = &limits {
+        for reason in limits::failures(&card.rust_profiles, limits) {
+            let _ = writeln!(err, "contracts scorecard: {reason}");
+            failed = true;
+        }
+    }
     if args.fail_on_regression {
         if let Some(ref cmp) = comparison {
             if !cmp.passed {
@@ -501,7 +548,7 @@ pub fn run<W1: Write, W2: Write>(
         }
     }
 
-    ExitCode::Pass
+    if failed { ExitCode::GateFailed } else { ExitCode::Pass }
 }
 
 #[cfg(test)]

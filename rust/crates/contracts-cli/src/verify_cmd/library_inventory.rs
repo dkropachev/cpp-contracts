@@ -272,7 +272,7 @@ pub(crate) fn replay_libraries(
     let pinned = PinnedDriver::locate_and_pin(&driver, None).map_err(|e| e.to_string())?;
     let tc = verify_toolchain(PINNED_NIGHTLY).map_err(|e| e.to_string())?;
     let env = verify_driver_toolchain_match(&pinned, &tc).map_err(|e| e.to_string())?;
-    let targets = resolve_manifest_targets(&manifest, None, true, false, false, false)?;
+    let targets = resolve_manifest_targets(&manifest, None, true, false, false, false, None)?;
     let libraries: BTreeSet<_> = targets
         .iter()
         .filter(|(_, kind, _)| matches!(kind, RustTargetKind::Lib))

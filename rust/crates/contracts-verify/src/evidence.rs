@@ -19,6 +19,31 @@ pub const VERIFICATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
 /// Receipt kind identifier.
 pub const VERIFICATION_RECEIPT_KIND: &str = "contracts-verification-report";
 
+/// Position in the independently computed plan for this Cargo profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureSelection {
+    pub plan_sha256: String,
+    pub request: usize,
+}
+
+/// One Cargo invocation in a source verification run. The digest covers
+/// compiler inputs and the extracted functions, independently of the verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustBuild {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_selection: Option<FeatureSelection>,
+    pub profile: String,
+    pub package: String,
+    pub target: Vec<String>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub compiler_sha256: String,
+    pub target_ids: Vec<String>,
+    pub delegations: Vec<crate::rust_mir::delegations::Delegations>,
+}
+
 /// Deterministic, canonical JSON verification report with SHA-256 integrity seal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +67,8 @@ pub struct VerificationReceipt {
     pub structural_ast_audit_count: usize,
     #[serde(default)]
     pub semantic_vc_proved_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust_builds: Vec<RustBuild>,
     pub verdicts: Vec<TargetVerdict>,
     pub receipt_sha256: String,
 }
@@ -63,6 +90,8 @@ struct ReceiptPayload<'a> {
     unlowered_clause_count: usize,
     unproved_count: usize,
     unsupported_count: usize,
+    #[serde(skip_serializing_if = "<[RustBuild]>::is_empty")]
+    rust_builds: &'a [RustBuild],
     verdicts: &'a [TargetVerdict],
     violated_count: usize,
 }
@@ -73,6 +102,15 @@ impl VerificationReceipt {
         suite: impl Into<String>,
         profile: impl Into<String>,
         verdicts: Vec<TargetVerdict>,
+    ) -> Result<Self, VerifyError> {
+        Self::build_with_inventory(suite, profile, verdicts, Vec::new())
+    }
+
+    pub fn build_with_inventory(
+        suite: impl Into<String>,
+        profile: impl Into<String>,
+        verdicts: Vec<TargetVerdict>,
+        rust_builds: Vec<RustBuild>,
     ) -> Result<Self, VerifyError> {
         for v in &verdicts {
             validate_target_verdict(v)?;
@@ -135,6 +173,7 @@ impl VerificationReceipt {
             unlowered_clause_count,
             structural_ast_audit_count,
             semantic_vc_proved_count,
+            rust_builds,
             verdicts,
             receipt_sha256: String::new(),
         };
@@ -162,6 +201,7 @@ impl VerificationReceipt {
             unlowered_clause_count: self.unlowered_clause_count,
             unproved_count: self.unproved_count,
             unsupported_count: self.unsupported_count,
+            rust_builds: &self.rust_builds,
             verdicts: &self.verdicts,
             violated_count: self.violated_count,
         };

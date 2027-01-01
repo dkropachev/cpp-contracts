@@ -439,6 +439,125 @@ contracts scorecard --verify <PATH> [--matrix <PATH>]... \
 
 Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 6 axes (Breadth, Depth L0–L4 including `independent_spec_ratio`, `l2_provenance`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, and `unlowered_clause_count`, Liveness/Progress, Trust/Closure, and Integrity/Budgets including `vc_bug_refutation_rate` via `--vc-benchmark`, and Specification Adequacy) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, forged benchmark rates, discharged targets with `unlowered_clause_count > 0`, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, unlowered-clause, `vc_bug_refutation_rate`, progress, closure, replay, or budget regression is detected.
 
+#### Native Rust inventory and coverage limits
+
+For each configured Cargo profile, produce a workspace report with
+`verify --manifest-path Cargo.toml --all-targets --cargo-check --check-error-sources`.
+Each report carries the compiler target identities for each Cargo invocation.
+The build digest covers the driver, target settings, feature selection and the
+extracted functions, including MIR and source text. It excludes the temporary
+receipt nonce. The scorecard checks the seal, kernels and theorem references
+and joins each verdict to exactly one inventory entry.
+
+`rust_profiles` records separate safety, functional, progress, specification
+adequacy and executable preservation counts and per-target results. The
+source boundary IDs and progress premises are separate. A structural termination
+result requires a checked `mir_cfg_returns` derivation. Every reachable arm
+must return, including the otherwise branch. For a direct, non-generic local
+call the derivation includes the callee body and the remaining control flow.
+The cache key covers that derivation and the transitive MIR digests.
+Ambiguous dispatch, recursion and unproved drops leave progress open.
+A loop needs evidence for every backedge. Seeing a subtraction or an iterator
+method cannot prove termination.
+
+For a small, version-controlled comparison file, add
+`--format json --compact-rust-baseline --output baseline.json`. This replays
+all configured profiles and stores the counts, target denominators and
+digests of the full target tables. Keep the complete scorecard with the
+raw CI reports. A compact baseline can only be used for comparison.
+Rust comparisons check the baseline fingerprint and all five denominators.
+
+Each target carries the compiler definition hash and crate hash for its
+delegated calls and destructors, including those in nested bodies.
+The profile's `dependencies` counts each distinct call or destructor once
+per caller. A workspace dependency needs the same definition and provider
+hash and unconditional safety evidence to count as proved. The scorecard
+separates conditional or missing safety proofs, provider mismatches and
+unclassified definitions. An unmatched definition does not establish a
+reviewed external premise. Targets with dynamic dispatch or unknown drop
+glue are counted separately, even if other calls are resolved.
+When rustc skips HIR hashes for an executable, local references are
+restricted to that single extraction.
+
+For suspending futures, the scheduler proof covers the path from a wake at a
+saved pending state to the next poll. The receipt checks both assumptions
+individually by exhibiting what fails when each is omitted. This gives no
+credit toward a separate claim about reaching a named protocol outcome.
+Source reports alone leave
+independent specification adequacy and executable preservation outstanding.
+An executable artifact count cannot close those gaps.
+
+Run the following inside the pinned verification environment, with
+`CPP_CONTRACTS_DRIVER_BIN` pointing to the matching compiler driver.
+
+```sh
+contracts --root "$PWD" scorecard --verify dev.json --verify release.json \
+  --replay-rust --rust-target-dir build/cargo-target --format json --output scorecard.json
+```
+
+Replay checks the declared profiles, rebuilds all workspace targets from
+the current checkout with a private proof cache, and compares the compiler
+inventory and every verdict and proof with the submitted reports. Pass
+the same Cargo build root used by `verify --target-dir` to preserve
+location-sensitive macro provider hashes. An explicit `--rust-target-dir`
+or a Rust `--fail-on-regression` gate also requests replay. The
+report-only path checks internal consistency and cannot establish freshness.
+Feature shards and dependency-only reports have different scopes and cannot
+replace either workspace profile.
+
+Pass `--rust-limits limits.json` to require live replay and evaluate absolute
+limits per profile. Combine this option with `--baseline` and
+`--fail-on-regression` to require both checks. A limit failure exits with
+code 1. Invalid input or a replay mismatch exits with code 2.
+
+```json
+[
+  {"dimension":"safety", "min_coverage_percent":100},
+  {"dimension":"functional", "max_outstanding":0},
+  {"dimension":"progress", "max_outstanding":0},
+  {"dimension":"specification_adequacy", "max_outstanding":0},
+  {"dimension":"executable_preservation", "max_outstanding":0}
+]
+```
+
+Each dimension may appear once. Percentages are integers from 0 to 100,
+evaluated on the exact fraction of proved and conditional results. Set
+`max_conditional` to bound how many of those results may depend on premises.
+These limits measure the supplied source profiles. Full release verification
+also requires external premise review, feature equivalence and performance
+evidence.
+
+The `features plan` field `unplanned_raw_requests` counts the raw requests
+left outside the plan, including default-feature selection and axes removed
+by interference analysis. These are request spellings, which can resolve to
+the same build. A plan can cover every component state and still leave
+cross-component combinations unexamined. Neither a plan nor equal counts
+grant proof credit for any omitted request.
+
+### Reconcile Rust feature shards
+
+`verify --feature-plan` uses the same Cargo unification probes as
+`features plan` for each configured Cargo profile. Each build records the
+plan fingerprint and zero-based request index. When several requests project
+to the same Cargo invocation, the report identifies the request selected
+by the scheduler. Unexecuted combinations still need equivalence evidence.
+
+Pass every raw shard in increasing order for one configured profile.
+
+```sh
+contracts --root "$PWD" features reconcile --profile rust-dev \
+  --report shard-1.json --report shard-2.json --replay \
+  --target-dir build/cargo-target --format json
+```
+
+The command recomputes the plan and its partitions, checks the report seals
+and matches the ordered Cargo targets, feature selections and definition IDs.
+With `--replay` it also runs the compiler and both kernels using a new proof
+cache and checks every receipt against the submitted evidence. Without this
+option `source_replayed` is false and the result is an inventory audit only.
+Neither mode grants credit for equivalence across omitted configurations.
+
+
 ---
 
 ### `kernel-abi` — Linux Kernel ABI Contract, Seccomp Export & Live Conformance (`#595`, `#602`)
