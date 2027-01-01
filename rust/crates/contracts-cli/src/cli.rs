@@ -1369,6 +1369,12 @@ pub enum ExecCommand {
         /// Explicit path to pinned `cpp-contracts-rustc-driver` binary
         #[arg(long)]
         driver_bin: Option<PathBuf>,
+        /// Prove source-to-optimized MIR correspondence for every compiled instance
+        #[arg(long, conflicts_with = "eval_only")]
+        check_mir: bool,
+        /// Rebuild and reprove, requiring exact agreement with this MIR receipt
+        #[arg(long, requires = "check_mir")]
+        expected_mir: Option<PathBuf>,
         /// Skip dual-kernel AnTT certificate replay (inspect LLVM IR, ELF64, x86-64, and `#341` accounting only)
         #[arg(long)]
         eval_only: bool,

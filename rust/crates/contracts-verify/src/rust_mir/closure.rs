@@ -1157,6 +1157,7 @@ mod tests {
                 functions: fns,
                 events: serde_json::Value::Null,
                 proc_macros: Vec::new(),
+                mir_inventory: serde_json::Value::Null,
                 compiler_items: Vec::new(),
                 missing_error_sources: Vec::new(),
             },

@@ -6,6 +6,8 @@
 //!   - `contracts exec verify`
 //!   - `contracts exec matrix`
 
+mod mir;
+
 use contracts_antt::AnTTRunner;
 use contracts_exec::concurrency_lowering::run_concurrency_lowering_pipeline;
 use contracts_exec::coro_lowering::compile_and_validate_coroutine_source;
@@ -360,6 +362,8 @@ pub fn build_delegated_exec_args(
             features,
             no_default_features,
             driver_bin,
+            check_mir,
+            expected_mir,
             eval_only,
             ..
         } => {
@@ -379,6 +383,13 @@ pub fn build_delegated_exec_args(
             }
             if *no_default_features {
                 sub.push("--no-default-features".to_string());
+            }
+            if *check_mir {
+                sub.push("--check-mir".to_string());
+            }
+            if let Some(expected) = expected_mir {
+                sub.push("--expected-mir".to_string());
+                sub.push(map_path_to_container(expected, repo_root, "--expected-mir")?);
             }
             if let Some(ref db) = driver_bin {
                 let mapped_db = map_path_to_container(db, repo_root, "--driver-bin")?;
@@ -1411,6 +1422,8 @@ pub fn run<W1: Write, W2: Write>(
             features,
             no_default_features,
             driver_bin,
+            check_mir,
+            expected_mir,
             eval_only,
             antt_bin,
             antt_core_bin,
@@ -1441,6 +1454,32 @@ pub fn run<W1: Write, W2: Write>(
                     }
                 }
             };
+            if *check_mir {
+                let request = mir::Request {
+                    root: &root,
+                    manifest_path,
+                    package,
+                    profiles,
+                    features,
+                    no_default_features: *no_default_features,
+                    driver_bin: driver_bin.as_deref(),
+                    expected: expected_mir.as_deref(),
+                };
+                let result = request.run(antt_tc).and_then(|receipt| {
+                    write_output_artifact(cli.output.as_deref(), "rust-mir-receipt.json", &receipt)?;
+                    let summary = receipt.summary();
+                    render_output(fmt, cli.quiet, &receipt, &summary, &summary, out);
+                    Ok(if receipt.complete {
+                        ExitCode::Pass
+                    } else {
+                        ExitCode::GateFailed
+                    })
+                });
+                return result.unwrap_or_else(|e| {
+                    let _ = writeln!(err, "contracts exec rust --check-mir: {e}");
+                    ExitCode::ToolOrIntegrityError
+                });
+            }
             match run_rust_m2_pipeline(
                 &root,
                 manifest_path,
@@ -1962,7 +2001,12 @@ fn run_rust_m2_pipeline(
     let codegen_antt_digests = packaged_codegen_antt_digests()
         .map_err(|e| format!("failed to load packaged M2 codegen AnTT digests: {e}"))?;
 
-    let crate_ident = package.replace('-', "_");
+    let crate_ident = contracts_frontend_rust::driver::library_crate_name(
+        &manifest_path,
+        package,
+        Some(PINNED_NIGHTLY),
+    )
+    .map_err(|e| format!("M2 library target selection failed: {e}"))?;
     let work_dir = tempfile::tempdir().map_err(|e| format!("tempdir error: {e}"))?;
     let mut prof_evidence = Vec::new();
     let mut total_rlib_members = 0usize;

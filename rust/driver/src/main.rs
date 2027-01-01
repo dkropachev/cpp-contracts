@@ -23,6 +23,7 @@ mod shrink;
 mod effects;
 mod preservation;
 mod lowering;
+mod mir_inventory;
 mod events;
 mod ownership;
 mod loans;
@@ -36,6 +37,7 @@ extern crate rustc_ast;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hir;
+extern crate rustc_hashes;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -7533,7 +7535,11 @@ fn extract_function<'tcx>(
         ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !facts.has_unsafe_block {
             Json::obj(vec![
                 ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
-                ("mir", lowering::stage(tcx, &body, MIR_STAGE).unwrap_or(Json::Null)),
+                (
+                    "mir",
+                    lowering::stage(tcx, &body, MIR_STAGE, effects::GraphMode::Preservation)
+                        .unwrap_or(Json::Null),
+                ),
             ])
         } else {
             Json::Null
@@ -7644,6 +7650,7 @@ impl Callbacks for ExtractCallbacks {
         source_files.sort();
         source_files.dedup();
 
+        let mut inventory = None;
         let (field, records) = if self.coverage {
             ("coverage", coverage::collect(tcx))
         } else {
@@ -7677,7 +7684,9 @@ impl Callbacks for ExtractCallbacks {
             }
             // Collect every drop-elaborated graph before rustc steals any of
             // them to optimize and inline local callees.
-            if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
+            if env::var_os("CPP_CONTRACTS_RUST_CHECK_MIR").is_some() {
+                inventory = Some(mir_inventory::collect(tcx));
+            } else if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
                 lowering::capture(tcx, selected, &mut functions);
             }
             ("functions", Json::Arr(functions))
@@ -7725,6 +7734,9 @@ impl Callbacks for ExtractCallbacks {
         ];
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some() {
             payload_fields.push(("compiler_items", compiler_items::collect(tcx)));
+        }
+        if let Some(inventory) = inventory {
+            payload_fields.push(("mir_inventory", inventory));
         }
         if !missing_error_sources.is_empty() {
             payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));
@@ -7821,7 +7833,9 @@ fn main() {
         .is_some_and(|wanted| wanted.split(',').any(|name| name == crate_name));
     let include_proc_macros =
         coverage || explicitly_targeted || env::var_os("CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS").is_some();
-    if (crate_type == "proc-macro" && !include_proc_macros) || crate_name == "build_script_build" {
+    if (crate_type == "proc-macro" && !include_proc_macros)
+        || (crate_type == "bin" && crate_name == "build_script_build")
+    {
         pass_through(actual_rustc, rustc_args);
     }
     if !is_verified_dep {

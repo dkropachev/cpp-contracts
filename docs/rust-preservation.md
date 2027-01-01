@@ -9,8 +9,10 @@ expands each supported successor without deciding which branch executes.
 Each side retains its own local bindings. The proof checks executions of
 the two resulting programs.
 
-For a proof through the MIR consumed by code generation, see
-[optimized MIR preservation](rust-lowering.md) and pass `codegen=True`.
+For the native Cargo gate through the MIR consumed by code generation,
+see [optimized MIR preservation](rust-lowering.md) and run
+`contracts exec rust --check-mir`. That gate checks every emitted
+instantiation independently of inline contract selection.
 
 ## Run and replay
 

@@ -422,8 +422,16 @@ pub(super) fn coroutine_facts<'tcx>(
     Some(Json::obj(facts))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GraphMode {
+    Basic,
+    Exits,
+    Preservation,
+    Refinement,
+}
+
 pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
-    graph(tcx, body, false, false, None)
+    graph(tcx, body, GraphMode::Basic, None)
 }
 
 pub(super) fn inspect_closure<'tcx>(
@@ -431,21 +439,21 @@ pub(super) fn inspect_closure<'tcx>(
     body: &Body<'tcx>,
     flow: &Json,
 ) -> Option<Json> {
-    graph(tcx, body, false, false, Some(flow))
+    graph(tcx, body, GraphMode::Basic, Some(flow))
 }
 
 /// Capture unwind edges, cleanup blocks and operand widths only on request.
 /// A partial graph is never evidence of a safe exit.
 pub(super) fn exits<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
-    extended_graph(tcx, body, false)
+    extended_graph(tcx, body, GraphMode::Exits)
 }
 
-pub(super) fn preservation<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
-    extended_graph(tcx, body, true)
-}
-
-fn extended_graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, local_calls: bool) -> Option<Json> {
-    let Json::Obj(mut graph) = graph(tcx, body, true, local_calls, None)? else {
+pub(super) fn extended_graph<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    mode: GraphMode,
+) -> Option<Json> {
+    let Json::Obj(mut graph) = graph(tcx, body, mode, None)? else {
         return None;
     };
     graph.insert(
@@ -467,10 +475,11 @@ fn extended_graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, local_calls: bool)
 fn graph<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
-    extended: bool,
-    local_calls: bool,
+    mode: GraphMode,
     flow: Option<&Json>,
 ) -> Option<Json> {
+    let extended = mode != GraphMode::Basic;
+    let local_calls = matches!(mode, GraphMode::Preservation | GraphMode::Refinement);
     let operand = |tcx, body, arg| exit_operand(tcx, body, arg, extended);
     // Keep observations small. Skip unrelated bodies and unsupported operations.
     let result = body.return_ty();
@@ -575,9 +584,17 @@ fn graph<'tcx>(
                     ]));
                 }
                 StatementKind::StorageDead(l) | StatementKind::StorageLive(l) => {
-                    statements.push(Json::obj(vec![("clear", index(l.index()))]));
+                    let kind = if mode != GraphMode::Refinement {
+                        "clear"
+                    } else if matches!(stmt.kind, StatementKind::StorageLive(_)) {
+                        "storage_live"
+                    } else {
+                        "storage_dead"
+                    };
+                    statements.push(Json::obj(vec![(kind, index(l.index()))]));
                 }
-                StatementKind::Nop | StatementKind::PlaceMention(_) => (),
+                StatementKind::Nop => (),
+                StatementKind::PlaceMention(_) if mode != GraphMode::Refinement => (),
                 _ => return None,
             }
         }

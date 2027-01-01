@@ -2,7 +2,7 @@
 //! expression evaluation order, lexical scopes and resolved identities.
 use super::*;
 use rustc_ast::LitKind;
-use rustc_hir::{Expr, ExprKind, Pat, PatKind, StmtKind, def::Res};
+use rustc_hir::{def::Res, Expr, ExprKind, Pat, PatKind, StmtKind};
 use rustc_span::def_id::DefId;
 
 fn slot(id: rustc_hir::HirId) -> Json {
@@ -25,9 +25,24 @@ fn binding(pat: &Pat<'_>) -> Option<Json> {
 struct Source<'tcx> {
     tcx: TyCtxt<'tcx>,
     types: &'tcx ty::TypeckResults<'tcx>,
+    instance: Option<ty::Instance<'tcx>>,
 }
 
 impl<'tcx> Source<'tcx> {
+    fn ty(&self, ty: Ty<'tcx>) -> Option<Json> {
+        let ty = match self.instance {
+            Some(instance) => instance
+                .try_instantiate_mir_and_normalize_erasing_regions(
+                    self.tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(self.tcx, ty),
+                )
+                .ok()?,
+            None => ty,
+        };
+        Some(Json::Str(ty.to_string()))
+    }
+
     fn call(
         &self,
         id: DefId,
@@ -181,22 +196,31 @@ impl<'tcx> Source<'tcx> {
             )?,
             _ => return None,
         };
-        fields.push(("type", Json::Str(self.types.expr_ty(e).to_string())));
+        fields.push(("type", self.ty(ty)?));
         Some(Json::obj(fields))
     }
 }
 
 pub(super) fn capture(tcx: TyCtxt<'_>, id: LocalDefId) -> Option<Json> {
+    capture_instance(tcx, id, None)
+}
+
+pub(super) fn capture_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: LocalDefId,
+    instance: Option<ty::Instance<'tcx>>,
+) -> Option<Json> {
     let body = tcx.hir_body_owned_by(id);
     let source = Source {
         tcx,
         types: tcx.typeck(id),
+        instance,
     };
     let mut args = Vec::new();
     for arg in body.params {
         args.push(Json::obj(vec![
             ("binding", binding(arg.pat)?),
-            ("type", Json::Str(source.types.pat_ty(arg.pat).to_string())),
+            ("type", source.ty(source.types.pat_ty(arg.pat))?),
         ]));
     }
     Some(Json::obj(vec![
