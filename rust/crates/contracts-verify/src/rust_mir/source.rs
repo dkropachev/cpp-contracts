@@ -802,13 +802,9 @@ impl LibraryReplay {
                     if matches!(
                         scalar.return_type,
                         contracts_frontend_rust::SharedType::Bool { .. }
-                    ) && scalar
-                        .parameters
-                        .iter()
-                        .all(|p| matches!(p.ty, contracts_frontend_rust::SharedType::Bool { .. }))
-                        && scalars
-                            .insert(def.id.clone(), scalar.as_ref().clone())
-                            .is_some()
+                    ) && scalars
+                        .insert(def.id.clone(), scalar.as_ref().clone())
+                        .is_some()
                     {
                         return Err(VerifyError::RustMir(format!(
                             "duplicate scalar target {}",

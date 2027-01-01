@@ -2,20 +2,120 @@
 //! The proof of the attached contract must already have passed both kernels.
 use super::*;
 use contracts_frontend_rust::{
-    parse_rust_contract_expr, ContractExpr, ContractPhase, ContractType, ContractTypeEnv,
-    SharedExpr, SharedLanguage, SharedType, SharedVerificationUnit,
+    parse_rust_contract_expr, ContractBinaryOp, ContractCastKind, ContractExpr, ContractPhase,
+    ContractType, ContractTypeEnv, SharedExpr, SharedLanguage, SharedParameter, SharedType,
+    SharedVerificationUnit,
 };
 use contracts_schema::{canonical_json_sha256, ProofStatus};
 use contracts_verify::{evaluate_contract_clause, evaluate_shared_expr, expectations::ScalarCheck};
 
 pub(crate) type Units = BTreeMap<String, BTreeMap<String, (SharedVerificationUnit, ProofStatus)>>;
 
+/// Replacing each distinct integer by its rank preserves every accepted
+/// integer comparison, and therefore every Boolean expression built from
+/// them. Conversely every such rank vector is realizable even for i8.
+/// Include ties, but discard vectors with gaps (duplicate orderings).
+fn order_types(n: usize) -> Vec<Vec<i128>> {
+    (0..n.pow(n as u32))
+        .map(|mut code| {
+            (0..n)
+                .map(|_| {
+                    let rank = code % n;
+                    code /= n;
+                    rank as i128
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|ranks| ranks.iter().all(|&r| r == 0 || ranks.contains(&(r - 1))))
+        .collect()
+}
+
+struct Inputs<'a> {
+    bools: Vec<&'a str>,
+    integers: Vec<&'a str>,
+}
+
+impl<'a> Inputs<'a> {
+    fn new(parameters: &'a [SharedParameter]) -> Result<Self, String> {
+        let mut bools = vec![];
+        let mut integers = vec![];
+        let mut integer_type = None;
+        for p in parameters {
+            match &p.ty {
+                SharedType::Bool { .. } if p.source_type == "bool" => bools.push(p.name.as_str()),
+                SharedType::Integer {
+                    bits: 8 | 16 | 32 | 64,
+                    source_type: Some(name),
+                    ..
+                } if *name == p.source_type && !name.ends_with("size") => {
+                    if integers.len() >= 4 || integer_type.is_some_and(|ty| ty != &p.ty) {
+                        return Err("expected at most four integers of one fixed-width type".into());
+                    }
+                    integer_type = Some(&p.ty);
+                    integers.push(p.name.as_str());
+                }
+                _ => return Err("unsupported Rust predicate input".into()),
+            }
+        }
+        Ok(Self { bools, integers })
+    }
+
+    fn rows(&self) -> impl Iterator<Item = BTreeMap<String, i128>> + '_ {
+        order_types(self.integers.len())
+            .into_iter()
+            .flat_map(move |ranks| {
+                (0..1usize << self.bools.len()).map(move |bits| {
+                    self.bools
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| (name.to_string(), ((bits >> i) & 1) as i128))
+                        .chain(
+                            self.integers
+                                .iter()
+                                .zip(&ranks)
+                                .map(|(name, &rank)| (name.to_string(), rank)),
+                        )
+                        .collect()
+                })
+            })
+    }
+}
+
+// The parser promotes integer operands to mathematical integers by default.
+// This conversion preserves order. A machine cast or arithmetic need not.
+fn integer_symbol(expr: &ContractExpr) -> Option<&ContractType> {
+    let inner = match expr {
+        ContractExpr::Cast {
+            kind: ContractCastKind::ToMath,
+            expr,
+            ..
+        } => expr.as_ref(),
+        _ => expr,
+    };
+    match inner {
+        ContractExpr::Symbol {
+            ty: ty @ ContractType::Integer { .. },
+            ..
+        } => Some(ty),
+        _ => None,
+    }
+}
+
 fn predicate(expr: &ContractExpr) -> bool {
+    use ContractBinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
     use ContractExpr::*;
     expr.ty() == &ContractType::Bool
         && match expr {
             BoolLit { .. } | Symbol { .. } => true,
             Unary { operand, .. } => predicate(operand),
+            Binary {
+                operator: Eq | Ne | Lt | Le | Gt | Ge,
+                left,
+                right,
+                ..
+            } if left.ty() != &ContractType::Bool => {
+                integer_symbol(left).is_some_and(|ty| Some(ty) == integer_symbol(right))
+            }
             Binary { left, right, .. } => predicate(left) && predicate(right),
             _ => false,
         }
@@ -29,6 +129,7 @@ fn boolean_body(expr: &SharedExpr) -> bool {
             Parameter { .. } => true,
             Unary { operand, .. } => boolean_body(operand),
             Binary {
+                operator,
                 left,
                 right,
                 requires,
@@ -36,9 +137,15 @@ fn boolean_body(expr: &SharedExpr) -> bool {
                 ..
             } => {
                 requires.is_empty()
-                    && outcomes.is_empty()
-                    && boolean_body(left)
-                    && boolean_body(right)
+                    && outcomes.as_slice() == [contracts_frontend_rust::OutcomeKind::Normal]
+                    && if matches!(left.ty(), SharedType::Integer { .. }) {
+                        matches!(operator.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+                            && left.ty() == right.ty()
+                            && matches!(**left, Parameter { .. })
+                            && matches!(**right, Parameter { .. })
+                    } else {
+                        boolean_body(left) && boolean_body(right)
+                    }
             }
             Conditional {
                 condition,
@@ -83,10 +190,6 @@ pub(super) fn check(
         || parameters.len() > 10
         || !unit.parameters.iter().map(|p| &p.name).eq(parameters)
         || !matches!(unit.return_type, SharedType::Bool { .. })
-        || !unit
-            .parameters
-            .iter()
-            .all(|p| matches!(p.ty, SharedType::Bool { .. }) && p.source_type == "bool")
         || !boolean_body(body)
         || !unit.contract.modifies.is_empty()
         || !unit.contract.invariants.is_empty()
@@ -126,12 +229,8 @@ pub(super) fn check(
     let mut controls = vec![];
     let mut detected = 0;
     let mut non_vacuous = false;
-    for bits in 0..(1usize << parameters.len()) {
-        let mut env: BTreeMap<_, _> = parameters
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), ((bits >> i) & 1) as i128))
-            .collect();
+    let domain = Inputs::new(&unit.parameters)?;
+    for mut env in domain.rows() {
         let pre = |text: &String| {
             evaluate_contract_clause(unit, text, false, &env).map_err(|err| err.to_string())
         };
@@ -200,7 +299,7 @@ pub(super) fn check(
         implication_proved: prove,
         source_proved: prove,
         evidence: json!({"target":target,"source_sha256":unit.source_sha256,"body_sha256":body_hash,
-            "status":status, "contract":unit.contract, "rows":rows,"single_row_controls":controls}),
+            "status":status, "contract":unit.contract, "integer_rank_parameters":domain.integers, "rows":rows,"single_row_controls":controls}),
         ..Default::default()
     };
     Ok((
@@ -209,4 +308,81 @@ pub(super) fn check(
         required,
         detected,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn partitions_retain_ties_and_all_strict_orders() {
+        for (n, count) in [1, 1, 3, 13, 75].into_iter().enumerate() {
+            let ranks = order_types(n);
+            assert_eq!(ranks.len(), count);
+            assert_eq!(ranks.iter().collect::<BTreeSet<_>>().len(), count);
+        }
+        let ranks = order_types(3);
+        for a in [i32::MIN, -1, 0, 1, i32::MAX] {
+            for b in -2..=2 {
+                for c in -2..=2 {
+                    assert_eq!(
+                        ranks
+                            .iter()
+                            .filter(|r| {
+                                a.cmp(&b) == r[0].cmp(&r[1])
+                                    && a.cmp(&c) == r[0].cmp(&r[2])
+                                    && b.cmp(&c) == r[1].cmp(&r[2])
+                            })
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boolean_rows_cross_each_order() {
+        let inputs = Inputs {
+            bools: vec!["flag", "other"],
+            integers: vec!["x", "y"],
+        };
+        let rows: BTreeSet<_> = inputs.rows().collect();
+        assert_eq!(rows.len(), 12);
+        for flag in 0..=1 {
+            for other in 0..=1 {
+                let cases: BTreeSet<_> = rows
+                    .iter()
+                    .filter(|r| r["flag"] == flag && r["other"] == other)
+                    .map(|r| r["x"].cmp(&r["y"]))
+                    .collect();
+                assert_eq!(cases.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn only_direct_integer_comparisons_are_invariant() {
+        let mut env = ContractTypeEnv::new(None);
+        for name in ["x", "y"] {
+            env.insert_symbol(name, ContractType::integer(32, true, "i32"));
+        }
+        env.set_result_type(ContractType::Bool);
+        let accepts = |s: &str| {
+            let expr = parse_rust_contract_expr(s, &env, ContractPhase::Ensures).unwrap();
+            predicate(&expr)
+        };
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            assert!(accepts(&format!("result == (x {op} y)")));
+        }
+        for text in [
+            "x < 0",
+            "x + y >= y",
+            "result == (x == 1)",
+            "x < y || x > 42",
+        ] {
+            assert!(!accepts(text), "{text}");
+        }
+    }
 }
