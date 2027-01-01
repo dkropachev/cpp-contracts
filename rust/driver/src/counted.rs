@@ -247,3 +247,84 @@ pub(super) fn increasing_step<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Opt
         ("after", Json::Str(amount.to_string())),
     ]))
 }
+
+/// Recover the guard and checked operation independently of the interval
+/// analysis. Both reads must copy the same unsigned input (or direct field)
+/// with no intervening write. Only the false edge of x >= bound reaches
+/// the assertion. The proof must show x < bound implies x <= minuend.
+pub(super) fn guarded_subtraction<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+    preds: &HashMap<BasicBlock, Vec<BasicBlock>>,
+) -> Option<Json> {
+    let start = mir::START_BLOCK;
+    if bb == start || preds.get(&bb)?.as_slice() != [start] {
+        return None;
+    }
+    let TerminatorKind::SwitchInt { discr, targets } = &body.basic_blocks[start].terminator().kind
+    else {
+        return None;
+    };
+    let TerminatorKind::Assert {
+        cond,
+        expected: false,
+        msg,
+        ..
+    } = &body.basic_blocks[bb].terminator().kind
+    else {
+        return None;
+    };
+    if targets.target_for_value(0) != bb
+        || targets.target_for_value(1) == bb
+        || !matches!(**msg, AssertKind::Overflow(BinOp::Sub, ..))
+    {
+        return None;
+    }
+    let guard = assignments(body, start)?;
+    let step = assignments(body, bb)?;
+    let [(x, Rvalue::Use(Operand::Copy(input), _)), (test, Rvalue::BinaryOp(BinOp::Ge, cmp))] =
+        guard.as_slice()
+    else {
+        return None;
+    };
+    let [(y, Rvalue::Use(Operand::Copy(read), _)), (tuple, Rvalue::BinaryOp(BinOp::SubWithOverflow, sub))] =
+        step.as_slice()
+    else {
+        return None;
+    };
+    if input != read
+        || input.local.index() == 0
+        || input.local.index() > body.arg_count
+        || !matches!(
+            input.projection.as_ref(),
+            [] | [mir::ProjectionElem::Field(..)]
+        )
+        || !matches!(input.ty(body, tcx).ty.kind(), TyKind::Uint(_))
+        || [x, y, test, tuple]
+            .iter()
+            .any(|v| v.index() <= body.arg_count)
+        || local(discr)? != *test
+        || local(&cmp.0)? != *x
+        || local(&sub.1)? != *y
+        || !field(cond, *tuple, 1)
+    {
+        return None;
+    }
+    let literal = |op: &Operand<'tcx>| {
+        let Operand::Constant(c) = op else {
+            return None;
+        };
+        u64::try_from(c.const_.try_eval_bits(tcx, body.typing_env(tcx))?).ok()
+    };
+    let bound = literal(&cmp.1)?;
+    let minuend = literal(&sub.0)?;
+    if bound == 0 || bound - 1 > minuend {
+        return None;
+    }
+    Some(Json::obj(vec![
+        ("block", Json::Uint(bb.index() as u128)),
+        ("bound", Json::Uint(bound as u128)),
+        ("minuend", Json::Uint(minuend as u128)),
+    ]))
+}

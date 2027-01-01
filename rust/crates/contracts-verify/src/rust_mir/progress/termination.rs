@@ -8,18 +8,20 @@ use std::fmt::Write;
 
 pub const THEOREM: &str = "obligations.mir_cfg_returns";
 
-const RULES: &str = "from Prim.Native.Nat use ℕ
+const RULES: &str = "from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 
 pub data Flow : Type 0 where
   finished : ℕ → Flow
   jump : ℕ → Flow → Flow
   branch : ℕ → Flow → Flow → Flow
   invoke : ℕ → Flow → Flow → Flow
+  guardedSub : ℕ → ℕ → ℕ → Flow → Flow → Flow
 
 pub data Returns : Flow → Type 0 where
   atEnd : (b : ℕ) → Returns (finished b)
   atJump : (b : ℕ) → {x : Flow} → Returns x → Returns (jump b x)
   atCall : (b : ℕ) → {callee cont : Flow} → Returns callee → Returns cont → Returns (invoke b callee cont)
+  atGuardedSub : (b bound minuend : ℕ) → {x y : Flow} → ((v : ℕ) → v < bound → v ≤ minuend) → Returns x → Returns y → Returns (guardedSub b bound minuend x y)
   atBranch : (b : ℕ) → {x y : Flow} → Returns x → Returns y → Returns (branch b x y)
 
 ";
@@ -61,6 +63,15 @@ fn postorder(rows: &[Vec<u32>]) -> Option<Vec<(u32, &[u32])>> {
 struct Graph {
     blocks: Vec<Vec<u32>>,
     calls: Vec<Call>,
+    guarded_subtractions: Vec<GuardedSubtraction>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardedSubtraction {
+    block: u32,
+    bound: u64,
+    minuend: u64,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +90,35 @@ impl Graph {
             || !super::super::source::primitive_body(raw)
         {
             return None;
+        }
+        // Only the direct false edge of the entry comparison may reach
+        // the checked subtraction. Its normal successor still needs proof.
+        if !cfg.guarded_subtractions.is_empty() {
+            let [guard] = cfg.guarded_subtractions.as_slice() else {
+                return None;
+            };
+            let entry = cfg.blocks.iter().find(|row| row.first() == Some(&0))?;
+            let [0, checked, other] = entry.as_slice() else {
+                return None;
+            };
+            if *checked != guard.block
+                || checked == other
+                || guard.bound == 0
+                || guard.bound - 1 > guard.minuend
+                || cfg
+                    .calls
+                    .iter()
+                    .any(|c| c.block == 0 || c.block == *checked)
+                || !cfg
+                    .blocks
+                    .iter()
+                    .any(|row| row.len() == 2 && row[0] == *checked)
+                || cfg.blocks.iter().any(|row| {
+                    row.first() != Some(&0) && row.iter().skip(1).any(|id| id == checked)
+                })
+            {
+                return None;
+            }
         }
         if cfg.calls.is_empty() {
             return super::super::source::primitive_leaf(raw).then_some(cfg);
@@ -147,7 +187,19 @@ impl Graph {
             .map(|c| (c.block, c.callee.as_str()))
             .collect::<BTreeMap<_, _>>();
         for (id, edges) in postorder(&self.blocks)? {
-            let (flow, proof) = if let Some(callee) = calls.remove(&id) {
+            let (flow, proof) = if id == 0 && !self.guarded_subtractions.is_empty() {
+                let GuardedSubtraction { bound, minuend, .. } =
+                    self.guarded_subtractions.first()?;
+                let [checked, other] = edges else { return None };
+                writeln!(
+                    text,
+                    "pub {prefix}safe : (v : ℕ) → v < {bound} → v ≤ {minuend}\n{prefix}safe v h = omega\n"
+                ).unwrap();
+                (
+                    format!("guardedSub {id} {bound} {minuend} {prefix}bb{checked} {prefix}bb{other}"),
+                    format!("atGuardedSub {id} {bound} {minuend} {prefix}safe {prefix}ret{checked} {prefix}ret{other}"),
+                )
+            } else if let Some(callee) = calls.remove(&id) {
                 let [next] = edges else { return None };
                 let name = functions.get(callee)?;
                 (
