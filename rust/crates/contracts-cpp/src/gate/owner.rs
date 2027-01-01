@@ -633,7 +633,7 @@ fn validate_references(node: &Value, bindings: &BTreeMap<String, String>) -> Res
     Ok(())
 }
 
-fn children(n: &Value) -> impl Iterator<Item = &Value> {
+pub(super) fn children(n: &Value) -> impl Iterator<Item = &Value> {
     n["inner"]
         .as_array()
         .into_iter()
@@ -675,6 +675,81 @@ pub(super) fn shape(n: &Value) -> Result<String> {
     Ok(out)
 }
 
+pub(super) struct Callback {
+    pub location: Value,
+    pub transfers: Vec<usize>,
+}
+
+fn contains_node(n: &Value, matches: &impl Fn(&Value) -> bool) -> bool {
+    matches(n) || children(n).any(|child| contains_node(child, matches))
+}
+
+// Connect each reviewed wrapper to the transfers used by its live definition.
+// A wrapper taking an existing resource does not establish acquisition.
+fn callback_links(
+    selected: &BTreeMap<usize, (&Value, Option<Rule>)>,
+    templates: &[Value],
+) -> Result<Vec<Callback>> {
+    let calls = |node: &Value, decl: &Value| {
+        decl["id"].is_string()
+            && contains_node(node, &|v| {
+                v["kind"] == "MemberExpr" && v["referencedMemberDecl"] == decl["id"]
+            })
+    };
+    let unique = |kind: &str, rule| {
+        let mut found = selected.iter().filter(|(_, (n, r))| {
+            n["kind"] == kind
+                && *r == Some(rule)
+                && (rule != Rule::Acquire || templates.iter().any(|t| calls(t, n)))
+        });
+        match (found.next(), found.next()) {
+            (Some((&line, (node, _))), None) => Ok((line, *node)),
+            _ => Err(fail(format!(
+                "missing or ambiguous callback transfer {rule:?}"
+            ))),
+        }
+    };
+    let (moved, _) = unique("CXXConstructorDecl", Rule::Move)?;
+    let (released, _) = unique("CXXDestructorDecl", Rule::Release)?;
+    let (acquired, factory) = unique("CXXMethodDecl", Rule::Acquire)?;
+    let mut callbacks = templates
+        .iter()
+        .filter(|n| contains_node(n, &|v| v["kind"] == "LambdaExpr"));
+    let callback = callbacks
+        .next()
+        .ok_or_else(|| fail("missing callback capture"))?;
+    if callbacks.next().is_some() || !callback["id"].is_string() || !factory["id"].is_string() {
+        return Err(fail("ambiguous callback capture or missing declaration ID"));
+    }
+    templates
+        .iter()
+        .map(|node| {
+            let mut transfers = vec![];
+            let calls_factory = calls(node, factory);
+            if node["id"] != callback["id"] {
+                if !calls_factory
+                    || !contains_node(node, &|v| {
+                        v["kind"] == "UnresolvedLookupExpr"
+                            && v["lookups"]
+                                .as_array()
+                                .is_some_and(|xs| xs.len() == 1 && xs[0]["id"] == callback["id"])
+                    })
+                {
+                    return Err(fail("missing callback or acquisition edge"));
+                }
+                transfers.push(acquired);
+            } else if calls_factory {
+                return Err(fail("unexpected acquisition in capture"));
+            }
+            transfers.extend([moved, released]);
+            Ok(Callback {
+                location: node["loc"].clone(),
+                transfers,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn lower(
     policy_json: &str,
     gate: &Value,
@@ -682,7 +757,7 @@ pub(super) fn lower(
     header: &Path,
     roles: &BTreeMap<&str, (Provider, Vec<String>)>,
     terms: &mut BTreeMap<String, String>,
-) -> Result<Effects> {
+) -> Result<(Effects, Vec<Callback>)> {
     let policy: Policy = serde_json::from_str(policy_json)?;
     let holder = children(gate)
         .find(|n| n["name"] == policy.record && n["completeDefinition"] == true)
@@ -722,6 +797,7 @@ pub(super) fn lower(
         }
     }
     policy.validate_bindings(gate, holder, templates, &selected, roles)?;
+    let callbacks = callback_links(&selected, templates)?;
     let mut effects = Effects::new();
     for (line, (node, rule)) in selected {
         if let Some(rule) = rule {
@@ -748,7 +824,7 @@ pub(super) fn lower(
     if effects.is_empty() {
         return Err(fail("empty ownership requirements"));
     }
-    Ok(effects)
+    Ok((effects, callbacks))
 }
 
 pub(super) fn targets(
