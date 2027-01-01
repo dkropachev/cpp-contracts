@@ -38,12 +38,18 @@ impl Record {
             Some(m) => m.verify(self, e, None).map(|(_, receipt)| receipt),
             None => self.receiver_proof(e),
         };
-        let safety = match baseline {
+        let mut safety = match baseline {
             Ok(receipt) => receipt,
             Err(ScalarError::Invalid(reason)) => return Err(ScalarError::Invalid(reason)),
             Err(err) => json!({"passed":false,"gaps":[err.to_string()]}),
         };
         let passed = safety["passed"] == true;
+        if let Some(progress) = safety
+            .as_object_mut()
+            .and_then(|obj| obj.remove("progress"))
+        {
+            receipt["progress"] = progress;
+        }
         receipt["safety"] = safety;
         let mut assessment = ReceiverAssessment {
             receipt,
