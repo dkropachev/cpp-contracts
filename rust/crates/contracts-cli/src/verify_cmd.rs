@@ -735,6 +735,67 @@ mod schedule;
 mod feature_plan;
 pub(crate) mod reconcile;
 
+fn rust_build_evidence(
+    extraction: &contracts_frontend_rust::RustExtractionReport,
+    pinned: &PinnedDriver,
+    dcfg: &DriverConfig,
+    pkg: &str,
+    profile: &str,
+    feature_selection: Option<contracts_verify::evidence::FeatureSelection>,
+) -> Result<contracts_verify::evidence::RustBuild, String> {
+    // Bind the complete compiler inventory before closure. Omit transient
+    // wrapper nonces and Cargo scratch paths, never the actual function MIR.
+    let raw = &extraction.extraction;
+    let compiler_sha256 = contracts_schema::canonical_json_sha256(&(
+        (
+            &pinned.sha256,
+            &raw.driver_version,
+            &raw.mir_stage,
+            &raw.crate_name,
+        ),
+        (
+            &raw.target_triple,
+            &raw.opt_level,
+            &raw.panic,
+            raw.pointer_width,
+            raw.debug_assertions,
+            raw.overflow_checks,
+        ),
+        (&raw.cfg, &raw.features, &dcfg.rustflags, &dcfg.extra_cfgs),
+        &raw.functions,
+        &raw.compiler_items,
+        &raw.proc_macros,
+        &raw.missing_error_sources,
+        &raw.events,
+    ))
+    .map_err(|e| format!("failed to bind compiler evidence for {pkg}: {e}"))?;
+    Ok(contracts_verify::evidence::RustBuild {
+        feature_selection,
+        profile: profile.to_owned(),
+        package: pkg.to_owned(),
+        target: dcfg.target_kind.cargo_args(),
+        features: dcfg.features.clone(),
+        no_default_features: dcfg.no_default_features,
+        compiler_sha256,
+        target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
+        annotations: extraction
+            .units
+            .iter()
+            .map(|u| u.annotation.clone())
+            .collect(),
+        delegations: extraction
+            .units
+            .iter()
+            .map(|unit| {
+                let f = &raw.functions[unit.function_index];
+                contracts_verify::rust_mir::delegations::Delegations::extract(f).ok_or_else(|| {
+                    format!("incomplete call and drop evidence for {}", f.qualified_name)
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 pub(crate) fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
@@ -970,170 +1031,173 @@ pub(crate) fn verify_rust_manifest(
                 (!matches!(kind, RustTargetKind::Lib), schedule.get(package))
             });
         }
-        for (position, (target_idx, pkg_features)) in cell.builds.iter().cloned().enumerate() {
-            let (pkg, target_kind, _) = &targets[target_idx];
-            if cleaned.insert(pkg) || matches!(target_kind, RustTargetKind::Lib) {
-                clean_package_in_shared_target(
-                    &manifest_path,
-                    &profile_target_dir,
-                    cargo_profile,
-                    pkg,
-                    &driver_env,
-                );
-            }
-            let pending_verify_deps =
-                pending_verify_dep_crates(&args.verify_dep, &verified_dep_crates);
-            for (dep, _) in &pending_verify_deps {
-                clean_package_in_shared_target(
-                    &manifest_path,
-                    &profile_target_dir,
-                    cargo_profile,
-                    dep,
-                    &driver_env,
-                );
-            }
-            let out_file = work_dir.path().join(format!(
-                "extract-{cell_idx}-{target_idx}-{pkg}-{}.json",
-                target_kind.label()
-            ));
-            let nonce = generate_random_nonce()
-                .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
-            let dcfg = DriverConfig {
-                manifest_path: manifest_path.clone(),
-                packages: vec![pkg.clone()],
-                profile: cargo_profile.clone(),
-                features: pkg_features,
-                no_default_features: *cell_no_default,
-                toolchain: Some(PINNED_NIGHTLY.to_string()),
-                target_dir: profile_target_dir.clone(),
-                mode: if args.cargo_check {
-                    DriverMode::Check
-                } else {
-                    DriverMode::Build
-                },
-                target_kind: target_kind.clone(),
-                extra_cfgs: cell_cfgs.clone(),
-                rustflags: cell_rustflags.clone(),
-            };
-            let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce.clone())
-                .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
-            for (k, v) in &driver_env {
-                plan.env.insert(k.clone(), v.clone());
-            }
-            if args.include_proc_macros || args.package.is_some() {
-                plan.env.insert(
-                    "CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(),
-                    "1".to_string(),
-                );
-            }
-            apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
-            if args.cargo_check && args.verify_dep.is_empty() && grouped_reports.is_empty()
-                && matches!(target_kind, RustTargetKind::Example(_) | RustTargetKind::Bench(_))
-            {
-                let group = grouped::group(position, &cell.builds, &targets);
-                if group.len() > 1 {
-                    grouped_reports = grouped::extract(&dcfg, &plan, &group, &targets)?;
+        // Overlap at most one proof with the next Cargo invocation. The
+        // compiler still runs serially against the same target directory.
+        // Only owned extraction data travels to the proof worker.
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut pending = None;
+            type Worker<'a, T> = std::thread::ScopedJoinHandle<'a, Result<T, String>>;
+            let mut collect = |pending: &mut Option<(usize, Worker<'_, _>)>| -> Result<(), String> {
+                if let Some((idx, worker)) = pending.take() {
+                    let verified = worker.join().map_err(|_| "Rust proof worker panicked")??;
+                    scheduled.insert(idx, verified);
                 }
-            }
-            let extraction = match grouped_reports.remove(&target_idx) {
-                Some(report) => report,
-                None => execute_driver_plan(&plan, cargo_profile)
-                    .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?,
+                Ok(())
             };
-            // Only this private primary receipt is consumed. The validated report
-            // owns all evidence needed for closure. TempDir retries any failed cleanup.
-            let _ = fs::remove_file(&plan.output_path);
-            let cell_profile_tag = format!(
-                "{prof_label}[opt={},overflow={},no_default={},features={}]",
-                extraction.extraction.opt_level,
-                extraction.extraction.overflow_checks,
-                cell_no_default,
-                if cell_features.is_empty() {
-                    "default".to_string()
-                } else {
-                    cell_features.join("+")
+            for (position, (target_idx, pkg_features)) in cell.builds.iter().cloned().enumerate() {
+                let (pkg, target_kind, _) = &targets[target_idx];
+                if cleaned.insert(pkg) || matches!(target_kind, RustTargetKind::Lib) {
+                    clean_package_in_shared_target(
+                        &manifest_path,
+                        &profile_target_dir,
+                        cargo_profile,
+                        pkg,
+                        &driver_env,
+                    );
                 }
-            );
-            let pkg_verdicts = verify_rust_extraction_verdicts(
-                &extraction,
-                engine,
-                args.target.as_deref(),
-                proof_cache.as_ref(),
-            )
-            .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
-            // Bind the complete compiler inventory before closure. Omit transient
-            // wrapper nonces and Cargo scratch paths, never the actual function MIR.
-            let raw = &extraction.extraction;
-            let compiler_sha256 = contracts_schema::canonical_json_sha256(&(
-                (&pinned.sha256, &raw.driver_version, &raw.mir_stage, &raw.crate_name),
-                (&raw.target_triple, &raw.opt_level, &raw.panic, raw.pointer_width,
-                 raw.debug_assertions, raw.overflow_checks),
-                (&raw.cfg, &raw.features, &dcfg.rustflags, &dcfg.extra_cfgs),
-                &raw.functions, &raw.compiler_items, &raw.proc_macros,
-                &raw.missing_error_sources, &raw.events,
-            )).map_err(|e| format!("failed to bind compiler evidence for {pkg}: {e}"))?;
-            let build = contracts_verify::evidence::RustBuild {
-                feature_selection: args.feature_plan.then(|| contracts_verify::evidence::FeatureSelection {
+                let pending_verify_deps =
+                    pending_verify_dep_crates(&args.verify_dep, &verified_dep_crates);
+                for (dep, _) in &pending_verify_deps {
+                    clean_package_in_shared_target(
+                        &manifest_path,
+                        &profile_target_dir,
+                        cargo_profile,
+                        dep,
+                        &driver_env,
+                    );
+                }
+                let out_file = work_dir.path().join(format!(
+                    "extract-{cell_idx}-{target_idx}-{pkg}-{}.json",
+                    target_kind.label()
+                ));
+                let nonce = generate_random_nonce()
+                    .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
+                let dcfg = DriverConfig {
+                    manifest_path: manifest_path.clone(),
+                    packages: vec![pkg.clone()],
+                    profile: cargo_profile.clone(),
+                    features: pkg_features,
+                    no_default_features: *cell_no_default,
+                    toolchain: Some(PINNED_NIGHTLY.to_string()),
+                    target_dir: profile_target_dir.clone(),
+                    mode: if args.cargo_check {
+                        DriverMode::Check
+                    } else {
+                        DriverMode::Build
+                    },
+                    target_kind: target_kind.clone(),
+                    extra_cfgs: cell_cfgs.clone(),
+                    rustflags: cell_rustflags.clone(),
+                };
+                let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce.clone())
+                    .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
+                for (k, v) in &driver_env {
+                    plan.env.insert(k.clone(), v.clone());
+                }
+                if args.include_proc_macros || args.package.is_some() {
+                    plan.env.insert(
+                        "CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(),
+                        "1".to_string(),
+                    );
+                }
+                apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
+                if args.cargo_check && args.verify_dep.is_empty() && grouped_reports.is_empty()
+                    && matches!(target_kind, RustTargetKind::Example(_) | RustTargetKind::Bench(_))
+                {
+                    let group = grouped::group(position, &cell.builds, &targets);
+                    if group.len() > 1 {
+                        grouped_reports = grouped::extract(&dcfg, &plan, &group, &targets)?;
+                    }
+                }
+                let extraction = match grouped_reports.remove(&target_idx) {
+                    Some(report) => report,
+                    None => execute_driver_plan(&plan, cargo_profile)
+                        .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?,
+                };
+                // Only this private primary receipt is consumed. The validated report
+                // owns all evidence needed for closure. TempDir retries any failed cleanup.
+                let _ = fs::remove_file(&plan.output_path);
+                let cell_profile_tag = format!(
+                    "{prof_label}[opt={},overflow={},no_default={},features={}]",
+                    extraction.extraction.opt_level,
+                    extraction.extraction.overflow_checks,
+                    cell_no_default,
+                    if cell_features.is_empty() {
+                        "default".to_string()
+                    } else {
+                        cell_features.join("+")
+                    }
+                );
+                let cache = proof_cache.as_ref();
+                let pinned = &pinned;
+                let selection = args.feature_plan.then(|| contracts_verify::evidence::FeatureSelection {
                     plan_sha256: plans[cell.profile].fingerprint.clone(),
                     request: cell.request,
-                }),
-                profile: prof_label.clone(),
-                package: pkg.clone(),
-                target: target_kind.cargo_args(),
-                features: dcfg.features.clone(),
-                no_default_features: *cell_no_default,
-                compiler_sha256,
-                target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
-                annotations: extraction.units.iter().map(|u| u.annotation.clone()).collect(),
-                delegations: extraction.units.iter().map(|unit| {
-                    let f = &raw.functions[unit.function_index];
-                    contracts_verify::rust_mir::delegations::Delegations::extract(f)
-                        .ok_or_else(|| format!("incomplete call and drop evidence for {}", f.qualified_name))
-                }).collect::<Result<_, _>>()?,
-            };
-            if reorder {
-                scheduled.insert(target_idx, (build, cell_profile_tag, pkg_verdicts, extraction));
-                continue;
-            }
-            rust_builds.push(build);
-            cell_summaries.push(cell_profile_tag);
-            cell_verdicts.extend(pkg_verdicts);
-            if args.target.is_none() {
-                cell_extractions.push(extraction);
-            } else {
-                drop(extraction);
-            }
-
-            // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
-            for (_, dep_crate) in &pending_verify_deps {
-                let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
-                if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
-                    let dep_text = read_regular_to_string(&dep_json)
-                        .map_err(|e| format!("failed to read dep MIR `{dep_crate}`: {e}"))?;
-                    let _ = fs::remove_file(&dep_json);
-                    let dep_report = contracts_frontend_rust::parse_driver_output(
-                        &dep_text,
-                        &nonce,
-                        cargo_profile,
-                    )
-                    .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
-                    let dep_verdicts = verify_dep_extraction_verdicts(
-                        &dep_report,
+                });
+                let check = move || -> Result<_, String> {
+                    let pkg_verdicts = verify_rust_extraction_verdicts(
+                        &extraction,
                         engine,
                         args.target.as_deref(),
-                        proof_cache.as_ref(),
+                        cache,
                     )
-                    .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
-                    cell_verdicts.extend(dep_verdicts);
-                    if args.target.is_none() {
-                        for f in &dep_report.extraction.functions {
-                            cell_dep_qnames.insert(f.qualified_name.clone());
+                    .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
+                    let build = rust_build_evidence(
+                        &extraction, pinned, &dcfg, pkg, prof_label, selection,
+                    )?;
+                    Ok((build, cell_profile_tag, pkg_verdicts, extraction))
+                };
+                if reorder && cell.builds.len() > 1 {
+                    collect(&mut pending)?;
+                    let worker = std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, check)
+                        .map_err(|e| format!("cannot start Rust proof worker: {e}"))?;
+                    pending = Some((target_idx, worker));
+                    continue;
+                }
+                let (build, cell_profile_tag, pkg_verdicts, extraction) = check()?;
+                rust_builds.push(build);
+                cell_summaries.push(cell_profile_tag);
+                cell_verdicts.extend(pkg_verdicts);
+                if args.target.is_none() {
+                    cell_extractions.push(extraction);
+                } else {
+                    drop(extraction);
+                }
+
+                // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
+                for (_, dep_crate) in &pending_verify_deps {
+                    let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
+                    if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
+                        let dep_text = read_regular_to_string(&dep_json)
+                            .map_err(|e| format!("failed to read dep MIR `{dep_crate}`: {e}"))?;
+                        let _ = fs::remove_file(&dep_json);
+                        let dep_report = contracts_frontend_rust::parse_driver_output(
+                            &dep_text,
+                            &nonce,
+                            cargo_profile,
+                        )
+                        .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
+                        let dep_verdicts = verify_dep_extraction_verdicts(
+                            &dep_report,
+                            engine,
+                            args.target.as_deref(),
+                            proof_cache.as_ref(),
+                        )
+                        .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
+                        cell_verdicts.extend(dep_verdicts);
+                        if args.target.is_none() {
+                            for f in &dep_report.extraction.functions {
+                                cell_dep_qnames.insert(f.qualified_name.clone());
+                            }
+                            cell_extractions.push(dep_report);
                         }
-                        cell_extractions.push(dep_report);
                     }
                 }
             }
-        }
+            collect(&mut pending)
+        })?;
 
         // Keep verdicts, proof edges and compiler receipts in the original
         // plan order, independent of Cargo scheduling.
