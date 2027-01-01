@@ -257,6 +257,11 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "can only be applied to function definitions",
         ),
         (
+            "unsupported_derive_method",
+            "#[cpp_contracts_macros::contract_derive_method(Debug, ensures(true))] pub struct S;",
+            "expected Clone, PartialEq, or Default",
+        ),
+        (
             "exclude_missing_reason",
             "use cpp_contracts_macros::contract_derives;\n#[derive(Clone)]\n#[contract_derives(ensures(true), exclude(Clone, fix = \"#496\"))]\npub struct S;\n",
             "requires `reason =",
@@ -302,6 +307,10 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
         (
             "external_trait_contract_macro",
             "cpp_contracts_macros::trait_contract! {\n    trait core::fmt::Debug {\n        #[contract(ensures(true))]\n        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result;\n    }\n}\n",
+        ),
+        (
+            "method_specific_derive_attributes",
+            "#[derive(Clone, PartialEq, Default)]\n#[cpp_contracts_macros::contract_derive_method(Clone, ensures(result == self.tag))]\n#[cpp_contracts_macros::contract_derive_method(PartialEq, ensures(result == (self.tag == other.tag)))]\n#[cpp_contracts_macros::contract_derive_method(Default, ensures(result == 0))]\npub enum Flag { #[default] Off, On }",
         ),
         (
             "contract_derives_documented_exclude",

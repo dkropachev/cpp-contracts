@@ -20,6 +20,28 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
 }
 ```
 
+### Contracts for generated methods
+
+Use `#[contract_derive_method(Trait, ensures(...))]` on the type that owns
+a derived implementation. The supported traits each have one required method.
+
+| Selector | Method | Example for a fieldless enum |
+| --- | --- | --- |
+| `Clone` | `clone` | `ensures(result == self.tag)` |
+| `PartialEq` | `eq` | `ensures(result == (self.tag == other.tag))` |
+| `Default` | `default` | `ensures(result == 0)` when the default discriminant is zero |
+
+The extractor resolves the standard trait through rustc, checks that the
+method comes from a derive expansion and requires the exact implementing
+type and associated trait item. A helper type or an unrelated
+trait with the same spelling cannot supply a proof. Duplicate method
+specifications, conflicting trait-wide contracts and missing derives fail
+extraction. Other methods inherit `#[contract_derives(...)]` if supplied.
+
+These attributes declare obligations. The generated MIR and its proof
+determine whether they hold. A tag check alone says nothing about the
+contents of a variant's fields.
+
 ### Supported Clauses
 
 - `requires(<expr>)`: optional precondition (at most one per attribute; combine

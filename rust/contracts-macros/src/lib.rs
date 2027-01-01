@@ -1623,6 +1623,42 @@ pub fn contract_derives(attr: TokenStream, item: TokenStream) -> TokenStream {
     output
 }
 
+/// Specify the required method of a standard trait derived on this type.
+/// This overrides the type's general derive contract for that method only.
+/// Example: `#[contract_derive_method(Clone, ensures(result == self.tag))]`.
+#[proc_macro_attribute]
+pub fn contract_derive_method(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut input = attr.into_iter();
+    let selector = match (input.next(), input.next()) {
+        (Some(TokenTree::Ident(id)), Some(TokenTree::Punct(comma)))
+            if comma.as_char() == ','
+                && matches!(id.to_string().as_str(), "Clone" | "PartialEq" | "Default") =>
+        {
+            id
+        }
+        _ => {
+            return Error::new(
+                Span::call_site(),
+                "expected Clone, PartialEq, or Default followed by a comma and contract clauses",
+            )
+            .into_compile_error()
+        }
+    };
+    let clauses = match parse_clauses(input.collect()) {
+        Ok(c) => c,
+        Err(err) => return err.into_compile_error(),
+    };
+    if let Err(err) = validate_derive_target_item(&item) {
+        return err.into_compile_error();
+    }
+    let metadata = encode_metadata(&clauses);
+    let mut output = build_doc_attr(&format!(
+        "cpp-contracts-derive-method:v1:{selector}:{metadata}"
+    ));
+    output.extend(item);
+    output
+}
+
 fn parse_trait_contract_block(
     input: TokenStream,
 ) -> Result<(String, Vec<(String, ParsedClauses)>), Error> {

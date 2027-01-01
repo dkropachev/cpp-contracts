@@ -473,6 +473,7 @@ fn parse_mini_json(s: &str) -> Option<MiniJson> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TraitContractTable {
+    derive_methods: HashMap<LocalDefId, String>,
     /// `(trait_path, method_name) -> encoded "cpp-contracts:v1:..."`
     entries: Vec<(String, String, String)>,
     /// `enclosing_mod_def_id -> encoded "cpp-contracts:v1:..."` from `contract_macros!(...)`
@@ -482,6 +483,7 @@ pub(crate) struct TraitContractTable {
 impl TraitContractTable {
     pub(crate) fn empty() -> Self {
         Self {
+            derive_methods: HashMap::new(),
             entries: Vec::new(),
             macro_specs: HashMap::new(),
         }
@@ -545,6 +547,7 @@ impl TraitContractTable {
             }
         }
         Self {
+            derive_methods: crate::derive_methods::collect(tcx),
             entries,
             macro_specs,
         }
@@ -632,15 +635,24 @@ pub(crate) fn extract_doc_contracts_with_traits(
             }
         }
     }
-    if !out.is_empty() {
-        return out;
-    }
-
     let def_id = local_def_id.to_def_id();
     let parent_impl = tcx
         .opt_parent(def_id)
         .filter(|p| matches!(tcx.def_kind(*p), rustc_hir::def::DefKind::Impl { .. }));
     let impl_trait_id = parent_impl.and_then(|p| impl_trait_def_id(tcx, p));
+
+    if let Some(contract) = trait_contracts.derive_methods.get(&local_def_id) {
+        let overlaps_trait = impl_trait_id.is_some_and(|trait_id| {
+            trait_contracts.lookup(&tcx.def_path_str(trait_id), tcx.item_name(def_id).as_str()).is_some()
+        });
+        if overlaps_trait || !out.is_empty() {
+            tcx.dcx().span_fatal(tcx.def_span(def_id), "conflicting contracts on a derived method")
+        }
+        return vec![contract.clone()];
+    }
+    if !out.is_empty() {
+        return out;
+    }
 
     // 2. Trait-contract behavioral subtyping (works for BOTH handwritten and #[derive] impls).
     if let Some(trait_id) = impl_trait_id {
