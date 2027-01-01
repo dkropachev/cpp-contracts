@@ -828,6 +828,14 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
 
+    /// Write per-target Rust proof cache keys and hit decisions as JSON.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["no_cache", "spec", "library_inventory"])]
+    pub cache_trace: Option<PathBuf>,
+
+    /// Return a failing status if the measured incremental budget is exceeded.
+    #[arg(long, requires_all = ["manifest_path", "budget_report"], conflicts_with_all = ["no_cache", "spec"])]
+    pub enforce_budget: bool,
+
     /// Disable Rust MIR caching and sharing of identical AnTT checks within this run
     #[arg(long)]
     pub no_cache: bool,

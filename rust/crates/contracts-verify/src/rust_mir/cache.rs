@@ -7,7 +7,8 @@
 //!   (including `mir_sha256`, `contract_docs`, `body`, `mir_safety`,
 //!   `synchronization`, `coroutines`, `guarded_take`, `reader_paths`,
 //!   `extern_boundaries`, `closures`, `dependencies`)
-//! - lowered `Translation` and parsed `ContractMetadata`
+//! - lowered `Translation` and parsed `ContractMetadata`. Shared scalar units
+//!   validate the fresh extraction receipt before excluding its per-run digest.
 //! - loaded `#219` `BoundaryRegistry` digest
 //! - verifier toolchain digest (driver binary + `antt` + `antt-core` + embedded
 //!   AnTT library manifest digest)
@@ -18,8 +19,13 @@
 //! Workspace call-graph closure (`B-2`) always runs freshly after per-definition
 //! lookup/verification.
 
+mod inputs;
+pub(super) mod projects;
+pub(super) use inputs::CacheInputs;
+
+use crate::engine::{AnTTExecutor, VerificationEngine};
 use contracts_antt::embedded_manifest_sha256;
-use contracts_frontend_rust::{RustDefinition, RustExtractionReport, Translation};
+use contracts_frontend_rust::{RawRustFunction, RustDefinition, RustExtractionReport, Translation};
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string,
     reject_symlink_ancestors, ProofStatus,
@@ -29,14 +35,14 @@ use std::borrow::Borrow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::classify::validate_target_verdict;
 use crate::error::VerifyError;
 use crate::model::TargetVerdict;
 
 /// Schema version for on-disk Rust MIR proof cache entries.
-// Include the source-linked kernel proof for automatic termination.
-pub const RUST_MIR_CACHE_SCHEMA_VERSION: u32 = 8;
+pub const RUST_MIR_CACHE_SCHEMA_VERSION: u32 = 10;
 
 /// Prefix for Rust MIR proof cache keys.
 pub const RUST_MIR_CACHE_KEY_PREFIX: &str = "rmc:v1:";
@@ -100,10 +106,15 @@ impl<K: AsRef<str>, V: Borrow<TargetVerdict>> RustMirCacheEntry<K, V> {
 #[derive(Serialize)]
 struct RustMirCacheKeyPayload<'a> {
     annotation_sha256: &'a str,
-    boundary_registry_sha256: &'a str,
+    policy_sha256: &'a str,
     crate_name: &'a str,
     debug_assertions: bool,
-    extra_cfgs: &'a [(&'a str, Option<&'a str>)],
+    cfg: &'a [(String, Option<String>)],
+    features: &'a [String],
+    driver_version: &'a str,
+    mir_stage: &'a str,
+    profile: &'a str,
+    target_id: &'a str,
     library_manifest_sha256: &'a str,
     opt_level: &'a str,
     overflow_checks: bool,
@@ -118,43 +129,49 @@ struct RustMirCacheKeyPayload<'a> {
     translation_sha256: &'a str,
 }
 
-pub(super) fn non_feature_cfgs(report: &RustExtractionReport) -> Vec<(&str, Option<&str>)> {
-    report
-        .extraction
-        .cfg
-        .iter()
-        .filter(|(k, _)| k != "feature")
-        .map(|(k, v)| (k.as_str(), v.as_deref()))
-        .collect()
+/// Optional per-target telemetry for diagnosing changes in reuse.
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CacheDecision {
+    pub target_id: String,
+    pub qualified_name: String,
+    pub cache_key: Option<String>,
+    pub hit: bool,
+}
+
+fn policy_digest<E: AnTTExecutor>(engine: &VerificationEngine<E>) -> Result<String, VerifyError> {
+    Ok(canonical_json_sha256(&(
+        engine.boundary_registry_sha256()?,
+        engine.deny_anti_masking(),
+        engine.check_error_sources(),
+    ))?)
 }
 
 /// Fail-closed, thread-safe content-addressed cache for Rust MIR verification verdicts.
 pub struct RustMirProofCache {
     store_dir: PathBuf,
     toolchain_digest: String,
-    boundary_registry_sha256: String,
+    policy_sha256: String,
     library_manifest_sha256: String,
+    project_toolchain: Option<contracts_antt::AnTTToolchain>,
+    project_hits: AtomicUsize,
     hits: AtomicUsize,
     misses: AtomicUsize,
+    trace: Option<Mutex<Vec<CacheDecision>>>,
 }
 
 impl RustMirProofCache {
     /// Open or initialize a fail-closed Rust MIR cache under `root_dir`.
-    pub fn open(
+    pub fn open<E: AnTTExecutor>(
         root_dir: impl AsRef<Path>,
         toolchain_digest: String,
-        boundary_registry_sha256: String,
+        engine: &VerificationEngine<E>,
     ) -> Result<Self, VerifyError> {
         if !is_valid_sha256_hex(&toolchain_digest) {
             return Err(VerifyError::IntegrityViolation(format!(
                 "RustMirProofCache toolchain_digest must be a 64-char lowercase SHA-256 hex digest (got `{toolchain_digest}`)"
             )));
         }
-        if !is_valid_sha256_hex(&boundary_registry_sha256) {
-            return Err(VerifyError::IntegrityViolation(format!(
-                "RustMirProofCache boundary_registry_sha256 must be a 64-char lowercase SHA-256 hex digest (got `{boundary_registry_sha256}`)"
-            )));
-        }
+        let policy_sha256 = policy_digest(engine)?;
         let root = root_dir.as_ref();
         reject_symlink_ancestors(root, None)?;
         let store_dir = root.join(format!("rust-mir-v{RUST_MIR_CACHE_SCHEMA_VERSION}"));
@@ -168,10 +185,13 @@ impl RustMirProofCache {
         Ok(Self {
             store_dir,
             toolchain_digest,
-            boundary_registry_sha256,
+            policy_sha256,
             library_manifest_sha256: embedded_manifest_sha256(),
+            project_toolchain: None,
+            project_hits: AtomicUsize::new(0),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
+            trace: None,
         })
     }
 
@@ -180,84 +200,90 @@ impl RustMirProofCache {
         &self.store_dir
     }
 
+    pub(super) fn check_policy<E: AnTTExecutor>(
+        &self,
+        engine: &VerificationEngine<E>,
+    ) -> Result<(), VerifyError> {
+        if policy_digest(engine)? != self.policy_sha256 {
+            return Err(VerifyError::IntegrityViolation(
+                "Rust proof cache opened with a different verification policy or boundary registry"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Compute the canonical `rmc:v1:<64-hex>` key for a single extracted Rust definition.
     pub fn compute_key(
         &self,
         def: &RustDefinition,
         report: &RustExtractionReport,
     ) -> Result<String, VerifyError> {
-        let calls = report.extraction.functions.get(def.function_index)
+        let calls = report
+            .extraction
+            .functions
+            .get(def.function_index)
             .and_then(|raw| super::progress::termination::calls(raw, report));
-        self.compute_key_with_cfgs(def, report, &non_feature_cfgs(report), calls.as_deref())
+        self.compute_key_with_inputs(def, report, &CacheInputs::new(report), calls.as_deref())
     }
 
-    pub(super) fn compute_key_with_cfgs(
+    pub(super) fn compute_key_with_inputs(
         &self,
         def: &RustDefinition,
         report: &RustExtractionReport,
-        extra_cfgs: &[(&str, Option<&str>)],
+        inputs: &CacheInputs<'_>,
         calls: Option<&str>,
     ) -> Result<String, VerifyError> {
-        let raw = report.extraction.functions.get(def.function_index).ok_or_else(|| {
-            VerifyError::RustMir(format!(
-                "definition `{}` references out-of-bounds function index {}",
-                def.id, def.function_index
-            ))
-        })?;
-        // Normalize out crate-level rustc SVH (`StableCrateId`) hashes carried in
-        // `def_hash` / `coroutine` / `unit.id` so toggling an unrelated Cargo feature
-        // in another module does not invalidate cached proofs for functions with identical MIR.
-        fn strip_svh_hashes(val: &mut serde_json::Value) {
-            match val {
-                serde_json::Value::Object(map) => {
-                    for (k, v) in map.iter_mut() {
-                        if (k == "def_hash" || k == "coroutine") && v.is_string() {
-                            *v = serde_json::Value::String(String::new());
-                        } else if (k == "definition_id" || k == "substitution_id") && v.is_u64() {
-                            *v = serde_json::Value::from(0u64);
-                        } else {
-                            strip_svh_hashes(v);
-                        }
-                    }
-                }
-                serde_json::Value::Array(arr) => {
-                    for item in arr.iter_mut() {
-                        strip_svh_hashes(item);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut norm_raw = raw.clone();
-        norm_raw.def_hash.clear();
-        for dep in &mut norm_raw.dependencies {
-            dep.def_hash.clear();
-        }
-        for coro in &mut norm_raw.coroutines {
-            strip_svh_hashes(coro);
-        }
-        strip_svh_hashes(&mut norm_raw.effects);
-        strip_svh_hashes(&mut norm_raw.mir_safety);
-        if let Some(sub_id) = norm_raw
-            .mir_safety
-            .pointer_mut("/functional_facts/generic_specialization/substitution_id")
-        {
-            *sub_id = serde_json::Value::from(0u64);
-        }
+        let raw = report
+            .extraction
+            .functions
+            .get(def.function_index)
+            .ok_or_else(|| {
+                VerifyError::RustMir(format!(
+                    "definition `{}` references out-of-bounds function index {}",
+                    def.id, def.function_index
+                ))
+            })?;
         let mut norm_translation = def.translation.clone();
         if let Translation::Shared { ref mut unit } = norm_translation {
-            unit.id = raw.qualified_name.clone();
+            // The receipt covers the extraction nonce and every other function
+            // in the crate. Validate it against the live report before removing
+            // it from the key copy. Keep the exact rustc identity, full MIR,
+            // lowered body (including inlined callees), and all other extensions.
+            unit.validate()?;
+            let receipt = unit.lifetime_extensions.remove("rustc_receipt_sha256");
+            if !is_valid_sha256_hex(&report.receipt_sha256)
+                || receipt.as_ref().and_then(|v| v.as_str()) != Some(report.receipt_sha256.as_str())
+                || unit.id != def.id
+                || unit.qualified_name != raw.qualified_name
+                || unit
+                    .lifetime_extensions
+                    .get("rustc_def_hash")
+                    .and_then(|v| v.as_str())
+                    != Some(raw.def_hash.as_str())
+                || Some(&unit.source_sha256) != def.source_sha256.as_ref()
+            {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "scalar unit does not match the current Rust extraction for `{}`",
+                    def.id
+                )));
+            }
             unit.fingerprint.clear();
         }
-        let raw_function_sha256 = canonical_json_sha256(&norm_raw)?;
+        let raw_function_sha256 = inputs.digest(def.function_index)?;
         let translation_sha256 = canonical_json_sha256(&norm_translation)?;
         let annotation_sha256 = canonical_json_sha256(&def.annotation)?;
         let payload = RustMirCacheKeyPayload {
             annotation_sha256: &annotation_sha256,
-            boundary_registry_sha256: &self.boundary_registry_sha256,
+            policy_sha256: &self.policy_sha256,
             crate_name: &report.extraction.crate_name,
             debug_assertions: report.extraction.debug_assertions,
-            extra_cfgs,
+            cfg: &report.extraction.cfg,
+            features: &report.extraction.features,
+            driver_version: &report.extraction.driver_version,
+            mir_stage: &report.extraction.mir_stage,
+            profile: &report.profile,
+            target_id: &def.id,
             library_manifest_sha256: &self.library_manifest_sha256,
             opt_level: &report.extraction.opt_level,
             overflow_checks: report.extraction.overflow_checks,
@@ -388,12 +414,33 @@ impl RustMirProofCache {
         Ok(())
     }
 
-    pub(crate) fn record_hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
+    /// Include a deterministic record of every lookup or bypass.
+    pub fn with_trace(mut self) -> Self {
+        self.trace = Some(Mutex::new(Vec::new()));
+        self
     }
 
-    pub(crate) fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
+    /// Consume diagnostic telemetry separately from verification evidence.
+    pub fn take_trace(&self) -> Vec<CacheDecision> {
+        let Some(trace) = &self.trace else {
+            return Vec::new();
+        };
+        let mut rows = std::mem::take(&mut *trace.lock().unwrap());
+        rows.sort_unstable();
+        rows
+    }
+
+    pub(super) fn record(&self, verdict: &TargetVerdict, key: Option<&str>, hit: bool) {
+        let counter = if hit { &self.hits } else { &self.misses };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(trace) = &self.trace {
+            trace.lock().unwrap().push(CacheDecision {
+                target_id: verdict.target_id.clone(),
+                qualified_name: verdict.qualified_name.clone(),
+                cache_key: key.map(str::to_owned),
+                hit,
+            });
+        }
     }
 
     /// Snapshot accumulated hit/miss telemetry with caller-supplied elapsed duration.
@@ -410,7 +457,11 @@ impl RustMirProofCache {
 
     /// Reset hit/miss counters for a subsequent phase measurement.
     pub fn reset_stats(&self) {
+        self.project_hits.store(0, Ordering::Relaxed);
         self.hits.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
+        if let Some(trace) = &self.trace {
+            trace.lock().unwrap().clear();
+        }
     }
 }

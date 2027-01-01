@@ -186,6 +186,49 @@ impl AnTTToolchain {
         self.antt_root.join("lib")
     }
 
+    /// Canonical manifest staged for this exact project and mount configuration.
+    pub fn project_manifest(&self, input: &AnTTProjectInput) -> Result<String, AnTTError> {
+        let mut mounts = BTreeMap::new();
+        mounts.insert(
+            "std".to_string(),
+            self.std_lib_dir().display().to_string(),
+        );
+        mounts.insert(
+            "native".to_string(),
+            self.native_lib_dir().display().to_string(),
+        );
+        for (name, path) in &input.extra_mounts {
+            mounts.insert(name.clone(), path.display().to_string());
+        }
+
+        let mut project_json_obj = serde_json::Map::new();
+        project_json_obj.insert(
+            "name".to_string(),
+            serde_json::Value::String(input.project_name.clone()),
+        );
+        project_json_obj.insert(
+            "src".to_string(),
+            serde_json::Value::String("src".to_string()),
+        );
+        if !input.native_extensions.is_empty() {
+            project_json_obj.insert(
+                "native-extensions".to_string(),
+                serde_json::Value::Array(
+                    input
+                        .native_extensions
+                        .iter()
+                        .map(|s| serde_json::Value::String(s.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        project_json_obj.insert(
+            "mounts".to_string(),
+            serde_json::to_value(&mounts)?,
+        );
+        Ok(to_pretty_canonical_json_string(&project_json_obj)?)
+    }
+
     /// Return the path to `<antt_root>/lib/native`.
     pub fn native_lib_dir(&self) -> PathBuf {
         self.antt_root.join("lib").join("native")
@@ -254,6 +297,20 @@ impl AnTTProjectInput {
             self.packaged_libraries.push(library_id.to_string());
         }
         Ok(self)
+    }
+
+    /// Content hashes of the packaged libraries identified by the project.
+    pub fn library_digests(&self) -> Result<BTreeMap<String, String>, AnTTError> {
+        let mut library_digests = BTreeMap::new();
+        for lib_id in &self.packaged_libraries {
+            let lib = find_library(lib_id).ok_or_else(|| {
+                AnTTError::LibraryError(format!(
+                    "unknown packaged library `{lib_id}` in AnTTProjectInput"
+                ))
+            })?;
+            library_digests.insert(lib_id.clone(), sha256_bytes(lib.content.as_bytes()));
+        }
+        Ok(library_digests)
     }
 
     /// Add a fully qualified theorem name to inspect via `antt-core --show`.
@@ -1142,15 +1199,7 @@ impl AnTTRunner {
                 )));
             }
         }
-        let mut library_digests = BTreeMap::new();
-        for lib_id in &input.packaged_libraries {
-            let lib = find_library(lib_id).ok_or_else(|| {
-                AnTTError::LibraryError(format!(
-                    "unknown packaged library `{lib_id}` in AnTTProjectInput"
-                ))
-            })?;
-            library_digests.insert(lib_id.clone(), sha256_bytes(lib.content.as_bytes()));
-        }
+        let library_digests = input.library_digests()?;
 
         for (rel, content) in &input.files {
             if !is_normalized_relpath(rel) || !rel.starts_with("src/") || !rel.ends_with(".antt") {
@@ -1179,45 +1228,7 @@ impl AnTTRunner {
         reject_symlink_ancestors(&proj_dir, None)?;
         reject_symlink_ancestors(&cache_dir, None)?;
 
-        let mut mounts = BTreeMap::new();
-        mounts.insert(
-            "std".to_string(),
-            self.toolchain.std_lib_dir().display().to_string(),
-        );
-        mounts.insert(
-            "native".to_string(),
-            self.toolchain.native_lib_dir().display().to_string(),
-        );
-        for (name, path) in &input.extra_mounts {
-            mounts.insert(name.clone(), path.display().to_string());
-        }
-
-        let mut project_json_obj = serde_json::Map::new();
-        project_json_obj.insert(
-            "name".to_string(),
-            serde_json::Value::String(input.project_name.clone()),
-        );
-        project_json_obj.insert(
-            "src".to_string(),
-            serde_json::Value::String("src".to_string()),
-        );
-        if !input.native_extensions.is_empty() {
-            project_json_obj.insert(
-                "native-extensions".to_string(),
-                serde_json::Value::Array(
-                    input
-                        .native_extensions
-                        .iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        project_json_obj.insert(
-            "mounts".to_string(),
-            serde_json::to_value(&mounts)?,
-        );
-        let project_json_text = to_pretty_canonical_json_string(&project_json_obj)?;
+        let project_json_text = self.toolchain.project_manifest(input)?;
         let project_json_path = proj_dir.join("antt-project.json");
         atomic_write_text(&project_json_path, &project_json_text)?;
 

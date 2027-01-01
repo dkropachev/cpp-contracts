@@ -16,7 +16,8 @@ pub(super) mod ranked;
 pub(super) mod termination;
 pub use termination::THEOREM as CFG_RETURNS;
 
-use contracts_antt::{AnTTProjectInput, DualKernelVerdict};
+use super::check_project;
+use contracts_antt::AnTTProjectInput;
 use contracts_frontend_rust::{ContractMetadata, RawRustFunction};
 use contracts_schema::{ProgressRecord, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES};
 use serde_json::Value;
@@ -182,33 +183,6 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
         build_progress_record(ProofStatus::Conditional, premises.to_vec())?,
         Some(receipt),
     ))
-}
-
-fn check_project(
-    receipt: &contracts_antt::AnTTReceipt,
-    project: &AnTTProjectInput,
-) -> Result<(), VerifyError> {
-    receipt.verify_integrity()?;
-    if receipt.verdict != DualKernelVerdict::Passed
-        || !receipt.dual_kernel.terminal_passed
-        || receipt.allow_axioms_used
-        || receipt.allow_holes_used
-        || receipt.project_name != project.project_name
-        || receipt.native_extensions != project.native_extensions
-        || receipt.dual_kernel.shown_theorems != project.shown_theorems
-        || receipt.dual_kernel.axioms_none_count != project.shown_theorems.len()
-        || receipt.input_digests.len() != project.files.len() + 1
-        || !receipt.input_digests.contains_key("antt-project.json")
-        || project.files.iter().any(|(name, contents)| {
-            receipt.input_digests.get(name)
-                != Some(&contracts_schema::sha256_bytes(contents.as_bytes()))
-        })
-    {
-        return Err(VerifyError::IntegrityViolation(
-            "progress receipt does not prove the current MIR project".into(),
-        ));
-    }
-    Ok(())
 }
 
 // A return proof cannot discharge a permitted unwind. The progress record
@@ -417,7 +391,7 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts_antt::AnTTError;
+    use contracts_antt::{AnTTError, DualKernelVerdict};
     use contracts_antt::{
         audit_antt_source, AnTTCheckSummary, AnTTCoreSummary, AnTTReceipt, AnTTToolIdentity,
         ModuleCheckLine, OanttReceiptEntry, ANTT_RECEIPT_KIND, ANTT_RECEIPT_SCHEMA_VERSION,

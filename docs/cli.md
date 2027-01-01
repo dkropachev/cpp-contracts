@@ -247,7 +247,8 @@ contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
   [--include-proc-macros] [--bins] [--examples] [--benches] [--all-targets] \
   [--cfg <LIST>] [--features <LIST>] [--no-default-features] \
   [--feature-plan] [--shard <K/N>] [--verify-dep <LIST>] \
-  [--target-dir <DIR>] [--cache-dir <DIR>] [--no-cache] [--budget-report <PATH>] \
+  [--target-dir <DIR>] [--cache-dir <DIR>] [--cache-trace <PATH>] [--no-cache] \
+  [--budget-report <PATH>] [--enforce-budget] \
   [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 ```
 
@@ -266,8 +267,50 @@ coverage and executable verification continue to use full builds.
 
 Rust MIR verification caches only annotated definitions. It derives each unannotated
 verdict directly from the fresh extraction and counts it as a cache miss in
-`--budget-report`, including on warm runs. With `--feature-plan`, verification plans
-feature requests separately for each Cargo profile. It projects features onto each Cargo target
+`--budget-report`, including on warm runs.
+
+Every run extracts the selected targets again. Cargo checks compatible
+examples or benchmarks in one invocation and the verifier requires a separate
+fresh compiler receipt for each one. It can check proofs from one extraction
+while Cargo produces the next. The final receipt follows the original plan order.
+
+Each scalar unit must match the new extraction before lookup. The key omits
+the per-run receipt digest and binds the exact compiler definition, source,
+contract, lowered body, MIR, features, cfgs and profile. An unrelated edit can
+change rustc's crate-wide provider hash. For resolved local edges, the key
+uses the complete transitive set of compiler definitions and their contents.
+It keeps external provider hashes and every provider identity used by a ranked
+termination proof. It also binds the verifier and driver,
+compiler version, AnTT binaries and libraries, lint settings and boundary registry.
+
+Before accepting a cache hit, the verifier lowers the current target again,
+matches every regenerated proof project to its dual-kernel receipt and checks
+the complete verdict, including boundaries, diagnostics and progress. It
+recomputes failed classifications and validates the current call and drop
+edges before workspace closure. Cached proofs cannot approve a requirement.
+The expectations gate checks
+the trusted integration baseline and independent review separately on each run.
+Changes to reviewed inputs or a dismissed review invalidate acceptance.
+
+To compare runs, use a new cache directory and the same Cargo target directory,
+toolchain, lockfile, profile and machine for every pass. Run once with
+`--no-cache`, then with the empty cache, then with the populated cache.
+Keep each JSON receipt and compare it with the independent clean result for
+the same source. After editing a function or a transitive callee, repeat the
+comparison against a clean extraction of the edited revision. Compare
+`--cache-trace` rows by target ID to see which keys changed. Each trace carries
+the verification receipt digest, a hit flag and a key for each lookup.
+A null key means verification bypassed the cache and counted a miss.
+
+`--budget-report` measures the incremental pass from manifest verification
+through receipt sealing. It includes extraction, proof checks and closure.
+`--enforce-budget` exits with status 1 on a budget breach and retains the
+verification receipt and budget report. Use the scorecard's `--rust-cache-report`
+to evaluate the cold and warm thresholds from independent live replays.
+A budget pass grants no additional proof or coverage credit.
+
+With `--feature-plan`, verification plans feature requests separately for each Cargo profile.
+It projects features onto each Cargo target
 and compares builds by target, package features, Cargo profile, default feature
 mode, cfgs and Rust flags.
 
@@ -307,16 +350,16 @@ identifies a disabled target. `supplemented` identifies an extra build
 with missing required features enabled. `unplanned_raw_requests` counts
 raw requests that the plan left out. Equivalence remains unproved.
 
-Within one Rust verification run, targets that generate identical AnTT projects
-share a successful dual-kernel check. The comparison includes all source files,
-library IDs, requested theorems, native extensions and the project name. Projects
-with external mounts always run independently. Keep the toolchain and standard
-libraries fixed throughout the run. On Unix, projects without external mounts
-also share the SHA-256 digests of both AnTT binaries when both paths are
-absolute. Each new check still probes the version. Each target keeps its own MIR
-evidence, boundary classification and verdict. This in-memory reuse does not
-count as a MIR cache hit in `--budget-report`. Use `--no-cache` to disable both
-forms of reuse.
+A changed target counts as a miss even when its fresh lowering emits a
+previously checked AnTT project. For such projects, the verifier can reuse a
+successful dual-kernel check across runs. It compares every generated file,
+the project manifest and mount paths, packaged and installed libraries,
+requested theorems, native extensions, project name and tool identities.
+It checks the receipt seal and both kernels' results before reuse. The
+`project_hits` count in `--cache-trace` records project lookups served from
+disk separately from target decisions. Projects with additional mounts
+run independently. Keep the toolchain and standard libraries fixed throughout
+the run. Use `--no-cache` to bypass both disk caches and in-run deduplication.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -335,8 +378,10 @@ forms of reuse.
 | `--features <LIST>` / `--no-default-features` | none / `false` | Comma-separated Cargo features to enable / disable default Cargo features during Rust verification. |
 | `--feature-plan` / `--shard <K/N>` | `false` / none | Execute across the selected FIM feature plan from `contracts.toml`, optionally sharded deterministically as 1-indexed `K/N`. |
 | `--verify-dep <LIST>` | none | Comma-separated pure-Rust dependency crates to extract & verify from the offline Cargo graph. |
-| `--target-dir <DIR>` / `--cache-dir <DIR>` / `--no-cache` | none / `false` | Shared Cargo target directory, content-addressed Rust MIR proof cache, or disable caching & in-run AnTT deduplication. |
-| `--budget-report <PATH>` | none | Write sealed incremental cache & `contracts.toml` budget telemetry JSON. |
+| `--target-dir <DIR>` / `--cache-dir <DIR>` / `--no-cache` | none / `false` | Shared Cargo target directory, content-addressed Rust MIR proof cache, or disable verdict and project caches and in-run AnTT deduplication. |
+| `--cache-trace <PATH>` | none | Write per-target cache keys and decisions to JSON. Requires a cached Rust manifest verification. |
+| `--budget-report <PATH>` | none | Write incremental telemetry and checks against `contracts.toml` to JSON. |
+| `--enforce-budget` | `false` | Fail the command if any incremental check fails. Requires `--budget-report` and a cached Rust manifest verification. |
 | `--json` | `false` | Shorthand for `--format json`. |
 | `--antt-bin`, `--antt-core-bin`, `--antt-root` | env/PATH | Explicit binary/stdlib overrides (`ANTT_BIN`, `ANTT_CORE_BIN`, `ANTT_ROOT`). |
 
