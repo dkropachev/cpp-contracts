@@ -420,14 +420,7 @@ pub fn build_scorecard_from_reports(
         verify.get("kind").and_then(Value::as_str),
         Some("contracts-verification-report" | "rust-verification-bundle")
     ) {
-        let reports: Vec<_> = if verify["kind"] == "rust-verification-bundle" {
-            verify["reports"].as_array().ok_or_else(|| {
-                GateError::InvalidInput("Rust bundle requires a reports array".into())
-            })?.iter().collect()
-        } else {
-            vec![verify]
-        };
-        let rust_profiles = rust::collect(&reports)?;
+        let rust_profiles = rust::collect(&rust_source_reports(verify)?)?;
         let mut card = aggregate_rust_metrics(
             verify,
             matrix,
@@ -436,11 +429,6 @@ pub fn build_scorecard_from_reports(
             project_name,
             language,
         )?;
-        card.breadth.declared_profiles = rust_profiles.len();
-        card.breadth.examined_profiles = rust_profiles.len();
-        card.depth.l3_source_contracts = rust_profiles.values()
-            .map(|p| p.counts.functional.proved + p.counts.functional.conditional)
-            .min().unwrap_or_default();
         card.rust_profiles = rust_profiles;
         card.fingerprint = canonical_json_sha256(&card)?;
         return Ok(card);
@@ -1260,7 +1248,6 @@ fn parse_rust_m2_matrix(
 }
 
 struct SingleRustReportStats {
-    profile: Option<String>,
     suite: Option<String>,
     source_revision: Option<String>,
     overall_status: String,
@@ -1479,14 +1466,7 @@ fn inspect_single_rust_report(
         }
     }
 
-    let profile = report
-        .get("profile")
-        .and_then(Value::as_str)
-        .map(|p| p.split(':').next().unwrap_or(p).trim().to_string())
-        .filter(|s| !s.is_empty());
-
     Ok(SingleRustReportStats {
-        profile,
         suite: report
             .get("suite")
             .and_then(Value::as_str)
@@ -1661,6 +1641,17 @@ fn parse_rust_budget_reports(budgets: &[Value]) -> IntegrityMetrics {
     }
 }
 
+fn rust_source_reports(verify: &Value) -> Result<Vec<&Value>, GateError> {
+    if verify["kind"] != "rust-verification-bundle" {
+        return Ok(vec![verify]);
+    }
+    let reports = verify["reports"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| GateError::InvalidInput("Rust bundle requires source reports".into()))?;
+    Ok(reports.iter().collect())
+}
+
 fn aggregate_rust_metrics(
     verify: &Value,
     matrix: Option<&Value>,
@@ -1669,25 +1660,12 @@ fn aggregate_rust_metrics(
     project_name: Option<String>,
     language: Option<String>,
 ) -> Result<VerificationScorecard, GateError> {
-    let (reports, dep_reports, budgets, boundary_classes): (
-        Vec<&Value>,
+    let reports = rust_source_reports(verify)?;
+    let (dep_reports, budgets, boundary_classes): (
         &[Value],
         &[Value],
         BTreeMap<String, String>,
-    ) = if verify.get("kind").and_then(Value::as_str) == Some("rust-verification-bundle") {
-        let rpts: Vec<&Value> = verify
-            .get("reports")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                GateError::InvalidInput("rust-verification-bundle missing `reports` array".into())
-            })?
-            .iter()
-            .collect();
-        if rpts.is_empty() {
-            return Err(GateError::InvalidInput(
-                "rust-verification-bundle `reports` must not be empty".into(),
-            ));
-        }
+    ) = if verify["kind"] == "rust-verification-bundle" {
         let deps = verify
             .get("dep_reports")
             .and_then(Value::as_array)
@@ -1706,9 +1684,9 @@ fn aggregate_rust_metrics(
                 }
             }
         }
-        (rpts, deps, buds, bclasses)
+        (deps, buds, bclasses)
     } else {
-        (vec![verify], &[][..], &[][..], BTreeMap::new())
+        (&[][..], &[][..], BTreeMap::new())
     };
 
     let mut boundary_ids: BTreeMap<String, bool> = BTreeMap::new();
@@ -1719,13 +1697,6 @@ fn aggregate_rust_metrics(
             &boundary_classes,
             &mut boundary_ids,
         )?);
-    }
-
-    let mut profile_names = BTreeSet::new();
-    for s in &stats_list {
-        if let Some(ref p) = s.profile {
-            profile_names.insert(p.clone());
-        }
     }
 
     // Conservative per-profile minimums across all supplied workspace profiles so
@@ -1825,7 +1796,8 @@ fn aggregate_rust_metrics(
     let mut integrity = parse_rust_budget_reports(budgets);
     attach_vc_refutation_summary(&mut integrity, vc_refutation_summary);
 
-    let declared_profiles = profile_names.len().max(1);
+    // The inventory join established one distinct compiler profile per report.
+    let declared_profiles = reports.len();
     let boundary_entry_count = boundary_ids.len();
     let specification_premises = boundary_ids.values().filter(|&&is_spec| is_spec).count();
     let unverified_tcb_boundaries = boundary_entry_count.saturating_sub(specification_premises);
@@ -2033,7 +2005,7 @@ pub fn compare_scorecards(
     let upgraded_exits = !baseline.rust_profiles.is_empty()
         && current.rust_profiles.keys().eq(baseline.rust_profiles.keys())
         && current.rust_profiles.values().all(|p| p.counts.safety.outstanding == 0)
-        && l3_source_contracts_delta >= -l1_exits_delta;
+        && l3_source_contracts_delta >= l1_exits_delta.saturating_neg();
     if l1_exits_delta < 0 && !upgraded_exits {
         regressions.push(format!("depth.l1_exits regressed by {l1_exits_delta}"));
     }

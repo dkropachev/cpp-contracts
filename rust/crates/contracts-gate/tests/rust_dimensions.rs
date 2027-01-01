@@ -107,6 +107,10 @@ fn reconcile_dimensions_and_reject_cross_obligation_receipts() {
         .conjunct_receipts
         .insert(index, saved);
 
+    let removed = report.verdicts.remove(poll_index);
+    rejected(&mut report, poll_id, "missing verdict");
+    report.verdicts.insert(poll_index, removed);
+
     let exit = report
         .verdicts
         .iter()

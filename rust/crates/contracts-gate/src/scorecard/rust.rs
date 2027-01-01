@@ -270,7 +270,7 @@ impl RustTarget {
             ));
         }
         if checked
-            && ((v.proof_status == Conditional) != !v.active_boundaries.is_empty()
+            && ((v.proof_status == Conditional) == v.active_boundaries.is_empty()
                 || v.active_boundaries.iter().any(|b| {
                     b.boundary_id.trim().is_empty() || b.assumption_text.trim().is_empty()
                 }))
@@ -278,6 +278,7 @@ impl RustTarget {
             return Err(error("missing or promoted source assumption"));
         }
         let mut shown = BTreeSet::new();
+        let mut checked_exits = false;
         for (index, check) in v
             .antt_receipt
             .iter()
@@ -354,6 +355,13 @@ impl RustTarget {
             }
             // A scalar source contract proves succeeds and its postcondition.
             // An isolated field or collection equation cannot discharge exits.
+            checked_exits |= domain == VerificationDomain::Exits
+                || matches!(
+                    names[0].as_str(),
+                    "obligations.source_contract"
+                        | "obligations.u2_covariant_erasure_ok"
+                        | "obligations.u2_hrtb_mut_reborrow_ok"
+                );
             if !functional_domain(domain) || names[0] == "obligations.source_contract" {
                 dimensions
                     .safety
@@ -368,7 +376,7 @@ impl RustTarget {
             }
         }
         let progress = &v.progress;
-        if progress.outcome.is_discharged() != !dimensions.progress.proofs.is_empty()
+        if progress.outcome.is_discharged() == dimensions.progress.proofs.is_empty()
             || (progress.outcome == Conditional
                 && !progress
                     .premises
@@ -388,6 +396,9 @@ impl RustTarget {
                 })
         {
             return Err(error("progress proof does not match the declared goal"));
+        }
+        if !checked_exits && !dimensions.safety.proofs.is_empty() {
+            return Err(error("safety claim lacks its exit proof"));
         }
         if checked && functional && dimensions.functional.proofs.is_empty() {
             return Err(error("functional claim lacks a postcondition proof"));
@@ -441,9 +452,6 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
     let mut result = BTreeMap::new();
     for report in reports {
         let receipt = VerificationReceipt::deserialize(*report)?;
-        receipt
-            .verify_integrity()
-            .map_err(|e| invalid(e.to_string()))?;
         let name = &receipt
             .rust_builds
             .first()
@@ -528,6 +536,12 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         if let Some((id, _)) = inventory.first_key_value() {
             return Err(invalid(format!("missing verdict for {id} in {name}")));
         }
+        // The verdict deserializer already checked the individual receipts.
+        // Diagnose a missing obligation by target before reporting any
+        // resulting mismatch in the outer counters or seal.
+        receipt
+            .verify_integrity()
+            .map_err(|e| invalid(e.to_string()))?;
         result.insert(
             name.clone(),
             RustProfile {
