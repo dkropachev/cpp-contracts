@@ -1184,6 +1184,7 @@ mod tests {
             ],
             events: Value::Null,
             proc_macros: Vec::new(),
+            mir_inventory: serde_json::Value::Null,
             compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
@@ -1576,8 +1577,9 @@ mod tests {
                 )],
                 events: Value::Null,
                 proc_macros: Vec::new(),
-            compiler_items: Vec::new(),
-            missing_error_sources: Vec::new(),
+                mir_inventory: serde_json::Value::Null,
+                compiler_items: Vec::new(),
+                missing_error_sources: Vec::new(),
             };
             let raw_json = serde_json::to_string(&raw).unwrap();
             parse_driver_output(&raw_json, nonce, profile).unwrap()
@@ -1749,6 +1751,7 @@ mod tests {
             functions: vec![safe_raw, unsafe_raw],
             events: Value::Null,
             proc_macros: Vec::new(),
+            mir_inventory: serde_json::Value::Null,
             compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
@@ -1818,6 +1821,7 @@ mod tests {
             functions: vec![safe_raw],
             events: Value::Null,
             proc_macros: Vec::new(),
+            mir_inventory: serde_json::Value::Null,
             compiler_items: Vec::new(),
             missing_error_sources: vec![json!({
                 "type_path": "err_demo::WrapperError",

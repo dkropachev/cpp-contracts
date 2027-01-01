@@ -464,7 +464,7 @@ contracts exec conc   [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--s
 contracts exec pilot  --name <NAME> [--profile <ID>] [--json] [--clang-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 contracts exec verify --receipt <PATH> [--pilot <NAME>] [--expected-profile <ID>] [--json]
 contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <generic|cpp|rust>] [--profile <ID>] [--eval-only] [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
-contracts exec rust   --manifest-path <PATH> --package <NAME> [--profiles <LIST>] [--features <LIST>] [--no-default-features] [--driver-bin <PATH>] [--eval-only] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>] [--json]
+contracts exec rust   --manifest-path <PATH> --package <NAME> [--profiles <LIST>] [--features <LIST>] [--no-default-features] [--driver-bin <PATH>] [--eval-only | --check-mir [--expected-mir <PATH>]] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>] [--json]
 contracts exec ebpf   --object <PATH> [--program <SECTION>] [--allowed-helper <ID>]... [--output <PATH>] [--json]
 ```
 
@@ -476,6 +476,7 @@ contracts exec ebpf   --object <PATH> [--program <SECTION>] [--allowed-helper <I
 | `exec pilot` | Declarative 4-stage axiom-clean pilot execution from `[exec.pilots.<name>]` in `contracts.toml`, emitting a sealed `PilotEvidenceReceipt`. |
 | `exec verify` | Re-verifies a sealed `PilotEvidenceReceipt` against live on-disk inputs across all **10 invalidation axes** (header, sidecar, harness, models, profile, compiler/flags, LLVM IR, ELF64 object, kernel digests, receipt seal). |
 | `exec matrix` | Evaluates the 5-stage executable coverage matrix (with optional clean-vs-incremental equivalence) and replays `ExecutableMatrix.antt` across both kernels (or schema-only with `--eval-only`). |
+| `exec rust --check-mir` | [Source and optimized MIR correspondence](rust-lowering.md) for the selected Cargo library, including generic instances, open obligations and dual-kernel replay. |
 | `exec rust` | Generic Rust M2 executable assurance across `rust-dev` and `rust-release` (LLVM IR, ELF64, x86-64, `#341` accounting, and optional dual-kernel AnTT certificate replay). |
 | `exec ebpf` | Standalone fail-closed eBPF ELF64 (`EM_BPF = 247`) verifier checking bounded packet/context/stack accesses, bounded forward CFG / loop termination, deny-by-default BPF helper allowlists (`--allowed-helper`), and safe `EXIT` reachability, emitting a sealed `EbpfVerificationWitness`. |
 

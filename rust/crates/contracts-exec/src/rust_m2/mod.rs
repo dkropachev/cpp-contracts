@@ -18,6 +18,7 @@ pub mod linkage;
 pub mod llvm;
 pub mod machine;
 pub mod matrix;
+pub mod refinement;
 
 pub use events::{
     check_memory_coherence_order, decode_event_function, extract_event_tables,

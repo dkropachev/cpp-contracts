@@ -22,6 +22,7 @@ mod shrink;
 mod effects;
 mod preservation;
 mod lowering;
+mod mir_inventory;
 mod events;
 mod ownership;
 mod loans;
@@ -35,6 +36,7 @@ extern crate rustc_ast;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hir;
+extern crate rustc_hashes;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -7561,6 +7563,7 @@ impl Callbacks for ExtractCallbacks {
         source_files.sort();
         source_files.dedup();
 
+        let mut inventory = None;
         let (field, records) = if self.coverage {
             ("coverage", coverage::collect(tcx))
         } else {
@@ -7594,7 +7597,9 @@ impl Callbacks for ExtractCallbacks {
             }
             // Collect every drop-elaborated graph before rustc steals any of
             // them to optimize and inline local callees.
-            if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
+            if env::var_os("CPP_CONTRACTS_RUST_CHECK_MIR").is_some() {
+                inventory = Some(mir_inventory::collect(tcx));
+            } else if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
                 lowering::capture(tcx, selected, &mut functions);
             }
             ("functions", Json::Arr(functions))
@@ -7642,6 +7647,9 @@ impl Callbacks for ExtractCallbacks {
         ];
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some() {
             payload_fields.push(("compiler_items", compiler_items::collect(tcx)));
+        }
+        if let Some(inventory) = inventory {
+            payload_fields.push(("mir_inventory", inventory));
         }
         if !missing_error_sources.is_empty() {
             payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));

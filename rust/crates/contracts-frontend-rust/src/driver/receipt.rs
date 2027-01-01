@@ -35,6 +35,8 @@ pub struct RawDriverExtraction {
     pub rustc_args: Vec<String>,
     pub functions: Vec<RawRustFunction>,
     pub events: Value,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub mir_inventory: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proc_macros: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

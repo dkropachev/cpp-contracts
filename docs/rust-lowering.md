@@ -1,96 +1,117 @@
 # Preservation through optimized Rust MIR
 
-Run Rust MIR lowering preservation via `cargo contracts verify --suite preservation`
-and `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-exec`
-in the pinned proof image for capture, negative controls, and dual-kernel replay.
+`contracts exec rust --check-mir` checks the library of one Cargo package.
+The default profiles are `rust-dev` and `rust-release`. Each profile has
+its own build identity and result. The endpoint is the MIR that rustc
+supplies to code generation. LLVM, object code, executable correctness,
+source contracts and progress remain separate obligations.
 
-## Endpoints and composition
+## Run and replay
 
-The wrapper reads all selected `mir_drops_elaborated_and_const_checked`
-bodies at `Runtime(PostCleanup)` before optimization can consume them.
-For a monomorphic function the backend requests `instance_mir(Item(def))`.
-The wrapper reads that query from the same compiler session, checks that
-it is the same body as `optimized_mir`, and records its
-`Runtime(Optimized)` CFG. It records codegen unit membership from
-`collect_and_partition_mono_items`. An unreferenced optimized body with
-neither a codegen unit nor a supported inline site blocks the result.
+In the pinned proof image, use the compiler wrapper built from this checkout.
+The following commands check the [generic library](../tests/fixtures/mir-preservation)
+and then reproduce the receipt with fresh builds and proofs.
 
-The compiler version and arguments, target and layout, panic and overflow
-modes, optimization and debug levels, MIR optimization level, pass overrides,
-inlining option, phases, inlined identities, source and dependencies are
-bound to the proof. Pass overrides, nondefault MIR optimization levels or
-inlining overrides block this adapter. Other changes need fresh evidence.
-A supplied `expected` spec must match an independent extraction. Successful
-verification repeats the build and checks all bindings after kernel replay.
+```sh
+cargo +nightly-2026-08-20 build --locked --manifest-path rust/driver/Cargo.toml
+cargo build --locked --manifest-path rust/Cargo.toml -p contracts-cli
+export CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver"
+set -- exec rust --check-mir --package mir-preservation \
+  --manifest-path tests/fixtures/mir-preservation/Cargo.toml
+rust/target/debug/contracts --output build/mir.json "$@"
+rust/target/debug/contracts "$@" --expected-mir build/mir.json
+```
 
-Each claim retains the four source-to-MIR theorems and adds the following
-obligations in one certificate checked by both AnTT kernels.
+An exit code of 0 requires every definition and every emitted function
+instance in every requested profile to have a proof. Exit code 1 means the
+inventory contains open obligations. Exit code 2 signals a tool, extraction
+or integrity failure, including stale evidence. The gate rejects
+`--eval-only`. The default `exec rust` artifact accounting mode has its own
+receipt and cannot supply this proof.
 
-| Theorem | Requirement |
-| --- | --- |
-| `layout` | Scalar size and alignment, reference and byte-owner width, and tuple field offsets match the typed slot model at both endpoints. |
-| `lowers` | Executing input MIR and optimized MIR yields the same externally visible observation for every input bit pattern and first failing allocation. |
-| `composes` | Direct evaluation of the typed source and optimized MIR establishes the composed relation independently. |
-| `optimizedLaw` | For every input satisfying the contract and sufficient resources the optimized body returns normally with the required result and memory. |
-| `inlined`, `composedInline` | For each inline-only entry the corresponding physical program fragment agrees with the input MIR and the typed source respectively. |
+## What the receipt binds
 
-This end-to-end proof spans all intervening optimizations. Intermediate
-pass dumps are unnecessary. The source-to-input theorem already checks
-drop elaboration against lexical cleanup. The second relation hides
-private call and return events of total scalar leaves so that a call may
-inline. It still observes ordered writes, allocations with initialized
-bytes, deallocations by serial, final memory, panic disposition, terminal
-allocation failure and normal results. Both interpreters must finish
-validly. Reachable `Unreachable` and arithmetic overflow on an unchecked
-operation are invalid. Every expanded CFG is finite. A cycle or exceeded
-expansion budget blocks verification even if the cycle might be dead.
+The pinned driver enumerates all local HIR functions, methods and closures
+in the selected library. It records source identities, signatures and
+compiler fingerprints. It snapshots the drop-elaborated input before
+asking rustc to collect and partition mono items. It then enumerates every
+function in every codegen unit, including external instantiations and shims.
+The map from each definition hash to its rows uses rustc's stable hash of
+the concrete instance, including its substitutions, and the owning unit.
+The symbol and printed name are diagnostic information.
 
-## Codegen scope
+Each supported row includes independently captured typed HIR and two
+concrete graphs. Rustc instantiates the source types and both MIR bodies
+with the actual instance arguments. The checker compares the source and
+both MIR signatures, slot layouts, phases and identities. The input comes
+from `mir_drops_elaborated_and_const_checked` at `Runtime(PostCleanup)`.
+The output must be the same query result as `instance_mir` and
+`optimized_mir` at `Runtime(Optimized)`.
 
-For a standalone mono item the theorem ends at that item's own codegen
-input. It makes no claim about additional copies in other functions. For
-an inline-only root the wrapper inventories matching source scopes in the
-MIR of every function item in every local codegen partition, including
-shims. Each entry binds the unit, owner instance and scope. A matching shim,
-nonlocal owner, unresolved instance, missing site or unsupported instruction
-blocks the proof. The trusted boundary includes rustc's complete partition
-and scope attribution. Completely erased calls without surviving source
-scopes cannot be reconstructed from a caller.
+The transformation record retains both CFGs, source locations, cleanup
+edges, inline scopes and the per-instance proof. A shared symbol across
+different instances, any inlined fragment, an absent pair, an unsupported
+instruction or an unmatched local definition leaves the gate open.
+`elimination-unproved` means rustc emitted no standalone instance and the
+checker has no proof of elimination. A surviving inline scope records
+its owner, callee, scope and call location and blocks the corresponding
+definition. Completely erased calls cannot be inferred from symbol counts.
 
-Supported inline-only sites consume one scalar and produce one scalar.
-They comprise a single assignment between a local definition and a
-consuming operation, or a conditional overwrite joining at one continuation.
-The latter can have separate constant entries. Each constant bypass must
-carry its observed operand to that same join. Each normal path from the
-join must hand the unchanged local to one identified aggregate field before
-a write, storage change or other use. These are structural checks on the
-surrounding context. The semantic theorem starts at the live input and
-ends at the live output of the selected scope. It assumes the compiler's
-typed storage and scope mapping, including no external aliases to the local.
-It does not verify the caller's preparation of that input, behavior after
-the join, or progress of intervening caller operations.
+The receipt includes the Cargo invocation, rustc flags, target configuration,
+optimization and panic settings, driver digest, compiler revision, source
+and manifest hashes and digests of the compiler-declared artifacts and
+direct dependency files. Each invocation performs two fresh locked Cargo
+builds with separate nonces. The second pass reuses a successful proof
+only for an identical generated AnTT project in the same process. It
+requires identical inventories, compiled artifacts and proof results.
+Cargo incremental compilation is disabled. Generated source paths can be
+embedded in Rust metadata, so both builds exclusively create a private
+directory at the same request-specific path. Concurrent identical requests
+need distinct temporary roots. Replaying a receipt requires the same source
+and build environment, including paths. A supplied receipt only supplies
+the expected result.
 
-## Limits and controls
+## Semantics and trust
 
-The [source premises](rust-preservation.md) apply. Additional rules cover
-integer switches, checked arithmetic inlined through `Option<u8>`, the
-pure cold-path hint, and one immediate partial move from a pair of
-`Box<u8>` allocations. Moving a field transfers its serial, leaving the
-other live. Each clear requires vacant owner slots. Explicit drops and
-their execution order must match source cleanup on all paths, including
-early returns and unwind. Byte deallocation cannot panic. Unsupported
-layout, projections, calls and instructions fail closed. Rust's type and
-borrow checking, typed serialization, translation to AnTT and library
-summaries remain trusted. No raw byte reinterpretation, ABI, LLVM lowering,
-linking or executable correctness follows from these claims.
+The translator independently expands HIR and each MIR control-flow graph
+into an observation over arbitrary input bit patterns. It follows boolean
+branches, early returns, scalar copies and moves, bitwise operations,
+equality and unsigned comparisons. One exclusive scalar referent supports
+direct reads and writes. Each write appears in order, including overwritten
+values. A normal exit includes the return value and final cell. The source
+implicitly drops one untouched owned parameter that requires destruction.
+Each MIR graph must explicitly drop that same argument at the right point.
+A drop is an observable interaction with normal and panic continuations.
+The proof compares both continuations, including unwind or abort. The
+implementation and termination of the destructor require separate proofs.
 
-The tests cover dev and release, abort and unwind, a redundant conditional,
-a folded constant, a local inlined leaf, partial moves and early return.
-They mutate fresh target observations while preserving source contracts.
-A lost live drop, wrong assertion, skipped unwind cleanup, changed tuple
-offset or wrong inlined constant fails an AnTT obligation. A loop, stage
-mismatch, absent unit or unsupported pass override blocks generation.
+For each credited instance, the generated AnTT source and receipt contain
+three universally quantified equalities. `lower` compares HIR with input
+MIR, `optimize` compares both MIRs and `compose` compares HIR directly with
+optimized MIR. The theorem names bind the entire build and the specific
+row. Both AnTT kernels must pass with zero axioms and holes. No external
+premises or requirement approvals are accepted. This gate cannot approve
+a requirement, including one supplied by a target repository.
 
-For supported standalone and inline transfers, request the next
-[LLVM IR correspondence check](rust-llvm.md) in the same build with
-`codegen=True, llvm=True`.
+Trust includes rustc parsing, type and borrow checking, the completeness
+of its body and codegen inventories, the driver, symbolic translation and
+the proof tools. The model assumes valid, initialized Rust inputs. Calls,
+unsafe code, async bodies, aliases, unsupported owner transfers, cycles
+and expansions over 256 steps block the affected proof. The checker also
+rejects nondefault MIR optimization settings and explicit pass overrides.
+
+## Validation
+
+```sh
+ANTT_REQUIRE_REAL_TOOLS=1 RUSTC_DRIVER_REQUIRE_LIVE=1 \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_mir_preservation -- --nocapture
+```
+
+The default fixture emits two concrete instances of a generic exchange
+with an early return and ordered stores. The `cleanup` feature adds two
+instances with a destructor. They must pass in both profiles while the
+emitted external functions and shims remain unproved. The `unmatched`
+feature checks inline and elimination blockers. The negative controls
+exchange instance identities, remove a store, omit a drop and change
+optimization settings before replay.

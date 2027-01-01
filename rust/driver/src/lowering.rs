@@ -63,7 +63,7 @@ pub(super) fn stage<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, query: &str) -> 
     Some(Json::Obj(graph))
 }
 
-fn settings(tcx: TyCtxt<'_>) -> Json {
+pub(super) fn settings(tcx: TyCtxt<'_>) -> Json {
     let opts = &tcx.sess.opts;
     let z = &opts.unstable_opts;
     Json::obj(vec![
