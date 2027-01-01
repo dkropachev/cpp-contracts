@@ -4,6 +4,7 @@ use super::*;
 use rustc_hir::def::DefKind;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use std::sync::Mutex;
+mod response;
 
 // rustc consumes promoted MIR and replaces yields with return edges.
 // Snapshot both sides of that transformation while the default
@@ -42,6 +43,9 @@ pub(super) fn install<const COVERAGE: bool>(config: &mut interface::Config) {
                     ("poll_blocks", with_no_trimmed_paths!(flow_with_frame(tcx, &body, true))),
                     ("layout", with_no_trimmed_paths!(frame::layout(tcx, &body)).unwrap_or(Json::Null)),
                 ];
+                if let Some(response) = with_no_trimmed_paths!(response::frame(tcx, &body)) {
+                    graphs.push(("response", response));
+                }
                 if let Some(drop) = body.coroutine_drop() {
                     graphs.push(("drop_blocks", with_no_trimmed_paths!(flow_with_frame(tcx, drop, true))));
                 }
@@ -482,6 +486,9 @@ fn closures(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, Vec<Json>> {
             // Both observations annotate the same flow independently. Share
             // the unannotated graph before adding coroutine facts.
             let graph = flow(tcx, &body);
+            if let Some(machine) = response::machine(tcx, &body) {
+                fields.push(("machine", machine));
+            }
             let effects = effects::inspect_closure(tcx, &body, &graph);
             fields.push(("blocks", add_facts(tcx, &body, graph)));
             fields.push(("effects", effects.unwrap_or(Json::Null)));
@@ -556,6 +563,10 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, Vec<Json>> {
             fields.push(("saved", Json::Arr(saved)));
             fields.push(("variants", Json::Arr(variants)));
         }
+        fields.push((
+            "outer",
+            Json::Bool(tcx.opt_local_parent(local) == Some(parent)),
+        ));
         tcx.ensure_done()
             .mir_drops_elaborated_and_const_checked(local);
         if let Some(graphs) = FLOWS.lock().unwrap().remove(&local) {

@@ -1443,6 +1443,14 @@ fn inspect_single_rust_report(
                         tier1_conditional += 1;
                     } else if !premises.is_empty() {
                         tier2_explicit += 1;
+                        let response = contracts_verify::rust_mir::progress::response::theorems(
+                            v["target_id"].as_str().unwrap_or_default(),
+                        );
+                        if response.iter().all(|t| theorems.contains(&t.as_str())) {
+                            tier2_antt_theorems += response.len();
+                            // Each service omission theorem requires a checked lasso.
+                            tier2_omission_lassos += response[2..].len();
+                        }
                         let prog_thm_count = theorems
                             .iter()
                             .filter(|t| {

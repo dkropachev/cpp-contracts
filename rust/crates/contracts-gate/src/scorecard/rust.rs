@@ -308,6 +308,9 @@ impl RustTarget {
             return Err(error("missing or promoted source assumption"));
         }
         let mut shown = BTreeSet::new();
+        use contracts_verify::rust_mir::progress::response;
+        let response_names = response::theorems(&v.target_id);
+        let mut response_proof = false;
         let mut checked_exits = false;
         let mut auxiliary = false;
         for (index, check) in v
@@ -326,7 +329,8 @@ impl RustTarget {
             {
                 return Err(error("missing input or repeated kernel theorem"));
             }
-            if names == &[CFG_RETURNS] || names == &POLL {
+            if names == &[CFG_RETURNS] || names == &POLL || names == &response_names {
+                response_proof = names == &response_names;
                 let expected = if names == &[CFG_RETURNS] {
                     Proved
                 } else {
@@ -434,24 +438,28 @@ impl RustTarget {
         let progress = &v.progress;
         if progress.outcome.is_discharged() == dimensions.progress.proofs.is_empty()
             || (progress.outcome == Conditional
-                && !progress
-                    .premises
-                    .iter()
-                    .map(String::as_str)
-                    .eq(TIER1_ASYNC_DEFAULT_PREMISES.iter().copied()))
+                && if response_proof {
+                    progress.premises != response::PREMISES
+                } else {
+                    progress.premises != TIER1_ASYNC_DEFAULT_PREMISES
+                })
         {
             return Err(error("missing progress receipt or scheduling premise"));
         }
-        if progress.outcome.is_discharged()
-            && annotation
-                .and_then(|a| a.progress.as_ref())
-                .is_some_and(|claim| {
-                    progress.outcome != Conditional
-                        || claim.eventually != "Polled"
-                        || claim.assumes != progress.premises
-                })
-        {
-            return Err(error("progress proof does not match the declared goal"));
+        if progress.outcome.is_discharged() {
+            let applicable = annotation.and_then(|a| a.progress.as_ref());
+            let expected = if response_proof {
+                response::GOAL
+            } else {
+                "Polled"
+            };
+            if applicable.map_or(response_proof, |claim| {
+                progress.outcome != Conditional
+                    || claim.eventually != expected
+                    || claim.assumes != progress.premises
+            }) {
+                return Err(error("progress proof does not match the declared goal"));
+            }
         }
         if !checked_exits && !dimensions.safety.proofs.is_empty() {
             return Err(error("safety claim lacks its exit proof"));

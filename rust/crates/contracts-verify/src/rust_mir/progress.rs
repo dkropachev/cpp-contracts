@@ -13,6 +13,7 @@
 
 mod poll;
 pub(super) mod ranked;
+pub mod response;
 pub(super) mod termination;
 pub use termination::THEOREM as CFG_RETURNS;
 
@@ -166,15 +167,14 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
         return without_kernel(ProofStatus::Violated, premises.to_vec());
     }
 
-    if target_state != "Polled"
-        || !premises
-            .iter()
-            .map(String::as_str)
-            .eq(TIER1_ASYNC_DEFAULT_PREMISES.iter().copied())
-    {
-        return without_kernel(ProofStatus::Unproved, premises.to_vec());
-    }
-    let Some(project) = poll::project(raw) else {
+    let project = if target_state == response::GOAL {
+        response::project(raw, premises)
+    } else if target_state == "Polled" && premises == TIER1_ASYNC_DEFAULT_PREMISES {
+        poll::project(raw)
+    } else {
+        None
+    };
+    let Some(project) = project else {
         return without_kernel(ProofStatus::Unproved, premises.to_vec());
     };
     let receipt = engine.executor().execute(&project)?;
@@ -207,14 +207,16 @@ pub(super) fn replay(
             verdict.target_id
         ))
     };
+    let response_names = response::theorems(&verdict.target_id);
     let is_progress = |s: &str| {
-        matches!(
-            s,
-            CFG_RETURNS
-                | "obligations.progress_leads_ok"
-                | "obligations.omission_refutes_progress"
-                | poll::MISSING_POLL
-        )
+        response_names.iter().any(|name| name == s)
+            || matches!(
+                s,
+                CFG_RETURNS
+                    | "obligations.progress_leads_ok"
+                    | "obligations.omission_refutes_progress"
+                    | poll::MISSING_POLL
+            )
     };
     let mut receipts = verdict
         .conjunct_receipts
@@ -240,6 +242,15 @@ pub(super) fn replay(
                 }) =>
         {
             termination::project(raw, calls)
+        }
+        ProofStatus::Conditional
+            if meta.decreases.is_none()
+                && meta.progress.as_ref().is_some_and(|goal| {
+                    goal.eventually == response::GOAL && goal.assumes == verdict.progress.premises
+                })
+                && coroutine_graph_reaches_goal(raw) =>
+        {
+            response::project(raw, &verdict.progress.premises)
         }
         ProofStatus::Conditional
             if meta.decreases.is_none()
@@ -275,6 +286,26 @@ pub(super) fn explain(
     verdict: &mut crate::model::TargetVerdict,
 ) {
     let mir = &raw.mir_safety;
+    if let Some(goal) = meta
+        .and_then(|m| m.progress.as_ref())
+        .filter(|_| raw.is_async)
+    {
+        let detail = if goal.eventually == response::GOAL {
+            response::explanation(raw, &goal.assumes)
+        } else if goal.eventually != "Polled" {
+            "no source-linked transition proof for the requested protocol".into()
+        } else {
+            return;
+        };
+        let message = verdict.diagnostic.get_or_insert_with(String::new);
+        if !message.is_empty() {
+            message.push_str(". ");
+        }
+        message.push_str(&format!(
+            "MIR {} {}: {detail}",
+            goal.eventually, verdict.progress.outcome
+        ));
+    }
     if raw.is_async || !raw.coroutines.is_empty() || !mir.is_object() {
         return;
     }

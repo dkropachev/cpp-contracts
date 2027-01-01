@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 pub(super) const MISSING_POLL: &str = "obligations.missing_poll_refutes_progress";
 
-fn resumptions(coroutine: &Value) -> Option<Vec<(u64, u64, u64)>> {
+pub(super) fn resumptions(coroutine: &Value) -> Option<Vec<(u64, u64, u64)>> {
     let mut blocks = BTreeMap::new();
     for block in coroutine["poll_blocks"].as_array()? {
         let id = block["block"].as_u64()?;
