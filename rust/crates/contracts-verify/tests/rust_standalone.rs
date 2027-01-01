@@ -154,7 +154,10 @@ impl Config {
         for verdict in &receipt.verdicts {
             if verdict.qualified_name == "nested_test::Toggle::set" {
                 assert_eq!(verdict.proof_status, ProofStatus::Proved, "{verdict:?}");
-                assert_eq!(verdict.theorem_names, ["obligations.source_contract"]);
+                assert_eq!(verdict.theorem_names, [
+                    "obligations.source_contract",
+                    contracts_verify::rust_mir::progress::CFG_RETURNS,
+                ]);
                 assert_eq!(verdict.progress.outcome, ProofStatus::Proved);
                 assert!(verdict.progress.premises.is_empty());
                 assert!(!verdict.progress.discharged_by_safety);
@@ -168,6 +171,7 @@ impl Config {
                         == [
                             "obligations.progress_leads_ok",
                             "obligations.omission_refutes_progress",
+                            "obligations.missing_poll_refutes_progress",
                         ]
                 }));
                 continue;
@@ -212,15 +216,15 @@ impl Config {
                     ),
                     "{verdict:?}"
                 );
-                assert_eq!(verdict.conjunct_receipts.len(), 1);
+                let mut expected = vec![primary, "exits_panic_free_ok"];
+                if verdict.progress.outcome == ProofStatus::Proved {
+                    expected.push(contracts_verify::rust_mir::progress::CFG_RETURNS);
+                }
+                assert_eq!(verdict.conjunct_receipts.len() + 1, expected.len());
                 let checks = verdict
                     .antt_receipt
                     .iter()
                     .chain(&verdict.conjunct_receipts);
-                for (theorem, check) in [primary, "exits_panic_free_ok"]
-                    .into_iter()
-                    .zip(checks)
-                {
                     check.verify_integrity().unwrap();
                     assert!(check.dual_kernel.terminal_passed);
                     assert!(check

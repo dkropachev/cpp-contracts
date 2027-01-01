@@ -2,20 +2,20 @@
 //!
 //! Strictly enforces `progress.discharged_by_safety == false` everywhere:
 //! - **Tier 0 (`progress: proved`, zero premises)**:
-//!   - Independent termination proof for acyclic synchronous functions with
-//!     verified-terminating callees (established by CFG-acyclicity + well-founded
-//!     call-graph closure, NOT discharged from safety!), OR
-//!   - Explicit `decreases(rank)` clause lowered through `Temporal.antt::descend`.
+//!   - Check a return derivation over all reachable MIR edges, including
+//!     concrete callees. Cyclic bodies require independent rank evidence.
 //! - **Tier 1 (`progress: conditional`, suspending `async fn`s ONLY)**:
 //!   - Project-wide `[progress.defaults]` (`runnable_eventually_polled`,
 //!     `wake_eventually_delivered`), applied strictly to suspending `async fn`s
 //!     (`is_async || !coroutines.is_empty()`), never to synchronous functions.
-//! - **Tier 2 (`progress: conditional`, explicit per-function/per-trait)**:
-//!   - Explicit `progress(assumes(...), eventually(...))` with BOTH positive
-//!     `Temporal.antt::compose` / `cases` discharge AND negative omission
-//!     counterexample validation via `Temporal.antt::absent` / `propagate`.
+//! - **Tier 2 (protocol-specific eventualities)**: retain explicit premises
+//!   and leave progress open without a source-linked proof of the goal.
 
-use contracts_antt::{AnTTError, AnTTProjectInput, DualKernelVerdict};
+mod poll;
+pub(super) mod termination;
+pub use termination::THEOREM as CFG_RETURNS;
+
+use contracts_antt::{AnTTProjectInput, DualKernelVerdict};
 use contracts_frontend_rust::{ContractMetadata, RawRustFunction};
 use contracts_schema::{ProgressRecord, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES};
 use serde_json::Value;
@@ -26,8 +26,7 @@ use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
 pub use crate::temporal::premise_temporal_formula;
 
-/// One temporal check. Automatic acyclic termination uses the compiler CFG
-/// directly and has no separate kernel project.
+/// A discharged progress check carries its independent kernel receipt.
 pub type CheckedProgress = (ProgressRecord, Option<contracts_antt::AnTTReceipt>);
 
 fn without_kernel(
@@ -37,84 +36,57 @@ fn without_kernel(
     Ok((build_progress_record(status, premises)?, None))
 }
 
-/// Verify a Tier 0 `decreases(rank)` obligation through `asynchronous/Temporal.antt::descend`
-/// under BOTH AnTT kernels (zero axioms, zero holes), enforcing source-linked MIR
-/// loop-rank decrease (#529 G-3).
-///
-/// - If the extracted MIR CFG is acyclic (`is_acyclic == true`), termination holds at rank 0.
-/// - If the CFG contains loops, `mir_safety.loop_progress.strictly_decreasing_vars` MUST
-///   contain the declared `rank_expr` (and `has_unbounded_backedge == false`); otherwise
-///   this fails closed as `ProofStatus::Violated`.
+/// A generic induction principle is insufficient without a derivation of
+/// its step for each reachable backedge. Diagnose a concrete first-step
+/// counterexample only when no precondition can exclude the witness.
 pub fn verify_decreases_progress<E: AnTTExecutor>(
     raw: &RawRustFunction,
     engine: &VerificationEngine<E>,
     rank_expr: &str,
+    requires: &[String],
 ) -> Result<CheckedProgress, VerifyError> {
-    let normalized_rank = rank_expr.trim();
-    if normalized_rank.is_empty() {
+    let rank = rank_expr.trim();
+    if rank.is_empty() {
         return without_kernel(ProofStatus::Violated, Vec::new());
     }
-    let is_acyclic = raw
-        .mir_safety
-        .get("is_acyclic")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !is_acyclic {
-        let Some(lp) = raw
-            .mir_safety
-            .get("loop_progress")
-            .and_then(Value::as_object)
-        else {
-            return without_kernel(ProofStatus::Violated, Vec::new());
-        };
-        let unbounded = lp
-            .get("has_unbounded_backedge")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let decreasing: Vec<&str> = lp
-            .get("strictly_decreasing_vars")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if unbounded || !decreasing.contains(&normalized_rank) {
-            return without_kernel(ProofStatus::Violated, Vec::new());
-        }
+    if raw.mir_safety["is_acyclic"] == true {
+        return termination::check(raw, None, engine);
     }
-
-    let lib_source = concat!(
-        "pub mod Temporal\n",
-        "from Prim.Native.Nat use ℕ, zero, suc\n",
-        "from obligations.Temporal use Leads, descend\n\n",
-        "pub decreases_terminates : (work : ℕ → ℕ → Type 0) → ((n : ℕ) → Leads (work (suc n)) (work n)) → (n : ℕ) → Leads (work n) (work zero)\n",
-        "decreases_terminates work step n = descend work step n\n",
-    );
-
-    let mut project = AnTTProjectInput::new("obligations");
-    project
-        .add_packaged_library_as("asynchronous/Temporal", "src/Temporal.antt")
-        .map_err(VerifyError::AnTT)?;
-    project.add_file("src/Lib.antt", lib_source.to_string());
-    project.show_theorem("obligations.decreases_terminates");
-
-    match engine.executor().execute(&project) {
-        Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
-            receipt.verify_integrity()?;
-            if receipt.dual_kernel.shown_theorems != project.shown_theorems {
-                return Err(VerifyError::IntegrityViolation(
-                    "missing temporal theorem".into(),
-                ));
-            }
-            Ok((
-                build_progress_record(ProofStatus::Proved, Vec::new())?,
-                Some(receipt),
-            ))
-        }
-        Ok(_)
-        | Err(AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. }) => {
-            without_kernel(ProofStatus::Violated, Vec::new())
-        }
-        Err(_) => without_kernel(ProofStatus::ToolError, Vec::new()),
-    }
+    let facts = &raw.mir_safety["loop_progress"];
+    let witness = &facts["counterexample"];
+    let parameter = witness["parameter"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .and_then(|i| raw.parameters.get(i));
+    let positive = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<u128>().ok())
+            .is_some_and(|n| n > 0)
+    };
+    let refuted = requires.is_empty()
+        && !raw.is_async
+        && !raw.is_unsafe
+        && raw.coroutines.is_empty()
+        && raw.mir_safety["is_acyclic"] == false
+        && raw.mir_safety["has_unsafe_block"] == false
+        && parameter.is_some_and(|p| {
+            p.name == rank && p.ty["kind"] == "integer" && p.ty["signed"] == false
+        })
+        && witness["rank"] == rank
+        && witness["before"] == 0
+        && positive(&witness["limit"])
+        && positive(&witness["after"])
+        && witness["header"].is_u64()
+        && witness["latch"].is_u64()
+        && facts["backedges"] == serde_json::json!([[witness["latch"], witness["header"]]]);
+    without_kernel(
+        if refuted {
+            ProofStatus::Violated
+        } else {
+            ProofStatus::Unproved
+        },
+        Vec::new(),
+    )
 }
 
 /// Validate that an extracted MIR coroutine transition graph (`mir_safety.functional_facts.async_protocol`)
@@ -166,12 +138,9 @@ fn coroutine_graph_reaches_goal(raw: &RawRustFunction) -> bool {
     active_states.iter().all(|s| can_reach.contains(s))
 }
 
-/// Verify Tier 1 (async executor defaults) or Tier 2 (explicit per-function/per-trait)
-/// conditional progress obligation via `asynchronous/Temporal.antt`, including BOTH:
-/// 1. Source-linked coroutine reachability validation against extracted MIR state transitions (#529 G-3),
-/// 2. Positive composition (`Temporal.antt::compose` / `cases`) establishing `Eventually Target`,
-/// 3. Negative omission counterexample (`Temporal.antt::absent` / `propagate`) proving that
-///    omitting any assumed premise leaves progress refutable!
+/// Check the executable coroutine dispatch and prove polling under the
+/// declared scheduling assumptions. A protocol-specific goal needs its
+/// own derivation from the state transitions.
 pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
     raw: &RawRustFunction,
     engine: &VerificationEngine<E>,
@@ -192,61 +161,45 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
         return without_kernel(ProofStatus::Violated, premises.to_vec());
     }
 
-    // Build a constructive Temporal.antt certificate for positive progress + omission counterexample.
-    let lib_source = format!(
-        concat!(
-            "pub mod Temporal\n",
-            "from Prim.Native.Nat use ℕ\n",
-            "from std.Bool use true, false\n",
-            "from std.Path use ◌≡◌\n",
-            "from obligations.Temporal use Leads, Eventually, Choice, compose, cases, absent, propagate\n\n",
-            "-- Positive liveness composition for target `{target_state}` under {count} premise(s)\n",
-            "pub progress_leads_ok : {{Start Mid Done : ℕ → Type 0}} → Leads Start Mid → Leads Mid Done → Leads Start Done\n",
-            "progress_leads_ok step1 step2 = compose step1 step2\n\n",
-            "-- Omission counterexample: if the terminal state is absent, progress is constructively refuted\n",
-            "pub omission_refutes_progress : {{Start Done : ℕ → Type 0}} → Leads Start Done → ((t : ℕ) → Done t → false ≡ true) → (t : ℕ) → Start t → false ≡ true\n",
-            "omission_refutes_progress step blocked = propagate step blocked\n",
-        ),
-        target_state = target_state,
-        count = premises.len(),
-    );
-
-    let mut project = AnTTProjectInput::new("obligations");
-    project
-        .add_packaged_library_as("asynchronous/Temporal", "src/Temporal.antt")
-        .map_err(VerifyError::AnTT)?;
-    project.add_file("src/Lib.antt", lib_source);
-    project.show_theorem("obligations.progress_leads_ok");
-    project.show_theorem("obligations.omission_refutes_progress");
-
-    match engine.executor().execute(&project) {
-        Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
-            receipt.verify_integrity()?;
-            if receipt.dual_kernel.shown_theorems != project.shown_theorems {
-                return Err(VerifyError::IntegrityViolation(
-                    "missing temporal theorem".into(),
-                ));
-            }
-            Ok((
-                build_progress_record(ProofStatus::Conditional, premises.to_vec())?,
-                Some(receipt),
-            ))
-        }
-        Ok(_)
-        | Err(AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. }) => {
-            without_kernel(ProofStatus::Violated, premises.to_vec())
-        }
-        Err(_) => without_kernel(ProofStatus::ToolError, premises.to_vec()),
+    if target_state != "Polled"
+        || !premises
+            .iter()
+            .map(String::as_str)
+            .eq(TIER1_ASYNC_DEFAULT_PREMISES.iter().copied())
+    {
+        return without_kernel(ProofStatus::Unproved, premises.to_vec());
     }
+    let Some(project) = poll::project(raw) else {
+        return without_kernel(ProofStatus::Unproved, premises.to_vec());
+    };
+    let receipt = engine.executor().execute(&project)?;
+    receipt.verify_integrity()?;
+    if receipt.verdict != DualKernelVerdict::Passed
+        || !receipt.dual_kernel.terminal_passed
+        || receipt.allow_axioms_used
+        || receipt.allow_holes_used
+        || receipt.dual_kernel.shown_theorems != project.shown_theorems
+        || project.files.iter().any(|(name, contents)| {
+            receipt.input_digests.get(name)
+                != Some(&contracts_schema::sha256_bytes(contents.as_bytes()))
+        })
+    {
+        return Err(VerifyError::IntegrityViolation(
+            "invalid coroutine polling proof".into(),
+        ));
+    }
+    Ok((
+        build_progress_record(ProofStatus::Conditional, premises.to_vec())?,
+        Some(receipt),
+    ))
 }
 
 /// Evaluate the three-tier C-3 progress record for a Rust function.
-/// - Tier 2: explicit `progress(assumes(...), eventually(...))` -> conditional via `Temporal.antt`
-/// - Tier 0 (`decreases`): explicit `decreases(rank)` -> proved via `Temporal.antt::descend`
+/// - Tier 2 requires a separate protocol proof for the declared eventuality.
+/// - Tier 0 rank claims require checked progress on every reachable backedge.
 /// - Tier 1: suspending `async fn` (`raw.is_async || !raw.coroutines.is_empty()`) ->
 ///   automatic executor defaults (`runnable_eventually_polled`, `wake_eventually_delivered`)
-/// - Tier 0 (automatic acyclic sync): acyclic synchronous function with 0 external/delegated callees
-///   -> proved via independent CFG-acyclicity well-foundedness (NOT discharged by safety!)
+/// - Tier 0 synchronous returns require a dual-kernel derivation for the extracted CFG.
 /// - Otherwise: honestly `Unproved` (never conflated with safety!).
 ///
 /// Returns the validated progress record and the kernel receipt when applicable.
@@ -260,15 +213,7 @@ pub fn check_rust_function_progress<E: AnTTExecutor>(
     // Tier 2: Explicit per-function / per-trait progress contract
     if let Some(ref prog) = meta.progress {
         if prog.assumes.is_empty() {
-            // Unconditional progress claim on a function: only valid if acyclic sync with no unproved callees
-            let is_acyclic = raw
-                .mir_safety
-                .get("is_acyclic")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !raw.is_async && raw.coroutines.is_empty() && is_acyclic && !has_unproved_callees {
-                return without_kernel(ProofStatus::Proved, Vec::new());
-            }
+            // Termination alone cannot establish an arbitrary eventuality.
             return without_kernel(ProofStatus::Unproved, Vec::new());
         }
         return verify_conditional_temporal_progress(raw, engine, &prog.assumes, &prog.eventually);
@@ -276,12 +221,15 @@ pub fn check_rust_function_progress<E: AnTTExecutor>(
 
     // Tier 0: Explicit `decreases(rank)` termination rank
     if let Some(ref rank) = meta.decreases {
-        return verify_decreases_progress(raw, engine, rank);
+        return verify_decreases_progress(raw, engine, rank, &meta.requires);
     }
 
     // Tier 1: Automatic async executor defaults (STRICTLY for suspending async fns only!)
     if (raw.is_async || !raw.coroutines.is_empty())
-        && matches!(safety_status, ProofStatus::Proved | ProofStatus::Conditional)
+        && matches!(
+            safety_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        )
     {
         let defaults: Vec<String> = TIER1_ASYNC_DEFAULT_PREMISES
             .iter()
@@ -290,22 +238,10 @@ pub fn check_rust_function_progress<E: AnTTExecutor>(
         return verify_conditional_temporal_progress(raw, engine, &defaults, "Polled");
     }
 
-    // Tier 0: Automatic termination for acyclic synchronous functions with verified-terminating callees
-    let is_acyclic = raw
-        .mir_safety
-        .get("is_acyclic")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !raw.is_async
-        && raw.coroutines.is_empty()
-        && is_acyclic
-        && !has_unproved_callees
-        && safety_status == ProofStatus::Proved
-    {
-        return without_kernel(ProofStatus::Proved, Vec::new());
+    if has_unproved_callees || meta.exits.as_deref() == Some("unwind") {
+        return without_kernel(ProofStatus::Unproved, Vec::new());
     }
-
-    without_kernel(ProofStatus::Unproved, Vec::new())
+    termination::check(raw, None, engine)
 }
 
 pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
@@ -315,19 +251,15 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
     has_unproved_callees: bool,
     engine: &VerificationEngine<E>,
 ) -> Result<ProgressRecord, VerifyError> {
-    let (rec, _) = check_rust_function_progress(
-        raw,
-        meta,
-        safety_status,
-        has_unproved_callees,
-        engine,
-    )?;
+    let (rec, _) =
+        check_rust_function_progress(raw, meta, safety_status, has_unproved_callees, engine)?;
     Ok(rec)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts_antt::AnTTError;
     use contracts_antt::{
         audit_antt_source, AnTTCheckSummary, AnTTCoreSummary, AnTTReceipt, AnTTToolIdentity,
         ModuleCheckLine, OanttReceiptEntry, ANTT_RECEIPT_KIND, ANTT_RECEIPT_SCHEMA_VERSION,
@@ -489,7 +421,7 @@ mod tests {
     fn three_tier_progress_enforces_tier0_tier1_async_only_and_tier2_all_four_premises() {
         let engine = VerificationEngine::new(ConstructiveAuditExecutor);
 
-        // Tier 0a: acyclic sync function with proved safety -> Proved, 0 premises, discharged_by_safety == false
+        // Acyclicity and a passing safety result without compiler edges are insufficient.
         let sync_acyclic = base_fn(false, true);
         let p0a = evaluate_rust_function_progress(
             &sync_acyclic,
@@ -499,11 +431,11 @@ mod tests {
             &engine,
         )
         .unwrap();
-        assert_eq!(p0a.outcome, ProofStatus::Proved);
+        assert_eq!(p0a.outcome, ProofStatus::Unproved);
         assert!(p0a.premises.is_empty());
         assert!(!p0a.discharged_by_safety);
 
-        // Tier 0b: cyclic sync loop with verified MIR decreasing `remaining` -> Proved via Temporal.antt::descend
+        // A list of variable names supplies no proof of the loop step.
         let mut sync_loop = base_fn(false, false);
         sync_loop.mir_safety = json!({
             "is_acyclic": false,
@@ -524,11 +456,11 @@ mod tests {
             &engine,
         )
         .unwrap();
-        assert_eq!(p0b.outcome, ProofStatus::Proved);
+        assert_eq!(p0b.outcome, ProofStatus::Unproved);
         assert!(p0b.premises.is_empty());
         assert!(!p0b.discharged_by_safety);
 
-        // Negative control (#529 G-3): cyclic loop claiming `decreases(wrong_var)` or unbounded backedge -> Violated!
+        // Missing rank evidence alone supplies no counterexample.
         let mut bad_dec_meta = base_meta();
         bad_dec_meta.decreases = Some("non_decreasing".into());
         let p0_bad = evaluate_rust_function_progress(
@@ -539,7 +471,7 @@ mod tests {
             &engine,
         )
         .unwrap();
-        assert_eq!(p0_bad.outcome, ProofStatus::Violated);
+        assert_eq!(p0_bad.outcome, ProofStatus::Unproved);
 
         let unbounded_loop = base_fn(false, false);
         let p0_unb = evaluate_rust_function_progress(
@@ -550,7 +482,7 @@ mod tests {
             &engine,
         )
         .unwrap();
-        assert_eq!(p0_unb.outcome, ProofStatus::Violated);
+        assert_eq!(p0_unb.outcome, ProofStatus::Unproved);
 
         // Negative control (#529 G-3): deadlocked async coroutine with no reachable goal state -> Violated!
         let mut deadlocked_async = base_fn(true, false);
@@ -589,7 +521,7 @@ mod tests {
         assert_eq!(p_sync_unproved.outcome, ProofStatus::Unproved);
         assert!(p_sync_unproved.premises.is_empty());
 
-        // Tier 1: suspending async fn automatically receives executor defaults -> Conditional
+        // Default premises without a real poll graph supply no scheduling proof.
         let async_fn = base_fn(true, false);
         let p1 = evaluate_rust_function_progress(
             &async_fn,
@@ -599,7 +531,7 @@ mod tests {
             &engine,
         )
         .unwrap();
-        assert_eq!(p1.outcome, ProofStatus::Conditional);
+        assert_eq!(p1.outcome, ProofStatus::Unproved);
         assert_eq!(
             p1.premises,
             vec![
@@ -609,7 +541,7 @@ mod tests {
         );
         assert!(!p1.discharged_by_safety);
 
-        // Tier 2: all 4 explicit Tier 2 premises discharge via Temporal.antt::compose + omission counterexample
+        // A scheduler theorem cannot establish a named completion event.
         for explicit_premise in [
             "timer_eventually_fires",
             "peer_eventually_responds_or_closes",
@@ -633,7 +565,7 @@ mod tests {
                 &engine,
             )
             .unwrap();
-            assert_eq!(p2.outcome, ProofStatus::Conditional);
+            assert_eq!(p2.outcome, ProofStatus::Unproved);
             assert!(p2.premises.contains(&explicit_premise.to_string()));
             assert!(!p2.discharged_by_safety);
         }

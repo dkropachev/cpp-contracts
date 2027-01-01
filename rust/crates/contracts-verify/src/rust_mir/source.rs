@@ -68,16 +68,15 @@ impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
     }
 }
 
-/// Independent Tier 0 termination evidence for a synchronous scalar leaf.
+/// Eligibility checks for independent synchronous leaf termination.
 /// A finite acyclic graph has no infinite path when every block consists
 /// only of primitive operations. Reject missing evidence and delegated
 /// operations, including calls discharged separately for panic freedom.
-fn terminating_scalar_leaf(raw: &RawRustFunction) -> bool {
+pub(super) fn primitive_body(raw: &RawRustFunction) -> bool {
     let mir = &raw.mir_safety;
     !raw.is_async
         && !raw.is_unsafe
         && raw.coroutines.is_empty()
-        && raw.dependencies.is_empty()
         && raw.cleanups.is_empty()
         && raw.unrolled_backedges == 0
         && mir["is_acyclic"] == true
@@ -85,10 +84,6 @@ fn terminating_scalar_leaf(raw: &RawRustFunction) -> bool {
         && mir["has_unsafe_block"] == false
         && mir["block_count"].as_u64().is_some_and(|count| count > 0)
         && [
-            "callees",
-            "call_sites",
-            "delegated_def_hashes",
-            "callee_qualified_names",
             "verified_sysroot_callees",
             "verified_uninhabited_unwraps",
             "normal_drops",
@@ -99,6 +94,14 @@ fn terminating_scalar_leaf(raw: &RawRustFunction) -> bool {
         ]
         .iter()
         .all(|&key| mir[key].as_array().is_some_and(Vec::is_empty))
+}
+
+pub(super) fn primitive_leaf(raw: &RawRustFunction) -> bool {
+    primitive_body(raw)
+        && raw.dependencies.is_empty()
+        && ["callees", "call_sites", "delegated_def_hashes", "callee_qualified_names"]
+            .iter()
+            .all(|&key| raw.mir_safety[key].as_array().is_some_and(Vec::is_empty))
 }
 
 fn verify_one_definition<E: AnTTExecutor>(
@@ -238,6 +241,7 @@ fn verify_one_fresh<E: AnTTExecutor>(
     def: &RustDefinition,
     report: &RustExtractionReport,
     batch: &MirBatch<'_, E>,
+    calls: Option<String>,
 ) -> Result<TargetVerdict, VerifyError> {
     let mut verdict = verify_one_definition(def, report, batch)?;
     if verdict.proof_status.is_discharged() {
@@ -267,6 +271,20 @@ fn verify_one_fresh<E: AnTTExecutor>(
                     super::structural::merge_conjunctive_verdicts(vec![verdict, exits]).unwrap();
             }
         }
+        // Scalar and stateful lowering can bypass structural verification.
+        // Complete their independent progress check before caching.
+        if verdict.progress.outcome == ProofStatus::Unproved
+            && verdict.progress.premises.is_empty()
+            && !unwind
+            && def.annotation.as_ref().is_some_and(|m| m.progress.is_none() && m.decreases.is_none())
+        {
+            let (progress, proof) = super::progress::termination::check(raw, calls, batch.engine)?;
+            if let Some(receipt) = proof {
+                verdict.progress = progress;
+                verdict.theorem_names.extend(receipt.dual_kernel.shown_theorems.iter().cloned());
+                verdict.conjunct_receipts.push(receipt);
+            }
+        }
     }
     Ok(verdict)
 }
@@ -278,26 +296,28 @@ fn verify_one_with_cache<E: AnTTExecutor>(
     cache: Option<&RustMirProofCache>,
     extra_cfgs: &[(&str, Option<&str>)],
 ) -> Result<TargetVerdict, VerifyError> {
+    let calls = report.extraction.functions.get(def.function_index)
+        .and_then(|raw| super::progress::termination::calls(raw, report));
     if let Some(store) = cache {
         // Pending definitions always produce a fresh Unproved verdict. Invalid
         // indices still go through compute_key's checked error path.
         if def.annotation.is_none() && def.function_index < report.extraction.functions.len() {
-            let verdict = verify_one_fresh(def, report, batch)?;
+            let verdict = verify_one_fresh(def, report, batch, calls)?;
             store.record_miss();
             return Ok(verdict);
         }
-        let key = store.compute_key_with_cfgs(def, report, extra_cfgs)?;
+        let key = store.compute_key_with_cfgs(def, report, extra_cfgs, calls.as_deref())?;
         if let Some(mut cached) = store.lookup(&key)? {
             cached.target_id = def.id.clone();
             store.record_hit();
             return Ok(cached);
         }
-        let verdict = verify_one_fresh(def, report, batch)?;
+        let verdict = verify_one_fresh(def, report, batch, calls)?;
         store.record_miss();
         store.store(&key, &verdict)?;
         return Ok(verdict);
     }
-    verify_one_fresh(def, report, batch)
+    verify_one_fresh(def, report, batch, calls)
 }
 
 /// Verify all compiler-extracted definitions in a `RustExtractionReport` through
@@ -597,21 +617,17 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                         &failures,
                     );
                 }
-                // Shared and stateful scalar lowering use the same live MIR.
-                // Recheck the graph after cache lookup and explicit exit checks.
+                // Scalar lowering proves succeeds even for ensures(true).
+                // That theorem supplies exit safety only. Apply this rule
+                // after cache lookup using the current parsed annotation.
                 if verdict.domain == VerificationDomain::Scalar
-                    && verdict.progress.outcome == ProofStatus::Unproved
-                    && verdict.progress.premises.is_empty()
-                    && verdict.proof_status == ProofStatus::Proved
-                    && verdict.active_boundaries.is_empty()
-                    && !unwind
-                    && def
-                        .annotation
-                        .as_ref()
-                        .is_some_and(|a| a.progress.is_none() && a.decreases.is_none())
-                    && terminating_scalar_leaf(raw)
+                    && def.annotation.as_ref().is_some_and(|meta| {
+                        meta.ensures.iter().all(|post| {
+                            contracts_sidecar::parser::is_trivial_tautology(post)
+                        })
+                    })
                 {
-                    verdict.progress = build_progress_record(ProofStatus::Proved, Vec::new())?;
+                    verdict.domain = VerificationDomain::Exits;
                 }
             }
             Ok(verdict)
@@ -1858,7 +1874,7 @@ mod tests {
             "verified_uninhabited_unwraps": [], "other_terminators": [],
             "closures": [], "coroutine_bodies": []
         });
-        assert!(terminating_scalar_leaf(raw));
+        assert!(primitive_leaf(raw));
         for key in [
             "callees",
             "call_sites",
@@ -1869,16 +1885,16 @@ mod tests {
             "other_terminators",
         ] {
             raw.mir_safety[key] = json!(["opaque"]);
-            assert!(!terminating_scalar_leaf(raw));
+            assert!(!primitive_leaf(raw));
             raw.mir_safety[key] = json!([]);
         }
         raw.mir_safety["is_acyclic"] = json!(false);
-        assert!(!terminating_scalar_leaf(raw));
+        assert!(!primitive_leaf(raw));
         raw.mir_safety["is_acyclic"] = json!(true);
         raw.is_async = true;
-        assert!(!terminating_scalar_leaf(raw));
+        assert!(!primitive_leaf(raw));
         raw.is_async = false;
         raw.mir_safety.as_object_mut().unwrap().remove("closures");
-        assert!(!terminating_scalar_leaf(raw));
+        assert!(!primitive_leaf(raw));
     }
 }
