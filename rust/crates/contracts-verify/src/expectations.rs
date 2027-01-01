@@ -4,6 +4,7 @@ pub mod mutations;
 mod receiver_campaign;
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
+pub use machine::resource::validate_resource_campaign;
 pub use receiver_campaign::{ReceiverAssessment, ReceiverCampaign};
 pub mod sources;
 use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};

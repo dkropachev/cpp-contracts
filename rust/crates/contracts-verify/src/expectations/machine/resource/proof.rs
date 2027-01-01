@@ -734,6 +734,18 @@ impl Model {
 // original VC and check one theorem per identical quantified statement.
 // Include the entire mapping in the source binding of every kernel batch.
 fn discharge_resource(digest: &str, conditions: &[VcResult]) -> Result<Value, ScalarError> {
+    resource_kernel(digest, conditions, |_, fingerprint, group| {
+        discharge(fingerprint, group)
+    })
+}
+
+// Construct the same binding and partition for fresh checks and for receipt
+// validation. Only the former runs the external kernels.
+fn resource_kernel(
+    digest: &str,
+    conditions: &[VcResult],
+    mut batch: impl FnMut(usize, &str, &[VcResult]) -> Result<Value, ScalarError>,
+) -> Result<Value, ScalarError> {
     if conditions.is_empty() || conditions.len() > 4096 {
         return Err(ScalarError::Unsupported(
             "resource proof budget exceeded".into(),
@@ -758,7 +770,7 @@ fn discharge_resource(digest: &str, conditions: &[VcResult]) -> Result<Value, Sc
     let mut batches = vec![];
     for (i, group) in unique.chunks(160).enumerate() {
         let fingerprint = canonical_json_sha256(&(&binding, i)).map_err(|err| err.to_string())?;
-        let receipt = discharge(&fingerprint, group)?;
+        let receipt = batch(i, &fingerprint, group)?;
         batches.push(
             json!({"first":i*160,"count":group.len(),"fingerprint":fingerprint,"receipt":receipt}),
         );
@@ -811,4 +823,63 @@ impl Campaign {
             json!({"observations_sha256":binding,"conditions":self.conditions,"kernel":proof}),
         ))
     }
+}
+
+/// Validate the shared proof for one resource expectation and profile.
+/// The outer binding covers every ordered edit, including its outcome, trace,
+/// paths and indices. Each batch must prove the corresponding statements.
+pub fn validate_resource_campaign(edits: &[Value], proof: &Value) -> Result<(), ScalarError> {
+    let invalid = || ScalarError::Invalid("inconsistent resource mutation proof".into());
+    let checked = edits.iter().filter(|edit| {
+        matches!(
+            edit["outcome"].as_str(),
+            Some("detected" | "survived" | "equivalent")
+        )
+    });
+    if checked.clone().next().is_none() {
+        return if proof.is_null() {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
+    let digest = canonical_json_sha256(edits).map_err(|err| err.to_string())?;
+    if proof["observations_sha256"] != digest {
+        return Err(invalid());
+    }
+    let conditions: Vec<VcResult> =
+        serde_json::from_value(proof["conditions"].clone()).map_err(|_| invalid())?;
+    for edit in checked {
+        let evidence = &edit["evidence"];
+        let result = &evidence["result"];
+        let indices = result["kernel_conditions"].as_array().ok_or_else(invalid)?;
+        if evidence["compiled"] != true
+            || indices.is_empty()
+            || result["paths"].as_array().map(Vec::len) != Some(indices.len())
+            || !indices
+                .iter()
+                .all(|i| i.as_u64().is_some_and(|n| n < conditions.len() as u64))
+            || (edit["outcome"] == "detected"
+                && (result["violation"] != 0
+                    || result["refutation"]["outcome"]["status"] != "refuted"))
+        {
+            return Err(invalid());
+        }
+    }
+    let kernel = &proof["kernel"];
+    let expected = resource_kernel(&digest, &conditions, |i, fingerprint, group| {
+        let value = &kernel["batches"][i]["receipt"];
+        let receipt = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        let project =
+            antt_discharge::emit_project("receiver", None, &[(fingerprint.to_owned(), group)])
+                .map_err(|_| invalid())?;
+        if !receipt_matches_vcs(Some(&project.project), fingerprint, group, &receipt) {
+            return Err(invalid());
+        }
+        Ok(value.clone())
+    })?;
+    if kernel != &expected {
+        return Err(invalid());
+    }
+    Ok(())
 }

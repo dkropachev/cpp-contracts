@@ -217,6 +217,31 @@ fn release_covers_the_full_unsigned_range_and_mutants_need_a_checked_prefix() {
     assert_eq!(step["prefix"]["delta"], 1);
     assert_eq!(step["execution"]["delta"], 0);
     let pool = &result["mutation_proof"];
+    let edits = result["mutations"].as_array().unwrap();
+    use contracts_verify::expectations::validate_resource_campaign;
+    validate_resource_campaign(edits, pool).unwrap();
+    assert!(validate_resource_campaign(edits, &Value::Null).is_err());
+    for path in [
+        "/observations_sha256",
+        "/conditions/0/vc/goal",
+        "/kernel/indices/0",
+        "/kernel/batches/0/fingerprint",
+        "/kernel/batches/0/receipt/receipt_sha256",
+    ] {
+        let mut changed = pool.clone();
+        *changed.pointer_mut(path).unwrap() = Value::Null;
+        assert!(
+            validate_resource_campaign(edits, &changed).is_err(),
+            "{path}"
+        );
+    }
+    // Rehashing altered observations alone must not rebind the kernel receipts.
+    let mut changed = edits.clone();
+    changed[0]["id"] = json!("0".repeat(64));
+    let mut rebound = pool.clone();
+    rebound["observations_sha256"] =
+        json!(contracts_schema::canonical_json_sha256(&changed).unwrap());
+    assert!(validate_resource_campaign(&changed, &rebound).is_err());
     for obs in result["mutations"].as_array().unwrap() {
         let row = &obs["evidence"]["result"];
         if let Some(indices) = row["kernel_conditions"].as_array() {
