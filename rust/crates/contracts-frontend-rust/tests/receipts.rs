@@ -758,6 +758,10 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
+        pub async fn async_callback(x: Option<u8>) -> u8 {
+            let callback = async move || x.unwrap();
+            callback().await
+        }
         pub enum Disabled {}
         pub struct Wrapper(pub Disabled);
         pub async fn config(x: &Option<Wrapper>) -> u32 {
@@ -1075,6 +1079,42 @@ fn real_cargo_wrapper() {
         assert!(!keep["verified_sysroot_callees"]
             .to_string()
             .contains("retain"));
+        for (name, key) in [("keep_panics", "closures"), ("nested", "coroutine_bodies")] {
+            let mut extraction = serde_json::to_value(&report.extraction).unwrap();
+            let owner = extraction["functions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|f| f["def_path"] == name)
+                .unwrap();
+            let child = &owner["mir_safety"][key][0];
+            assert_eq!(child["parent_hash"], owner["def_hash"]);
+            assert_ne!(child["def_hash"], owner["def_hash"]);
+            assert!(child["source"]["begin"]["file"].is_string());
+            let duplicate = child.clone();
+            owner["mir_safety"][key][0]["parent_hash"] = duplicate["def_hash"].clone();
+            let rejected = |raw: &Value| {
+                let error = parse_driver_output(&raw.to_string(), &report.extraction.nonce, "dev")
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("invalid nested MIR identity"),
+                    "{error}"
+                );
+            };
+            rejected(&extraction);
+            let mut repeated = serde_json::to_value(&report.extraction).unwrap();
+            let function = repeated["functions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|f| f["def_path"] == name)
+                .unwrap();
+            function["mir_safety"][key]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate);
+            rejected(&repeated);
+        }
         assert!(safety("keep_panics")["closures"]
             .to_string()
             .contains("panic_fmt"));
@@ -1083,6 +1123,12 @@ fn real_cargo_wrapper() {
             .contains("insert"));
         let bad = safety("initialize_panic");
         assert!(bad["closures"].to_string().contains("panic_fmt"), "{bad}");
+        let growth = safety("grow_valid");
+        assert_eq!(
+            growth["known_panicking_sysroot_callees"],
+            json!([]),
+            "{growth}"
+        );
         for (name, expected) in [
             ("grow_valid", Some("limit")),
             ("grow_other_cap", Some("other")),
@@ -1283,6 +1329,23 @@ fn real_cargo_wrapper() {
                 "{name}: {facts}"
             );
         }
+        let callback =
+            &safety("async_callback")["coroutine_bodies"][0]["mir_safety"]["closures"][0];
+        let bodies = callback["mir_safety"]["coroutine_bodies"]
+            .as_array()
+            .unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
+            assert_eq!(
+                body["mir_safety"]["non_exhaustive_unreachables"],
+                json!([]),
+                "{body}"
+            );
+            assert!(
+                body["mir_safety"]["callees"].to_string().contains("unwrap"),
+                "{body}"
+            );
+        }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
         assert!(child["callees"].to_string().contains("unwrap"), "{child}");
         let boxed = &safety("boxed_value")["coroutine_bodies"][0]["mir_safety"];
@@ -1419,6 +1482,7 @@ fn real_cargo_wrapper() {
             );
         }
     }
+    joint_compiler_items(root, &bin);
 }
 
 fn check_live_receipt(report: &RustExtractionReport) {
@@ -1458,4 +1522,81 @@ fn check_live_receipt(report: &RustExtractionReport) {
             (path, other) => panic!("unexpected {path}: {other:?}"),
         }
     }
+}
+
+fn joint_compiler_items(root: &std::path::Path, bin: &std::path::Path) {
+    let out = root.join("observations");
+    fs::create_dir(&out).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+        pub enum State { Ready, Pair(u32, u32) }
+        pub trait Request { const CODE: u32; fn read(&self) -> u32; }
+        macro_rules! count { () => { 2 }; }
+        const _: u32 = count!();
+        pub const N: u32 = 1 + 2;
+        pub static TABLE: [u32; 2] = [N, N];
+        pub fn get() -> u32 { N }
+    "#,
+    )
+    .unwrap();
+    assert!(Command::new("cargo")
+        .args(["+nightly-2026-08-20", "check", "--lib", "--offline"])
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("joint-target"))
+        .env("RUSTC_WRAPPER", bin)
+        .env("CPP_CONTRACTS_RUST_EXTRACT_OUT", &out)
+        .env("CPP_CONTRACTS_RUST_EXTRACT_NONCE", NONCE)
+        .env("CPP_CONTRACTS_RUST_LIBRARY_UNITS", "1")
+        .status()
+        .unwrap()
+        .success());
+    let path = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+    let raw = fs::read_to_string(path).unwrap();
+    let report = parse(&raw);
+    assert_eq!(report.proof_status, ProofStatus::Unproved);
+    let items = &report.extraction.compiler_items;
+    for kind in [
+        "constructor",
+        "unit-constructor",
+        "trait-method",
+        "trait-constant",
+        "macro-rules",
+        "constant",
+        "immutable-static",
+        "literal",
+    ] {
+        assert!(
+            items.iter().any(|x| x.observation == kind && x.observed()),
+            "{kind}: {items:?}"
+        );
+    }
+    let find = |name| {
+        items
+            .iter()
+            .find(|x| x.observation == name)
+            .unwrap()
+            .clone()
+    };
+    let mut decl = find("trait-method");
+    decl.details["owner"]["id"] = json!(find("constant").def_hash);
+    assert!(!decl.observed());
+    let mut rule = find("macro-rules");
+    rule.details["visibility"] = json!("Direct");
+    assert!(!rule.observed());
+    let mut ctor = find("constructor");
+    ctor.details["transfer"]["body"]["moves"] = json!([2, 1]);
+    assert!(!ctor.observed());
+    let mut ctor = find("constructor");
+    ctor.details["transfer"]["body"]["aggregate"]["index"] = json!(0);
+    assert!(!ctor.observed());
+    let mut ctor = find("constructor");
+    ctor.details["transfer"]["id"] = json!(find("constant").def_hash);
+    assert!(!ctor.observed());
+    let mut constant = find("constant");
+    constant.details["evaluated"] = json!(false);
+    assert!(!constant.observed());
+    let mut receipt: Value = serde_json::from_str(&raw).unwrap();
+    receipt["compiler_items"][0]["def_hash"] = receipt["functions"][0]["def_hash"].clone();
+    assert!(parse_driver_output(&receipt.to_string(), NONCE, "dev").is_err());
 }

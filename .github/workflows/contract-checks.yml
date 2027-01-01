@@ -251,12 +251,18 @@ jobs:
                 -p contracts-exec \
                 -p contracts-gate
 
+              RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify \
+                  --test rust_nested_replay --test rust_standalone -- --ignored
+
               # Match the installed binaries used by downstream C++ repositories.
               ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
                 cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp -p contracts-cli
 
               cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
               CLI=/workspace/rust/target-container/debug/contracts
+              bash rust/crates/contracts-cli/tests/rust_boolean.sh "$CLI" \
+                /workspace/rust/driver/target/debug/cpp-contracts-rustc-driver
 
               "$CLI" --container never verify --suite all --json > build/ci/proof/verify.json
               "$CLI" --container never mutate --suite all --json > build/ci/proof/mutate.json

@@ -608,6 +608,9 @@ pub struct TargetVerdict {
     pub async_progress: Option<AsyncProgressReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antt_receipt: Option<AnTTReceipt>,
+    /// Independent kernel checks required alongside the primary proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conjunct_receipts: Vec<AnTTReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theorem_strength: Option<TheoremStrength>,
     #[serde(default)]
@@ -635,6 +638,8 @@ struct TargetVerdictWire {
     async_progress: Option<AsyncProgressReport>,
     #[serde(default)]
     antt_receipt: Option<AnTTReceipt>,
+    #[serde(default)]
+    conjunct_receipts: Vec<AnTTReceipt>,
     #[serde(default)]
     theorem_strength: Option<TheoremStrength>,
     #[serde(default)]
@@ -664,6 +669,7 @@ impl<'de> Deserialize<'de> for TargetVerdict {
             progress: raw.progress,
             async_progress: raw.async_progress,
             antt_receipt: raw.antt_receipt,
+            conjunct_receipts: raw.conjunct_receipts,
             theorem_strength: raw.theorem_strength,
             unlowered_clause_count: raw.unlowered_clause_count,
             counterexamples: raw.counterexamples,

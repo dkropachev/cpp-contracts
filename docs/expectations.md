@@ -79,3 +79,94 @@ Exit code 0 means the requested stage passed. Exit code 1 indicates incomplete c
 ### Checking fairness premises
 
 For transition expectations, the prove, mutate and verify stages check finite protocol models supplied among the reviewed JSON evidence. They report reachable states and edges separately from the response checks. After a passing baseline, the verifier removes one service from one response at a time. The remaining services and the transition graph stay fixed. Inspect the recorded trace for each model counterexample. Redundant or inconclusive controls leave gaps. Model results cannot satisfy source mutation or implementation proof requirements.
+
+### Boolean predicates in Rust
+
+Use a `rust-boolean` binding with `source`, `qualified_name`, ordered
+`parameters` and a `targets` map from every requested profile to its full
+`rustc:` target ID from joint library verification. Approval covers the
+inline contract and source file, the binding and the independent evidence.
+The checker requires the actual source bytes at the compiler span. It accepts
+at most ten plain Boolean arguments and a Boolean result, with a pure
+expression body. Rust calls, projections, integer operations and remapped
+source are outside this fragment.
+
+Pass `--rust-coverage build/coverage.json` to `contracts expectations` for
+validation, proofs and controls. Each run rebuilds the libraries and requires
+the checked definition from the live dual-kernel run. At release use
+`contracts gate --rust-coverage build/coverage.json --rust-library-proofs build/proofs`.
+An imported profile report cannot supply this evidence.
+
+The checker enumerates every input under the assumptions and trigger. It
+checks that the preconditions hold, the extracted body satisfies the
+postconditions, and every result permitted by the postconditions satisfies
+the required observation. Mutate and verify also flip the output on each
+triggered truth-table row independently. A surviving change blocks release.
+These controls cover the finite input and output relation. They do not
+exercise source edits, side effects, progress or machine code.
+
+### Transition control flow
+
+Each selected C++ method carries its live Clang tree and a control-flow graph
+under `methods.<operation>.flow`. The graph records the entry block, source
+ranges, branch successors, assignments and terminal exits. The digest binds
+the graph to the selected method, source bytes, effective flags, compiler,
+sidecar and dependency closure. A successfully compiled transition edit gets
+its own graph from the overlay.
+
+The frontend resolves accesses through the declaration ID of a field on the
+current receiver. It can lower directly initialized Boolean fields, pure
+Boolean guards, writes and returns in argument-free nonthrowing methods.
+An opaque edge records where extraction stopped understanding the operation.
+Its continuation gives the lexical successor only. A missing return, throw,
+unmodeled lifetime, call or other unsupported effect prevents complete
+correspondence. A graph or a changed digest alone earns no proof credit.
+
+### Checked receiver safety
+
+A finite receiver proof starts with a default-constructed object and follows
+serial calls to its reviewed methods within each method's contract domain.
+This scope excludes arbitrary external field writes, concurrent access,
+aggregate initialization with different values and external lifetime effects.
+It supports at most six Boolean fields, eight methods and 512 conditions per
+proof. All nonimplicit methods must be present. An omitted declaration,
+unsupported path or exhausted budget blocks credit.
+
+Each field `x` contributes Boolean variables `x` and `next_x`. The method
+result is `returned`. The trigger, assumptions, preconditions and invariants
+use only the pre-state. Require sidecar clauses for postconditions, an
+explicit frame (`modifies nothing` or one field per clause), `throws false`
+and a shared invariant. Conjoin the declared invariants across methods.
+Fields outside the frame must remain unchanged. The verifier checks the
+initial invariant, explores the reachable states to closure, and requires a
+reachable trigger for each operation. It checks the implementation, domain,
+contract implication and invariant preservation separately. An alternate
+observation at a reachable pre-state must violate the property.
+
+The profile receipt stores each predecessor, path, pre-state, post-state,
+return value and the corresponding verification conditions. Both kernels
+check the obligations. For each isolated edit the verifier rebinds shifted
+sibling declarations and recomputes reachability from the changed graphs.
+A detection includes the refuted original condition and the kernel proof
+of its negation on the violating path. An edit that satisfies the property
+can survive even when it changes behavior. The mutation and release stages
+both retain that gap. Temporal claims and unmodeled ownership effects still
+require separate proofs.
+
+For conditional responses, a model control must challenge each declared
+fairness premise on the same response, retaining exactly the others. The
+baseline must pass and each omission must produce a model counterexample.
+These controls do not establish source-level progress.
+
+### Equivalent receiver edits
+
+If a checked edit satisfies the property, compare both executions from the
+common initial state. For every reachable state, run each enabled operation,
+including calls outside the trigger. Keep the temporary writes and outputs
+of the two paths separate. A difference in a returned value or any field
+leaves a survivor with a trace to the first difference.
+
+When the reachable set closes with no differences, both kernels must also
+prove the paired paths give identical outputs and next states. Only then
+does the edit count as equivalent. It stays visible in the inventory and
+contributes to neither detections nor the required mutation count.

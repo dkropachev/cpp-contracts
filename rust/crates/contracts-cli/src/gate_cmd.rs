@@ -301,6 +301,12 @@ pub fn run_gate<W1: Write, W2: Write>(
     req.max_unwind = args.max_unwind;
     req.deny_anti_masking = args.deny_anti_masking;
 
+    if let Some(dir) = &args.rust_library_proofs {
+        if let Err(e) = crate::verify_cmd::library_inventory::replay_gate(&mut req, dir) {
+            let _ = writeln!(err, "contracts gate Rust replay: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    }
     let report = match evaluate_coverage_gate(&req) {
         Ok(r) => r,
         Err(e) => {

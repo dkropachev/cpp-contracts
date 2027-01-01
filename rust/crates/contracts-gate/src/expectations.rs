@@ -1,8 +1,9 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
+pub(crate) mod rust_boolean;
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
 use contracts_sidecar::expectations::ReviewBindings;
 use contracts_verify::expectations::{
-    mutations::{Outcome, OPERATOR_VERSION},
+    mutations::Outcome, ReceiverCampaign,
     CompilationInputs, ScalarError,
 };
 use serde::{Deserialize, Serialize};
@@ -351,6 +352,26 @@ pub fn assess_with_databases(
     databases: &BTreeMap<String, PathBuf>,
     profile_overrides: &BTreeMap<String, Vec<String>>,
 ) -> Result<Assessment, String> {
+    assess_inputs(
+        root,
+        profiles,
+        baseline,
+        stage,
+        databases,
+        profile_overrides,
+        None,
+    )
+}
+
+pub(crate) fn assess_inputs(
+    root: &Path,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    baseline: Option<&Path>,
+    stage: Stage,
+    databases: &BTreeMap<String, PathBuf>,
+    profile_overrides: &BTreeMap<String, Vec<String>>,
+    rust: Option<&rust_boolean::Units>,
+) -> Result<Assessment, String> {
     let mut reviews = ReviewCache::default();
     let mut live = ReviewBindings::default();
     let mut inputs = CompilationInputs::default();
@@ -583,6 +604,8 @@ pub fn assess_with_databases(
         let mut receipts = BTreeMap::new();
         let mut unsupported = false;
         let mut scalar_checks = Vec::new();
+        let mut receiver_proofs = 0;
+        let mut skipped_sites = false;
         if stage != Stage::Inventory {
             if let Binding::Transition { fairness, .. } = &e.binding {
                 out.conditional |= !fairness.is_empty();
@@ -615,7 +638,9 @@ pub fn assess_with_databases(
                         }
                         models.insert(file, controls);
                     }
-                    if !fairness.is_empty() && !models.values().any(|r| !r.omissions.is_empty()) {
+                    if !fairness.is_empty()
+                        && !models.values().any(|r| r.challenges_fairness(fairness))
+                    {
                         out.gaps
                             .push(format!("{} lacks a checked response model", e.id));
                     }
@@ -658,13 +683,12 @@ pub fn assess_with_databases(
                 };
                 if let Binding::Transition { implementation, .. } = &e.binding {
                     if prove {
-                        unsupported = true;
-                        outstanding |= mutate;
                         if let Some(i) = implementation {
                             let Some(flags) = profile_overrides.get(profile) else {
                                 // A coverage scan may run before any build has supplied
                                 // its header settings. Keep that profile unverified.
-                                out.gaps.push(format!("{} missing header flags for {profile}", e.id));
+                                out.gaps
+                                    .push(format!("{} missing header flags for {profile}", e.id));
                                 continue;
                             };
                             let record = records
@@ -672,79 +696,35 @@ pub fn assess_with_databases(
                                 .or_insert_with(|| {
                                     inputs.record_methods(root, i, profile, flags, None)
                                 });
-                            if stage == Stage::Mutate {
-                                if let Ok(r) = record.as_mut() {
-                                    r.compile_sites(&mut inputs, root, i, profile, flags)
-                                        .map_err(|err| format!("{} {profile} {err}", e.id))?;
+                            let campaign = match stage {
+                                Stage::Mutate => Some(ReceiverCampaign::Diagnostics),
+                                Stage::Verify => Some(ReceiverCampaign::Release),
+                                _ => None,
+                            };
+                            let assessment = match record {
+                                Ok(record) => record.assess_receiver(
+                                    &mut inputs,
+                                    root,
+                                    e,
+                                    profile,
+                                    flags,
+                                    campaign,
+                                ),
+                                Err(err) => Err(err.clone()),
+                            };
+                            match assessment {
+                                Ok(checked) => {
+                                    receiver_proofs += usize::from(checked.passed);
+                                    m.required_mutations += checked.required;
+                                    m.detected_mutations += checked.detected;
+                                    outstanding |= mutate
+                                        && (checked.skipped
+                                            || checked.detected != checked.required);
+                                    skipped_sites |= checked.skipped;
+                                    receipts.insert(profile.as_str(), checked.receipt);
                                 }
-                            }
-                            match record
-                                .as_ref()
-                                .map_err(|err| err.to_string())
-                                .and_then(|r| r.evidence(i))
-                            {
-                                Ok(mut receipt) => {
-                                    if mutate {
-                                        let record =
-                                            record.as_ref().map_err(|err| err.to_string())?;
-                                        let mut skipped = BTreeSet::new();
-                                        let mut observations = vec![];
-                                        for (op, method) in &i.methods {
-                                            let sites = record.sites(method)?;
-                                            if sites.edits.is_empty() {
-                                                skipped
-                                                    .insert(format!("{op} has no supported sites"));
-                                            }
-                                            skipped.extend(
-                                                sites
-                                                    .skipped
-                                                    .into_iter()
-                                                    .map(|s| format!("{op} {s}")),
-                                            );
-                                            for edit in sites.edits {
-                                                let id =
-                                                    contracts_schema::canonical_json_sha256(&(
-                                                        OPERATOR_VERSION,
-                                                        e,
-                                                        profile,
-                                                        &record.inputs,
-                                                        &record.source_sha256,
-                                                        op,
-                                                        &edit,
-                                                    ))
-                                                    .map_err(|err| err.to_string())?;
-                                                let mut observation = json!(edit);
-                                                observation["id"] = json!(id);
-                                                observation["operation"] = json!(op);
-                                                observation["outcome"] =
-                                                    json!(Outcome::Unsupported);
-                                                observation["reason"] = json!("transition baseline lacks a checked implementation proof");
-                                                if stage == Stage::Mutate {
-                                                    let compiled = &record.compiled
-                                                        [&(method.symbol.clone(), edit)];
-                                                    if compiled["compiled"] != true {
-                                                        observation["outcome"] = json!(if compiled
-                                                            ["compiled"]
-                                                            == false
-                                                        {
-                                                            Outcome::Invalid
-                                                        } else {
-                                                            Outcome::Inconclusive
-                                                        });
-                                                        observation["reason"] =
-                                                            compiled["reason"].clone();
-                                                    }
-                                                    observation["evidence"] = compiled.clone();
-                                                }
-                                                observations.push(observation);
-                                            }
-                                        }
-                                        m.required_mutations += observations.len();
-                                        receipt["operator_version"] = json!(OPERATOR_VERSION);
-                                        receipt["mutations"] = json!(observations);
-                                        receipt["skipped"] = json!(skipped);
-                                    }
-                                    receipts.insert(profile.as_str(), receipt);
+                                Err(ScalarError::Invalid(reason)) => {
+                                    return Err(format!("{} {profile} {reason}", e.id));
                                 }
                                 Err(reason) => {
                                     out.gaps.push(format!("{} {profile} {reason}", e.id))
@@ -755,6 +735,23 @@ pub fn assess_with_databases(
                     continue;
                 }
                 if stage == Stage::Approvals {
+                    continue;
+                }
+                if matches!(e.binding, Binding::RustBoolean { .. }) {
+                    match rust_boolean::check(root, rust, e, profile, prove, mutate) {
+                        Ok((mut checked, conditional, required, detected)) => {
+                            out.conditional |= conditional;
+                            m.required_mutations += required;
+                            m.detected_mutations += detected;
+                            outstanding |= mutate && (required == 0 || required != detected);
+                            receipts.insert(profile.as_str(), checked.evidence.take());
+                            scalar_checks.push(checked);
+                        }
+                        Err(err) => {
+                            unsupported = true;
+                            out.gaps.push(format!("{} {profile} {err}", e.id));
+                        }
+                    }
                     continue;
                 }
                 let checked = checks
@@ -819,10 +816,17 @@ pub fn assess_with_databases(
                 scalar_checks.push(r);
             }
             if matches!(e.binding, Binding::Transition { .. }) && prove {
-                out.gaps
-                    .push(format!("{} unsupported transition correspondence", e.id));
+                if receiver_proofs == e.profiles.len() && !unsupported {
+                    m.source_proved += 1;
+                    m.implication_proved += 1;
+                } else if receiver_proofs != e.profiles.len() {
+                    unsupported = true;
+                    outstanding |= mutate;
+                    out.gaps
+                        .push(format!("{} unsupported transition correspondence", e.id));
+                }
             }
-            m.unsupported += usize::from(unsupported);
+            m.unsupported += usize::from(unsupported || skipped_sites);
             if scalar_checks.len() == e.profiles.len() {
                 m.satisfiable += usize::from(scalar_checks.iter().all(|r| r.satisfiable));
                 m.non_vacuous += usize::from(scalar_checks.iter().all(|r| r.non_vacuous));

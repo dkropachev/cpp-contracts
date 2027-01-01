@@ -1124,7 +1124,7 @@ fn parse_rust_m2_matrix(
     profile_names: &mut BTreeSet<String>,
 ) -> Result<(usize, usize, BTreeMap<String, usize>), GateError> {
     let receipts: Vec<&Value> = match matrix.get("kind").and_then(Value::as_str) {
-        Some("rust-m2-executable-assurance-receipt") => vec![matrix],
+        Some("rust-m2-artifact-accounting-receipt") => vec![matrix],
         Some("rust-m2-matrix-bundle") => matrix
             .get("receipts")
             .and_then(Value::as_array)
@@ -1136,8 +1136,9 @@ fn parse_rust_m2_matrix(
         _ => return Ok((0, 0, BTreeMap::new())),
     };
 
-    let mut leaf_conditional_per_profile_min = 0usize;
-    let mut leaf_conditional_total = 0usize;
+    let mut packages = BTreeSet::new();
+    let mut candidate_ceiling_per_profile_min = 0usize;
+    let mut candidate_ceiling_total = 0usize;
     let mut passing_receipts = 0usize;
     let mut llvm_ir = 0usize;
     let mut rlib_members = 0usize;
@@ -1150,9 +1151,9 @@ fn parse_rust_m2_matrix(
     let mut crates = 0usize;
 
     for r in receipts {
-        if r.get("kind").and_then(Value::as_str) != Some("rust-m2-executable-assurance-receipt") {
+        if r.get("kind").and_then(Value::as_str) != Some("rust-m2-artifact-accounting-receipt") {
             return Err(GateError::InvalidInput(
-                "matrix bundle entry is not a `rust-m2-executable-assurance-receipt`".into(),
+                "matrix bundle entry is not a `rust-m2-artifact-accounting-receipt`".into(),
             ));
         }
         let cert_verdict = r
@@ -1167,30 +1168,43 @@ fn parse_rust_m2_matrix(
         }
         crates += 1;
         passing_receipts += 1;
-        let total_leaves = usize_at(r, &["total_leaf_conditional"]).unwrap_or(0);
-        leaf_conditional_total += total_leaves;
-        let mut crate_min_leaves: Option<usize> = None;
-        let mut prof_count = 0usize;
-        if let Some(profs) = r.get("profiles").and_then(Value::as_array) {
-            prof_count = profs.len();
-            for p in profs {
-                if let Some(id) = p
-                    .get("profile")
-                    .or_else(|| p.get("id"))
-                    .and_then(Value::as_str)
-                {
-                    profile_names.insert(id.to_string());
-                }
-                if let Some(ec) = usize_at(p, &["executable_conditional"]) {
-                    crate_min_leaves = Some(crate_min_leaves.map_or(ec, |m| m.min(ec)));
-                }
-                unwind_leaves += usize_at(p, &["eligible_acyclic_unwind_leaves"]).unwrap_or(0);
-                bounded_loops += usize_at(p, &["eligible_bounded_loops"]).unwrap_or(0);
-                coroutine_frames += usize_at(p, &["eligible_coroutine_frames"]).unwrap_or(0);
-            }
+        let package = r["package"].as_str().unwrap_or_default();
+        if package.is_empty() || !packages.insert(package) {
+            return Err(GateError::Integrity(
+                "missing or duplicate Rust artifact package".into(),
+            ));
         }
-        leaf_conditional_per_profile_min +=
-            crate_min_leaves.unwrap_or_else(|| total_leaves / prof_count.max(1));
+        let total_leaves = usize_at(r, &["total_candidate_ceiling"]).unwrap_or(0);
+        candidate_ceiling_total += total_leaves;
+        let mut crate_min_leaves: Option<usize> = None;
+        let mut profiles = BTreeSet::new();
+        let mut sum = 0usize;
+        let mut unproved = 0usize;
+        let invalid =
+            || GateError::Integrity(format!("invalid Rust artifact accounting for {package}"));
+        for p in r["profiles"].as_array().ok_or_else(invalid)? {
+            let id = p["profile"].as_str().ok_or_else(invalid)?;
+            let ceiling = usize_at(p, &["candidate_ceiling"]).ok_or_else(invalid)?;
+            let count = usize_at(p, &["total_mir_functions"]).ok_or_else(invalid)?;
+            if id.is_empty()
+                || !profiles.insert(id)
+                || ceiling > count
+                || usize_at(p, &["executable_unproved_341"]) != Some(count)
+            {
+                return Err(invalid());
+            }
+            profile_names.insert(id.to_string());
+            sum = sum.checked_add(ceiling).ok_or_else(invalid)?;
+            unproved = unproved.checked_add(count).ok_or_else(invalid)?;
+            crate_min_leaves = Some(crate_min_leaves.map_or(ceiling, |m| m.min(ceiling)));
+            unwind_leaves += usize_at(p, &["eligible_acyclic_unwind_leaves"]).unwrap_or(0);
+            bounded_loops += usize_at(p, &["eligible_bounded_loops"]).unwrap_or(0);
+            coroutine_frames += usize_at(p, &["eligible_coroutine_frames"]).unwrap_or(0);
+        }
+        if sum != total_leaves || usize_at(r, &["total_unproved_341"]) != Some(unproved) {
+            return Err(invalid());
+        }
+        candidate_ceiling_per_profile_min += crate_min_leaves.ok_or_else(invalid)?;
         llvm_ir += usize_at(r, &["total_llvm_ir_files"]).unwrap_or(0);
         rlib_members += usize_at(r, &["total_rlib_members"]).unwrap_or(0);
         lsda_tables += usize_at(r, &["total_lsda_tables"]).unwrap_or(0);
@@ -1205,8 +1219,8 @@ fn parse_rust_m2_matrix(
     extra.insert("rust_m2_lsda_tables".to_string(), lsda_tables);
     extra.insert("rust_m2_x86_decoded_functions".to_string(), x86_fns);
     extra.insert(
-        "rust_m2_total_leaf_conditional".to_string(),
-        leaf_conditional_total,
+        "rust_m2_total_candidate_ceiling".to_string(),
+        candidate_ceiling_total,
     );
     extra.insert("rust_m2_unproved_341".to_string(), unproved_341);
     if unwind_leaves > 0 {
@@ -1218,7 +1232,13 @@ fn parse_rust_m2_matrix(
     if coroutine_frames > 0 {
         extra.insert("rust_m2_coroutine_frames".to_string(), coroutine_frames);
     }
-    Ok((leaf_conditional_per_profile_min, passing_receipts, extra))
+    // Preserve coverage tracking separately. Aggregate observations cannot
+    // identify any source function with a checked translation.
+    extra.insert(
+        "rust_m2_candidate_ceiling_per_profile_min".into(),
+        candidate_ceiling_per_profile_min,
+    );
+    Ok((0, passing_receipts, extra))
 }
 
 struct SingleRustReportStats {
@@ -2014,6 +2034,22 @@ pub fn compare_scorecards(
         regressions.push(format!(
             "depth.unlowered_clause_count regressed by +{unlowered_clause_count_delta}"
         ));
+    }
+    let metric = "rust_m2_candidate_ceiling_per_profile_min";
+    if current
+        .depth
+        .l4_matrix_extra_checks
+        .get(metric)
+        .copied()
+        .unwrap_or_default()
+        < baseline
+            .depth
+            .l4_matrix_extra_checks
+            .get(metric)
+            .copied()
+            .unwrap_or_default()
+    {
+        regressions.push(format!("depth.{metric} regressed"));
     }
     if l4_source_and_preservation_delta < 0 {
         regressions.push(format!(
@@ -3139,18 +3175,18 @@ mod tests {
             "receipts": [
                 {
                     "schema_version": 1,
-                    "kind": "rust-m2-executable-assurance-receipt",
+                    "kind": "rust-m2-artifact-accounting-receipt",
                     "package": "demo-core",
                     "profiles": [
-                        { "profile": "rust-dev" },
-                        { "profile": "rust-release" }
+                        { "profile": "rust-dev", "candidate_ceiling": 15, "total_mir_functions": 17, "executable_unproved_341": 17 },
+                        { "profile": "rust-release", "candidate_ceiling": 15, "total_mir_functions": 18, "executable_unproved_341": 18 }
                     ],
                     "total_llvm_ir_files": 4,
                     "total_rlib_members": 4,
                     "total_lsda_tables": 12,
                     "total_x86_decoded_functions": 80,
-                    "total_leaf_conditional": 30,
-                    "total_unproved_341": 5,
+                    "total_candidate_ceiling": 30,
+                    "total_unproved_341": 35,
                     "progress_discharged_by_safety": false,
                     "antt_receipt": {
                         "verdict": "passed",
@@ -3189,9 +3225,21 @@ mod tests {
         assert_eq!(card.depth.l1_exits, 2);
         assert_eq!(card.depth.l1_ownership, 1);
         assert_eq!(card.depth.l3_source_contracts, 1);
-        assert_eq!(card.depth.l4_source_and_preservation, 15);
+        assert_eq!(card.depth.l4_source_and_preservation, 0);
+        assert_eq!(
+            card.depth
+                .l4_matrix_extra_checks
+                .get("rust_m2_candidate_ceiling_per_profile_min"),
+            Some(&15)
+        );
+        let mut fewer = card.clone();
+        fewer
+            .depth
+            .l4_matrix_extra_checks
+            .remove("rust_m2_candidate_ceiling_per_profile_min");
+        assert!(!compare_scorecards(&fewer, &card).passed);
         assert_eq!(card.depth.l4_matrix_replayed_receipts, 1);
-        assert_eq!(card.depth.l4_matrix_extra_checks.get("rust_m2_total_leaf_conditional"), Some(&30));
+        assert_eq!(card.depth.l4_matrix_extra_checks.get("rust_m2_total_candidate_ceiling"), Some(&30));
         assert_eq!(card.depth.l4_matrix_extra_checks.get("rust_m2_x86_decoded_functions"), Some(&80));
         assert_eq!(card.progress.tier0_per_profile_min, Some(1));
         assert_eq!(card.progress.tier1_per_profile_min, Some(1));

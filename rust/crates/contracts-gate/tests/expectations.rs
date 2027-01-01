@@ -202,3 +202,45 @@ fn protocol_omissions_never_count_as_detected_source_mutations() {
     assert_eq!(checked.adequacy.source_proved, 0);
     assert!(!checked.gaps.is_empty());
 }
+
+#[test]
+fn response_omissions_must_match_the_declared_fairness() {
+    let (repo, mut inventory) = candidate();
+    let root = repo.path();
+    let e = &mut inventory.expectations[0];
+    e.evidence.push("response.json".into());
+    let Binding::Transition {
+        variables,
+        fairness,
+        ..
+    } = &mut e.binding
+    else {
+        unreachable!()
+    };
+    variables.insert("executor".into(), Sort::Bool);
+    variables.insert("unrelated".into(), Sort::Bool);
+    fairness.push("executor".into());
+    let mut model: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../examples/protocol/drain.json")).unwrap();
+    model["claims"][0]["services"] = json!(["executor"]);
+    fs::write(root.join("response.json"), model.to_string()).unwrap();
+    let profiles = [(
+        "debug".to_owned(),
+        serde_json::from_value(json!({})).unwrap(),
+    )]
+    .into();
+    let gap = |inv: &Inventory| {
+        fs::write(root.join(MANIFEST), serde_json::to_vec(inv).unwrap()).unwrap();
+        assess(root, &profiles, None, Stage::Prove)
+            .unwrap()
+            .gaps
+            .iter()
+            .any(|reason| reason.contains("lacks a checked response model"))
+    };
+    assert!(!gap(&inventory));
+    let Binding::Transition { fairness, .. } = &mut inventory.expectations[0].binding else {
+        unreachable!()
+    };
+    fairness[0] = "unrelated".into();
+    assert!(gap(&inventory));
+}

@@ -39,6 +39,32 @@ fn parse_inventory(data: &str) -> Result<Inventory, String> {
         {
             return Err(format!("incomplete or duplicate expectation {}", e.id));
         }
+        if let Binding::RustBoolean {
+            source,
+            qualified_name,
+            parameters,
+            targets,
+        } = &e.binding
+        {
+            if !source.ends_with(".rs")
+                || e.evidence.contains(source)
+                || qualified_name.trim().is_empty()
+                || parameters.len() > 10
+                || parameters
+                    .iter()
+                    .any(|s| s.trim().is_empty() || s == "result")
+                || parameters.iter().collect::<BTreeSet<_>>().len() != parameters.len()
+                || targets.len() != e.profiles.len()
+                || !e.profiles.iter().all(|p| {
+                    targets
+                        .get(p)
+                        .and_then(|id| id.strip_prefix("rustc:"))
+                        .is_some_and(contracts_schema::is_valid_sha256_hex)
+                })
+            {
+                return Err(format!("invalid Rust boolean binding {}", e.id));
+            }
+        }
         for list in [
             &e.profiles,
             &e.evidence,
@@ -233,6 +259,7 @@ impl ReviewBindings {
             add(file, "evidence")?;
         }
         match &e.binding {
+            Binding::RustBoolean { source, .. } => add(source, "source")?,
             Binding::Function {
                 source, sidecar, ..
             } => {
@@ -354,6 +381,7 @@ pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
 
 pub fn review_files(e: &Expectation) -> impl Iterator<Item = &String> {
     let bindings = match &e.binding {
+        Binding::RustBoolean { source, .. } => vec![source],
         Binding::Transition {
             implementation: Some(i),
             ..

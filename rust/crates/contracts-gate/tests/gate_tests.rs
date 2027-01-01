@@ -634,6 +634,22 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
         .iter()
         .any(|b| b.code == "progress-discharged-by-safety"));
 
+    // Even a syntactically valid local progress claim needs fresh replay.
+    let mut unsigned = make_full_6_profile_reports(&rev);
+    unsigned[0].functions[0].progress = Some(ProgressRecord {
+        outcome: ProofStatus::Proved,
+        discharged_by_safety: false,
+        premises: Vec::new(),
+    });
+    req_prog.profile_reports = Some(unsigned);
+    req_prog.clean_reference_bundle = None;
+    req_prog.incremental_bundle = None;
+    let report = evaluate_coverage_gate(&req_prog).unwrap();
+    assert!(report
+        .blockers
+        .iter()
+        .any(|b| b.code == "unconditional-progress-proved"));
+
     // Negative 10: Clean-vs-incremental replay bundle disagreement -> exit 1!
     // Build a Phase-1-consistent bundle directory whose first target has Unproved (and overall_verdict=Unproved)
     // so Phase 1 strict replay passes while Phase 2 catches clean-incremental-disagreement!

@@ -1,6 +1,8 @@
 //! The pinned driver emits one primary crate, with typed observations even for
 //! definitions it cannot lower. Retain those records regardless of translation.
 
+mod compiler_item;
+pub use compiler_item::CompilerItem;
 use super::lowering;
 use crate::{RustFrontendError as Error, SharedVerificationUnit, SourceLocation, SourceSpan};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -37,6 +39,8 @@ pub struct RawDriverExtraction {
     pub proc_macros: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_error_sources: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compiler_items: Vec<CompilerItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -623,6 +627,51 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
     Ok(())
 }
 
+/// A nested safety summary belongs to exactly one compiler definition.
+/// Never recover a missing edge by matching display paths.
+fn check_nested_bodies<'a>(f: &'a RawRustFunction, seen: &mut BTreeSet<&'a str>) -> Result<()> {
+    let bad = || {
+        Error::Driver(format!(
+            "invalid nested MIR identity in {}",
+            f.qualified_name
+        ))
+    };
+    let mut pending = vec![(f.def_hash.as_str(), &f.mir_safety)];
+    while let Some((owner, summary)) = pending.pop() {
+        for key in ["closures", "coroutine_bodies"] {
+            let Some(children) = summary.get(key) else {
+                continue;
+            };
+            for child in children.as_array().ok_or_else(bad)? {
+                let hash = child["def_hash"].as_str().ok_or_else(bad)?;
+                if !valid_hash(hash)
+                    || hash.split_once('-').map(|p| p.0) != owner.split_once('-').map(|p| p.0)
+                    || child["parent_hash"].as_str() != Some(owner)
+                    || !child["def_path"].as_str().is_some_and(valid_name)
+                    || !seen.insert(hash)
+                {
+                    return Err(bad());
+                }
+                span(&SourceSpan::deserialize(&child["source"])?)?;
+                if child["missing"] == true && child.get("mir_safety").is_none() {
+                    continue;
+                }
+                if child.get("missing").is_some()
+                    || !child["mir_safety"].is_object()
+                    || !matches!(
+                        child["stage"].as_str(),
+                        Some("mir_drops_elaborated_and_const_checked" | "optimized_mir")
+                    )
+                {
+                    return Err(bad());
+                }
+                pending.push((hash, &child["mir_safety"]));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse one ordinary (non-coverage) pinned compiler receipt. A definition
 /// remains in the inventory even if no shared IR can represent its behavior.
 pub fn parse_driver_output(
@@ -637,6 +686,22 @@ pub fn parse_driver_output(
     check_envelope(&extraction, expected_nonce, profile)?;
     let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
     let mut seen_hashes = BTreeSet::new();
+    for item in &extraction.compiler_items {
+        rust_definition_id(&extraction.crate_name, &item.def_hash, &item.qualified_name)?;
+        span(&item.source)?;
+        let first = extraction
+            .functions
+            .first()
+            .map_or(&extraction.compiler_items[0].def_hash, |f| &f.def_hash);
+        if first.split('-').next() != item.def_hash.split('-').next()
+            || !seen_hashes.insert(item.def_hash.as_str())
+        {
+            return Err(Error::Driver(format!(
+                "invalid or duplicate compiler item {}",
+                item.def_hash
+            )));
+        }
+    }
     let mut staged: Vec<(usize, String, Option<String>, Option<ContractMetadata>)> =
         Vec::with_capacity(extraction.functions.len());
     for (function_index, f) in extraction.functions.iter().enumerate() {
@@ -651,7 +716,8 @@ pub fn parse_driver_output(
         // distinct major versions of the same Cargo dependency (e.g. `num-bigint` 0.3
         // and 0.4) legitimately share a pretty-printed `def_path` while carrying
         // distinct `def_hash` identities.
-        if !seen_hashes.insert(&f.def_hash) {
+        check_nested_bodies(f, &mut seen_hashes)?;
+        if !seen_hashes.insert(f.def_hash.as_str()) {
             return Err(Error::Driver(format!(
                 "duplicate rustc definition {}",
                 f.qualified_name

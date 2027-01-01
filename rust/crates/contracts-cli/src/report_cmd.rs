@@ -91,7 +91,7 @@ fn parse_boundary_verdict(s: &str) -> BoundaryVerdict {
 }
 
 /// Normalize standalone native Rust `contracts-verification-report` and
-/// `rust-m2-executable-assurance-receipt` JSON artifacts directly into
+/// `rust-m2-artifact-accounting-receipt` JSON artifacts directly into
 /// `schema_version = 1` `ReportEnvelope` values for `contracts report --combine`
 /// without round-tripping through `serde_json::Value` or double-validating.
 /// All other inputs pass through untouched to fail-closed `ReportBatch` validation.
@@ -246,13 +246,14 @@ fn normalize_report_for_combine(mut val: Value) -> Result<CombineInput, String> 
                 payload,
             })))
         }
-        Some("rust-m2-executable-assurance-receipt") => {
+        Some("rust-m2-artifact-accounting-receipt") => {
             if val.get("schema_version").and_then(Value::as_u64) != Some(1) {
                 return Err(
-                    "rust-m2-executable-assurance-receipt requires schema_version=1".into(),
+                    "rust-m2-artifact-accounting-receipt requires schema_version=1".into(),
                 );
             }
             has_illegal_soundness_flags(&val)?;
+            crate::exec_cmd::validate_rust_accounting(&val)?;
             let mut prov = ReportProvenance::new("contracts-exec-rust");
             if let Some(profs) = val.get("profiles").and_then(Value::as_array) {
                 for p in profs {
@@ -274,7 +275,7 @@ fn normalize_report_for_combine(mut val: Value) -> Result<CombineInput, String> 
                 .map(str::to_owned);
             let passed = cert_verdict.as_deref() == Some("passed");
             let outcome = if passed {
-                BoundaryVerdict::Conditional
+                BoundaryVerdict::Unproved
             } else {
                 BoundaryVerdict::Violated
             };
@@ -285,7 +286,7 @@ fn normalize_report_for_combine(mut val: Value) -> Result<CombineInput, String> 
                 "total_rlib_members": obj.remove("total_rlib_members").unwrap_or_else(|| json!(0)),
                 "total_lsda_tables": obj.remove("total_lsda_tables").unwrap_or_else(|| json!(0)),
                 "total_x86_decoded_functions": obj.remove("total_x86_decoded_functions").unwrap_or_else(|| json!(0)),
-                "total_leaf_conditional": obj.remove("total_leaf_conditional").unwrap_or_else(|| json!(0)),
+                "total_candidate_ceiling": obj.remove("total_candidate_ceiling").unwrap_or_else(|| json!(0)),
                 "total_unproved_341": obj.remove("total_unproved_341").unwrap_or_else(|| json!(0)),
                 "antt_verdict": cert_verdict,
             });
@@ -301,6 +302,8 @@ fn normalize_report_for_combine(mut val: Value) -> Result<CombineInput, String> 
                     premises: Vec::new(),
                 },
                 completed: true,
+                // Success refers to the accounting run. The executable
+                // outcome above stays unproved even with a valid receipt.
                 succeeded: passed,
                 payload,
             })))

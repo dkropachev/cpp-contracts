@@ -1465,26 +1465,26 @@ pub fn run<W1: Write, W2: Write>(
                         return ExitCode::ToolOrIntegrityError;
                     }
                     let human = format!(
-                        "contracts exec rust `{}` -> profiles={}, rlibs={}, llvm_ir_files={}, x86_decoded={}, lsda_tables={}, leaf_conditional={}, unproved_341={}, antt={}, sha256={}\n",
+                        "contracts exec rust `{}` -> profiles={}, rlibs={}, llvm_ir_files={}, x86_decoded={}, lsda_tables={}, candidate_ceiling={}, unproved_341={}, antt={}, sha256={}\n",
                         receipt.package,
                         receipt.profiles.len(),
                         receipt.total_rlib_members,
                         receipt.total_llvm_ir_files,
                         receipt.total_x86_decoded_functions,
                         receipt.total_lsda_tables,
-                        receipt.total_leaf_conditional,
+                        receipt.total_candidate_ceiling,
                         receipt.total_unproved_341,
                         receipt.antt_receipt.is_some(),
                         receipt.receipt_sha256
                     );
                     let md = format!(
-                        "# Rust M2 Executable Assurance `{}`\n\n- **Profiles:** `{}`\n- **LLVM IR files:** `{}`\n- **x86-64 decoded functions:** `{}`\n- **LSDA unwind tables observed:** `{}`\n- **Eligible leaves (`executable=conditional`):** `{}`\n- **Open `#341` (`executable=unproved`):** `{}`\n- **Dual-kernel AnTT certificate:** `{}`\n- **Receipt SHA-256:** `{}`\n",
+                        "# Rust M2 Artifact Accounting `{}`\n\n- **Profiles:** `{}`\n- **LLVM IR files:** `{}`\n- **x86-64 decoded functions:** `{}`\n- **LSDA unwind tables observed:** `{}`\n- **Candidate ceiling (artifact counts only):** `{}`\n- **Open `#341` (`executable=unproved`):** `{}`\n- **Dual-kernel AnTT certificate:** `{}`\n- **Receipt SHA-256:** `{}`\n",
                         receipt.package,
                         receipt.profiles.len(),
                         receipt.total_llvm_ir_files,
                         receipt.total_x86_decoded_functions,
                         receipt.total_lsda_tables,
-                        receipt.total_leaf_conditional,
+                        receipt.total_candidate_ceiling,
                         receipt.total_unproved_341,
                         receipt.antt_receipt.is_some(),
                         receipt.receipt_sha256
@@ -1607,7 +1607,7 @@ struct RustM2ProfileEvidence {
     machine_checksum_sha256: String,
     lsda_tables_observed: usize,
     events_captured: bool,
-    executable_conditional: usize,
+    candidate_ceiling: usize,
     executable_unproved_341: usize,
 }
 
@@ -1636,16 +1636,25 @@ struct RustM2ExecutableReceipt {
     total_llvm_ir_files: usize,
     total_x86_decoded_functions: usize,
     total_lsda_tables: usize,
-    total_leaf_conditional: usize,
+    total_candidate_ceiling: usize,
     total_unproved_341: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     antt_receipt: Option<contracts_antt::AnTTReceipt>,
     receipt_sha256: String,
 }
 
+pub(crate) fn validate_rust_accounting(value: &serde_json::Value) -> Result<(), String> {
+    let receipt: RustM2ExecutableReceipt =
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    validate_rust_m2_receipt(&receipt)
+}
+
 fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), String> {
     use contracts_schema::canonical_json_sha256;
 
+    if receipt.kind != "rust-m2-artifact-accounting-receipt" || receipt.schema_version != 1 {
+        return Err("invalid Rust artifact accounting schema".into());
+    }
     if receipt.progress_discharged_by_safety {
         return Err("progress_discharged_by_safety must strictly be false".to_string());
     }
@@ -1656,14 +1665,21 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     let mut sum_llvm = 0usize;
     let mut sum_x86 = 0usize;
     let mut sum_lsda = 0usize;
-    let mut sum_cond = 0usize;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut sum_candidates = 0usize;
     let mut sum_unproved = 0usize;
     for p in &receipt.profiles {
+        if p.profile.is_empty() || !seen.insert(&p.profile) {
+            return Err("invalid or duplicate Rust artifact profile".into());
+        }
         let eligible_total = p.total_eligible();
-        if p.executable_conditional > eligible_total {
+        if eligible_total > p.total_mir_functions
+            || p.candidate_ceiling
+                != eligible_total.min(p.x86_decoded_functions.max(p.llvm_defined_functions))
+        {
             return Err(format!(
-                "profile `{}` promoted {} > {} eligible M2 targets (#341 violation)",
-                p.profile, p.executable_conditional, eligible_total
+                "invalid artifact candidate count for {}",
+                p.profile
             ));
         }
         if p.eligible_acyclic_unwind_leaves > 0 && p.lsda_tables_observed == 0 {
@@ -1678,14 +1694,10 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
                 p.profile, p.eligible_coroutine_frames
             ));
         }
-        if p.executable_conditional.saturating_add(p.executable_unproved_341) != p.total_mir_functions
-        {
+        if p.executable_unproved_341 != p.total_mir_functions {
             return Err(format!(
-                "profile `{}` #341 accounting mismatch: {} + {} != {}",
-                p.profile,
-                p.executable_conditional,
-                p.executable_unproved_341,
-                p.total_mir_functions
+                "aggregate counts cannot establish executable preservation in {}",
+                p.profile
             ));
         }
         if p.x86_decoded_functions > 0 && p.machine_checksum_sha256.is_empty() {
@@ -1698,20 +1710,32 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
         sum_llvm += p.llvm_ir_files;
         sum_x86 += p.x86_decoded_functions;
         sum_lsda += p.lsda_tables_observed;
-        sum_cond += p.executable_conditional;
-        sum_unproved += p.executable_unproved_341;
+        sum_candidates = sum_candidates
+            .checked_add(p.candidate_ceiling)
+            .ok_or("candidate count overflow")?;
+        sum_unproved = sum_unproved
+            .checked_add(p.executable_unproved_341)
+            .ok_or("MIR count overflow")?;
     }
     if sum_rlib != receipt.total_rlib_members
         || sum_llvm != receipt.total_llvm_ir_files
         || sum_x86 != receipt.total_x86_decoded_functions
         || sum_lsda != receipt.total_lsda_tables
-        || sum_cond != receipt.total_leaf_conditional
+        || sum_candidates != receipt.total_candidate_ceiling
         || sum_unproved != receipt.total_unproved_341
     {
         return Err("M2 receipt aggregate totals disagree with per-profile evidence".to_string());
     }
     if let Some(ref ar) = receipt.antt_receipt {
         ar.verify_integrity().map_err(|e| format!("AnTT receipt integrity failed: {e}"))?;
+        let source = rust_accounting_source(&receipt.profiles);
+        let digest = contracts_schema::sha256_bytes(source.as_bytes());
+        if ar.project_name != "rust_m2_cert"
+            || ar.dual_kernel.shown_theorems != [RUST_ACCOUNTING_THEOREM]
+            || ar.input_digests.get("src/Lib.antt") != Some(&digest)
+        {
+            return Err("AnTT certificate does not match the Rust artifact counts".into());
+        }
         if ar.verdict != contracts_antt::DualKernelVerdict::Passed {
             return Err("M2 AnTT dual-kernel certificate did not pass".to_string());
         }
@@ -1731,18 +1755,17 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     Ok(())
 }
 
-fn replay_rust_m2_antt_certificate(
-    toolchain: &contracts_antt::AnTTToolchain,
-    profiles: &[RustM2ProfileEvidence],
-) -> Result<contracts_antt::AnTTReceipt, String> {
-    let mut conjuncts = vec!["(eqb 0 0)".to_string()];
+const RUST_ACCOUNTING_THEOREM: &str = "rust_m2_cert.rust_m2_executable_accounting_ok";
+
+fn rust_accounting_source(profiles: &[RustM2ProfileEvidence]) -> String {
+    let mut conjuncts = Vec::new();
     let profile_count = profiles.len();
     conjuncts.push(format!("(leb 1 {profile_count})"));
     for p in profiles {
         let eligible_total = p.total_eligible();
         conjuncts.push(format!(
             "(leb {} {})",
-            p.executable_conditional, eligible_total
+            p.candidate_ceiling, eligible_total
         ));
         conjuncts.push(format!(
             "(eqb ({} + {} + {} + {}) {})",
@@ -1753,8 +1776,8 @@ fn replay_rust_m2_antt_certificate(
             eligible_total
         ));
         conjuncts.push(format!(
-            "(eqb ({} + {}) {})",
-            p.executable_conditional, p.executable_unproved_341, p.total_mir_functions
+            "(eqb {} {})",
+            p.executable_unproved_341, p.total_mir_functions
         ));
         conjuncts.push(format!(
             "(leb {} {})",
@@ -1765,7 +1788,7 @@ fn replay_rust_m2_antt_certificate(
         }
     }
     let expr = conjuncts.join(" && ");
-    let lib_source = format!(
+    format!(
         concat!(
             "from Prim.Native.Nat use ℕ, ◌+◌\n",
             "from native.Bool use eqb, leb\n",
@@ -1775,11 +1798,16 @@ fn replay_rust_m2_antt_certificate(
             "rust_m2_executable_accounting_ok = refl\n",
         ),
         expr = expr
-    );
+    )
+}
 
+fn replay_rust_m2_antt_certificate(
+    toolchain: &contracts_antt::AnTTToolchain,
+    profiles: &[RustM2ProfileEvidence],
+) -> Result<contracts_antt::AnTTReceipt, String> {
     let mut project = contracts_antt::AnTTProjectInput::new("rust_m2_cert");
-    project.add_file("src/Lib.antt", lib_source);
-    project.show_theorem("rust_m2_cert.rust_m2_executable_accounting_ok");
+    project.add_file("src/Lib.antt", rust_accounting_source(profiles));
+    project.show_theorem(RUST_ACCOUNTING_THEOREM);
 
     let runner = contracts_antt::AnTTRunner::new(toolchain.clone());
     let receipt = runner
@@ -1941,7 +1969,7 @@ fn run_rust_m2_pipeline(
     let mut total_llvm_ir_files = 0usize;
     let mut total_x86_decoded = 0usize;
     let mut total_lsda_tables = 0usize;
-    let mut total_leaf_cond = 0usize;
+    let mut total_candidate_ceiling = 0usize;
     let mut total_unproved_341 = 0usize;
 
     for prof_label in profiles {
@@ -2157,15 +2185,17 @@ fn run_rust_m2_pipeline(
             .saturating_add(eligible_bounded_loops)
             .saturating_add(eligible_coroutine_frames);
 
-        let executable_conditional =
+        let candidate_ceiling =
             eligible_total.min(x86_decoded_functions.max(llvm_defined_functions));
-        let executable_unproved_341 = total_mir_functions.saturating_sub(executable_conditional);
+        // A count bound supplies neither a function correspondence nor a
+        // translation proof. Keep every executable obligation open.
+        let executable_unproved_341 = total_mir_functions;
 
         total_rlib_members += rlib_object_members;
         total_llvm_ir_files += ll_files.len();
         total_x86_decoded += x86_decoded_functions;
         total_lsda_tables += lsda_tables_observed;
-        total_leaf_cond += executable_conditional;
+        total_candidate_ceiling += candidate_ceiling;
         total_unproved_341 += executable_unproved_341;
 
         prof_evidence.push(RustM2ProfileEvidence {
@@ -2187,7 +2217,7 @@ fn run_rust_m2_pipeline(
             machine_checksum_sha256,
             lsda_tables_observed,
             events_captured,
-            executable_conditional,
+            candidate_ceiling,
             executable_unproved_341,
         });
     }
@@ -2199,7 +2229,7 @@ fn run_rust_m2_pipeline(
 
     let mut receipt = RustM2ExecutableReceipt {
         schema_version: 1,
-        kind: "rust-m2-executable-assurance-receipt".to_string(),
+        kind: "rust-m2-artifact-accounting-receipt".to_string(),
         package: package.to_string(),
         features: features.to_vec(),
         no_default_features,
@@ -2212,7 +2242,7 @@ fn run_rust_m2_pipeline(
         total_llvm_ir_files,
         total_x86_decoded_functions: total_x86_decoded,
         total_lsda_tables,
-        total_leaf_conditional: total_leaf_cond,
+        total_candidate_ceiling,
         total_unproved_341,
         antt_receipt,
         receipt_sha256: String::new(),
@@ -2325,12 +2355,12 @@ bad: .byte 6
             machine_checksum_sha256: sha256_bytes(b"fn_a:123;"),
             lsda_tables_observed: 3,
             events_captured: true,
-            executable_conditional: 80,
-            executable_unproved_341: 20,
+            candidate_ceiling: 80,
+            executable_unproved_341: 100,
         };
         let mut r = RustM2ExecutableReceipt {
             schema_version: 1,
-            kind: "rust-m2-executable-assurance-receipt".to_string(),
+            kind: "rust-m2-artifact-accounting-receipt".to_string(),
             package: "demo".to_string(),
             features: Vec::new(),
             no_default_features: false,
@@ -2343,8 +2373,8 @@ bad: .byte 6
             total_llvm_ir_files: 4,
             total_x86_decoded_functions: 90,
             total_lsda_tables: 3,
-            total_leaf_conditional: 80,
-            total_unproved_341: 20,
+            total_candidate_ceiling: 80,
+            total_unproved_341: 100,
             antt_receipt: None,
             receipt_sha256: String::new(),
         };
@@ -2369,15 +2399,23 @@ bad: .byte 6
         bad_prog.receipt_sha256 = canonical_json_sha256(&bad_prog).unwrap();
         assert!(validate_rust_m2_receipt(&bad_prog).is_err());
 
-        // Mutant 3: #341 over-promotion (executable_conditional > eligible_acyclic_leaves) -> killed
+        // Mutant 3: #341 over-promotion (candidate_ceiling > eligible_acyclic_leaves) -> killed
         let mut over_promoted = valid.clone();
-        over_promoted.profiles[0].executable_conditional = 95;
+        over_promoted.profiles[0].candidate_ceiling = 95;
         over_promoted.profiles[0].executable_unproved_341 = 5;
-        over_promoted.total_leaf_conditional = 95;
+        over_promoted.total_candidate_ceiling = 95;
         over_promoted.total_unproved_341 = 5;
         over_promoted.receipt_sha256 = String::new();
         over_promoted.receipt_sha256 = canonical_json_sha256(&over_promoted).unwrap();
         assert!(validate_rust_m2_receipt(&over_promoted).is_err());
+
+        // Even a self-consistent accounting sum cannot promote a candidate.
+        let mut invented = valid.clone();
+        invented.profiles[0].executable_unproved_341 = 20;
+        invented.total_unproved_341 = 20;
+        invented.receipt_sha256.clear();
+        invented.receipt_sha256 = canonical_json_sha256(&invented).unwrap();
+        assert!(validate_rust_m2_receipt(&invented).is_err());
 
         // Mutant 4: x86 machine-code byte mutation changes rattle_checksum
         let c1 = rattle_checksum(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);

@@ -176,6 +176,9 @@ pub enum Commands {
     Expectations {
         #[arg(value_enum)]
         stage: ExpectationStage,
+        /// Rebuild the exact rustc library units from this workspace inventory
+        #[arg(long)]
+        rust_coverage: Option<PathBuf>,
         /// Require the inventory to cover every configured profile
         #[arg(long)]
         all_profiles: bool,
@@ -740,6 +743,12 @@ pub struct VerifyArgs {
     #[arg(long, requires = "manifest_path", conflicts_with = "spec")]
     pub cargo_check: bool,
 
+    /// Rebuild the libraries in a workspace coverage inventory together and verify each compiler unit.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["cargo_check", "spec", "package", "target",
+        "bins", "examples", "benches", "all_targets", "feature_plan", "verify_dep", "shard", "features",
+        "no_default_features", "target_dir", "cache_dir", "budget_report", "cfg"])]
+    pub library_inventory: Option<PathBuf>,
+
     /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,
@@ -1040,6 +1049,10 @@ pub struct GateArgs {
     #[arg(long)]
     pub rust_coverage: Option<PathBuf>,
 
+    /// Rebuild the inventory's libraries and write fresh proof receipts in a new directory
+    #[arg(long, requires = "rust_coverage", conflicts_with_all = ["profile_reports", "boundary_report", "incremental", "clean_reference"])]
+    pub rust_library_proofs: Option<PathBuf>,
+
     /// Skip on-disk source path existence verification on boundary registry
     #[arg(long)]
     pub no_path_check: bool,
@@ -1332,7 +1345,7 @@ pub enum ExecCommand {
         #[arg(long)]
         antt_root: Option<PathBuf>,
     },
-    /// Run generic Rust M2 executable assurance across dev and release (#505 C-4)
+    /// Check Rust M2 artifact accounting across dev and release (#505 C-4)
     Rust {
         /// Cargo manifest path (`Cargo.toml`)
         #[arg(long)]

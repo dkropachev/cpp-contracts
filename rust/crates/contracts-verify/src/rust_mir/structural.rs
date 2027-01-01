@@ -258,6 +258,7 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: receipt_opt,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -450,6 +451,7 @@ pub(super) fn violated_verdict<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -1299,6 +1301,7 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: receipt_opt,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -1307,7 +1310,7 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
     })
 }
 
-fn verify_effects_exits<E: AnTTExecutor>(
+pub(super) fn verify_effects_exits<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
     meta: &ContractMetadata,
@@ -1713,8 +1716,8 @@ fn verify_effects_exits<E: AnTTExecutor>(
 
     // C-3 (#504): Attach three-tier liveness & progress record (strictly discharged_by_safety == false)
     let has_unproved_callees = !callees.is_empty() || !normal_drops.is_empty();
-    let (progress, prog_theorems) =
-        crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+    let (progress, progress_receipt) =
+        crate::rust_mir::progress::check_rust_function_progress(
             raw,
             meta,
             verdict.proof_status,
@@ -1722,9 +1725,16 @@ fn verify_effects_exits<E: AnTTExecutor>(
             batch.engine,
         )?;
     verdict.progress = progress;
-    for thm in prog_theorems {
-        if !verdict.theorem_names.contains(&thm) {
-            verdict.theorem_names.push(thm);
+    if let Some(receipt) = progress_receipt {
+        verdict
+            .theorem_names
+            .extend(receipt.dual_kernel.shown_theorems.iter().cloned());
+        verdict.conjunct_receipts.push(receipt);
+    }
+
+    if !allow_unwind_panics && super::source::nested::has_children(raw) {
+        if let Some(proofs) = batch.nested {
+            proofs.lock().unwrap().record(raw, &verdict)?;
         }
     }
 
@@ -1744,38 +1754,44 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
     try_verify_in_batch(raw, target_id, meta, &MirBatch::new(engine))
 }
 
-fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
+/// A relation on normal returns cannot exclude a panic on another path.
+pub(super) fn check_return_exits<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    meta: &ContractMetadata,
+    batch: &MirBatch<'_, E>,
+    postcondition: TargetVerdict,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    if !matches!(
+        postcondition.proof_status,
+        ProofStatus::Proved | ProofStatus::Conditional
+    ) {
+        return Ok(Some(postcondition));
+    }
+    let Some(exits) = verify_effects_exits(raw, &postcondition.target_id, meta, false, batch)?
+    else {
+        return Ok(None);
+    };
+    Ok(merge_conjunctive_verdicts(vec![postcondition, exits]))
+}
+
+pub(super) fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
+    // A single missing or failed conjunct defeats the proof. Preserve
+    // the failing verdict and its diagnostic, including unsupported inputs.
+    let status = crate::classify::aggregate_proof_status(&verdicts);
+    if !status.is_discharged() {
+        return verdicts.into_iter().find(|v| v.proof_status == status);
+    }
+    if verdicts
+        .iter()
+        .any(|v| v.proof_status.is_declaration_discharged() || v.antt_receipt.is_none())
+    {
+        return None;
+    }
     let mut iter = verdicts.into_iter();
     let mut combined = iter.next()?;
-    let mut violation_diags: Vec<String> = Vec::new();
-    let mut ok_diags: Vec<String> = Vec::new();
-    let mut saw_tool_error = combined.proof_status == ProofStatus::ToolError;
-    let mut saw_violated = combined.proof_status == ProofStatus::Violated;
-    let mut saw_conditional = combined.proof_status == ProofStatus::Conditional;
-
-    if let Some(d) = combined.diagnostic.take() {
-        if matches!(combined.proof_status, ProofStatus::Violated | ProofStatus::ToolError) {
-            violation_diags.push(d);
-        } else {
-            ok_diags.push(d);
-        }
-    }
-
+    let mut ok_diags: Vec<_> = combined.diagnostic.take().into_iter().collect();
     for next in iter {
-        if next.proof_status == ProofStatus::ToolError {
-            saw_tool_error = true;
-        } else if next.proof_status == ProofStatus::Violated {
-            saw_violated = true;
-        } else if next.proof_status == ProofStatus::Conditional {
-            saw_conditional = true;
-        }
-        if let Some(d) = next.diagnostic {
-            if matches!(next.proof_status, ProofStatus::Violated | ProofStatus::ToolError) {
-                violation_diags.push(d);
-            } else {
-                ok_diags.push(d);
-            }
-        }
+        ok_diags.extend(next.diagnostic);
         for thm in next.theorem_names {
             if !combined.theorem_names.contains(&thm) {
                 combined.theorem_names.push(thm);
@@ -1790,9 +1806,8 @@ fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerd
                 combined.active_boundaries.push(b);
             }
         }
-        if combined.antt_receipt.is_none() && next.antt_receipt.is_some() {
-            combined.antt_receipt = next.antt_receipt;
-        }
+        combined.conjunct_receipts.extend(next.antt_receipt);
+        combined.conjunct_receipts.extend(next.conjunct_receipts);
         if combined.progress.outcome == ProofStatus::Unproved
             && next.progress.outcome != ProofStatus::Unproved
         {
@@ -1800,23 +1815,12 @@ fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerd
         }
     }
 
-    if saw_tool_error {
-        combined.proof_status = ProofStatus::ToolError;
-        combined.theorem_names.clear();
-        combined.antt_receipt = None;
-        combined.diagnostic = Some(violation_diags.join("; "));
-    } else if saw_violated {
-        combined.proof_status = ProofStatus::Violated;
-        combined.theorem_names.clear();
-        combined.antt_receipt = None;
-        combined.diagnostic = Some(violation_diags.join("; "));
-    } else {
-        if saw_conditional || !combined.active_boundaries.is_empty() {
-            combined.proof_status = ProofStatus::Conditional;
-        }
-        if !ok_diags.is_empty() {
-            combined.diagnostic = Some(ok_diags.join("; "));
-        }
+    combined.proof_status = status;
+    if !combined.active_boundaries.is_empty() {
+        combined.proof_status = ProofStatus::Conditional;
+    }
+    if !ok_diags.is_empty() {
+        combined.diagnostic = Some(ok_diags.join("; "));
     }
     Some(combined)
 }
@@ -1850,7 +1854,7 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     // B-1 (#499): Dispatch functional builder/getter field-equality postconditions
     // (`result.field == x` / `result == self.field`) on structs with opaque sibling fields
     // through unified `contracts_verify::stateful::try_verify_builder_field_postcondition`
-    // (`Loans.antt::frame`).
+    // (`Loans.antt::store`).
     if meta.exits.is_none()
         && meta.modifies.is_empty()
         && meta.ordering.is_none()
@@ -1861,7 +1865,7 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         if let Some(verdict) =
             crate::stateful::try_verify_builder_field_postcondition(raw, target_id, meta, batch.engine)?
         {
-            return Ok(Some(verdict));
+            return check_return_exits(raw, meta, batch, verdict);
         }
     }
     if !is_structural_safety_contract(meta) {
@@ -1903,8 +1907,8 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         if v.progress.outcome == ProofStatus::Unproved
             && matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
         {
-            let (progress, prog_theorems) =
-                crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+            let (progress, progress_receipt) =
+                crate::rust_mir::progress::check_rust_function_progress(
                     raw,
                     meta,
                     v.proof_status,
@@ -1912,10 +1916,10 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                     batch.engine,
                 )?;
             v.progress = progress;
-            for thm in prog_theorems {
-                if !v.theorem_names.contains(&thm) {
-                    v.theorem_names.push(thm);
-                }
+            if let Some(receipt) = progress_receipt {
+                v.theorem_names
+                    .extend(receipt.dual_kernel.shown_theorems.iter().cloned());
+                v.conjunct_receipts.push(receipt);
             }
         }
         return Ok(Some(v));
@@ -2160,6 +2164,22 @@ mod tests {
             .expect("should verify");
         assert_eq!(v_pure.domain, VerificationDomain::Exits);
         assert_eq!(v_pure.proof_status, ProofStatus::Proved);
+
+        // An incomplete check defeats a conjunction in either order.
+        for status in [ProofStatus::Unproved, ProofStatus::Unsupported] {
+            let mut incomplete = v_pure.clone();
+            incomplete.proof_status = status;
+            incomplete.antt_receipt = None;
+            incomplete.theorem_names.clear();
+            for checks in [
+                vec![v_pure.clone(), incomplete.clone()],
+                vec![incomplete.clone(), v_pure.clone()],
+            ] {
+                let merged = merge_conjunctive_verdicts(checks).unwrap();
+                assert_eq!(merged.proof_status, status);
+                assert!(merged.antt_receipt.is_none());
+            }
+        }
 
         // 2. Delegates to external callee -> honestly capped at Conditional (#219)
         let mut delegated = dummy_fn();

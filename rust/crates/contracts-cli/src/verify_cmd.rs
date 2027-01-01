@@ -1,6 +1,8 @@
 //! `contracts verify` — run dual-kernel AnTT verification across source
 //! verification domains (`verification`, `lifetime`, `asynchronous`, `preservation`).
 
+pub(crate) mod library_inventory;
+
 use contracts_antt::{embedded_manifest_sha256, AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
 use contracts_frontend_rust::{
@@ -287,6 +289,14 @@ pub fn build_delegated_verify_args(
     if let Some(ref driver_bin) = args.driver_bin {
         sub.push("--driver-bin".to_string());
         sub.push(map_path_to_container(driver_bin, repo_root, "--driver-bin")?);
+    }
+    if let Some(path) = &args.library_inventory {
+        sub.push("--library-inventory".into());
+        sub.push(map_path_to_container(
+            path,
+            repo_root,
+            "--library-inventory",
+        )?);
     }
     if args.cargo_check {
         sub.push("--cargo-check".to_string());
@@ -751,7 +761,8 @@ fn verify_rust_manifest(
         .and_then(|c| c.features.as_ref())
         .map(|f| f.target_kinds.as_slice())
         .unwrap_or(&[]);
-    let want_pm = args.include_proc_macros
+    let want_pm = args.library_inventory.is_some()
+        || args.include_proc_macros
         || args.all_targets
         || cfg_kinds.iter().any(|k| k == "proc-macro");
     let want_bins = args.bins || args.all_targets || cfg_kinds.iter().any(|k| k == "bin");
@@ -780,6 +791,39 @@ fn verify_rust_manifest(
         .map_err(|e| format!("pinned Rust nightly `{PINNED_NIGHTLY}` unavailable: {e}"))?;
     let driver_env = verify_driver_toolchain_match(&pinned, &tc_info)
         .map_err(|e| format!("rustc driver toolchain mismatch: {e}"))?;
+
+    if let Some(path) = &args.library_inventory {
+        let libs = targets
+            .iter()
+            .filter(|(_, kind, _)| matches!(kind, RustTargetKind::Lib))
+            .map(|(pkg, _, _)| pkg.as_str())
+            .collect();
+        let config = loaded_cfg.and_then(|c| c.profiles.get(&args.profile));
+        let cargo = config
+            .and_then(|p| p.cargo_profile.as_deref().or(p.mode.as_deref()))
+            .unwrap_or_else(|| args.profile.strip_prefix("rust-").unwrap_or(&args.profile));
+        let flags = config
+            .map(|p| contracts_frontend_rust::encode_cargo_rustflags(&p.cfgs, &p.rustflags))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let units = library_inventory::extract(
+            &library_inventory::read_inventory(path)?,
+            &manifest_path,
+            cargo,
+            libs,
+            &pinned,
+            driver_env,
+            flags,
+        )?;
+        return contracts_verify::rust_mir::source::LibraryReplay::run(
+            &units,
+            engine,
+            &args.profile,
+        )
+        .map(|r| r.into_receipt())
+        .map_err(|e| e.to_string());
+    }
 
     // C-1 (#502): Build the `(profile_label, cargo_profile, features, no_default_features)` matrix
     // and track any `#339` excluded/omitted unstable features from `contracts.toml`.
@@ -1014,24 +1058,7 @@ fn verify_rust_manifest(
         }
 
         if cell_extractions.len() > 1 && args.target.is_none() {
-            let refs: Vec<&_> = cell_extractions.iter().collect();
-            contracts_verify::rust_mir::closure::propagate_unwind_exits(
-                &mut cell_verdicts,
-                &refs,
-                &cell_dep_qnames,
-            );
-            contracts_verify::rust_mir::closure::verify_call_site_preconditions(
-                &mut cell_verdicts,
-                &refs,
-            );
-            contracts_verify::rust_mir::closure::verify_iterator_error_progress(
-                &mut cell_verdicts,
-                &refs,
-            );
-            contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
-                &mut cell_verdicts,
-                &refs,
-            );
+            check_workspace_edges(&cell_extractions, &mut cell_verdicts, &cell_dep_qnames);
         }
         all_verdicts.extend(cell_verdicts);
     }
@@ -1115,6 +1142,14 @@ fn verify_rust_manifest(
     };
     VerificationReceipt::build(suite_label, effective_profile, all_verdicts)
         .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
+}
+
+fn check_workspace_edges(
+    extractions: &[contracts_frontend_rust::RustExtractionReport],
+    verdicts: &mut [contracts_verify::TargetVerdict],
+    dependencies: &BTreeSet<String>,
+) {
+    contracts_verify::rust_mir::source::check_workspace_edges(extractions, verdicts, dependencies);
 }
 
 fn persist_output<T: serde::Serialize>(

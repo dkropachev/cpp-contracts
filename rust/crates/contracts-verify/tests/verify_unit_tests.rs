@@ -398,6 +398,7 @@ fn enforces_annotation_proof_separation_internal_axioms_and_async_progress_invar
             premises: vec![],
         },
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,

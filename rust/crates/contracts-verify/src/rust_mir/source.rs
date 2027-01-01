@@ -9,9 +9,13 @@
 //!   constructive `Scalar.antt` + Rattle `.rt` dual-traversal, real dual-kernel AnTT,
 //!   `#219` boundary enforcement, and `progress.discharged_by_safety == false`).
 
+pub(super) mod nested;
+pub use nested::NestedBody;
+
 use contracts_boundaries::BoundaryMatcher;
 use contracts_frontend_rust::{
-    ContractMetadata, RawRustFunction, RustDefinition, RustExtractionReport, Translation,
+    CompilerItem, ContractMetadata, RawRustFunction, RustDefinition, RustExtractionReport,
+    Translation,
 };
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +36,7 @@ use crate::model::{ActiveBoundary, DomainFamily, TargetVerdict, VerificationDoma
 pub(super) struct MirBatch<'a, E: AnTTExecutor> {
     pub(super) engine: &'a VerificationEngine<E>,
     matcher: OnceLock<BoundaryMatcher<'a>>,
+    pub(super) nested: Option<&'a Mutex<nested::NestedProofs>>,
 }
 
 impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
@@ -39,6 +44,7 @@ impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
         Self {
             engine,
             matcher: OnceLock::new(),
+            nested: None,
         }
     }
 
@@ -80,6 +86,8 @@ fn terminating_scalar_leaf(raw: &RawRustFunction) -> bool {
         && mir["block_count"].as_u64().is_some_and(|count| count > 0)
         && [
             "callees",
+            "call_sites",
+            "delegated_def_hashes",
             "callee_qualified_names",
             "verified_sysroot_callees",
             "verified_uninhabited_unwraps",
@@ -116,6 +124,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             active_boundaries: Vec::new(),
             progress,
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: 0,
@@ -135,19 +144,33 @@ fn verify_one_definition<E: AnTTExecutor>(
     match &def.translation {
         Translation::Unsupported { reason } => {
             if let Some(meta) = def.annotation.as_ref() {
-                if let Some(verdict) = crate::stateful::try_verify_stateful_rust_function(
+                // A scalar payload exposes result.tag and result.<variant>
+                // to the stateful parser. Handle pure discriminant predicates
+                // with the constructor analysis before that parser sees them.
+                let functional = || super::functional::try_verify_in_batch(raw, &def.id, meta, batch);
+                let stateful = || crate::stateful::try_verify_stateful_rust_function(
                     raw,
                     &def.id,
                     meta,
                     report.extraction.pointer_width,
                     batch.engine,
-                )? {
-                    validate_target_verdict(&verdict)?;
-                    return Ok(verdict);
-                }
-                if let Some(verdict) =
-                    super::functional::try_verify_in_batch(raw, &def.id, meta, batch)?
+                );
+                let specialized = if raw.result_variants.is_array()
+                    && raw.mutable_parameters.is_empty()
+                    && meta.modifies.is_empty()
+                    && meta.ordering.is_none()
                 {
+                    match functional()? {
+                        Some(v) => Some(v),
+                        None => stateful()?,
+                    }
+                } else {
+                    match stateful()? {
+                        Some(v) => Some(v),
+                        None => functional()?,
+                    }
+                };
+                if let Some(verdict) = specialized {
                     validate_target_verdict(&verdict)?;
                     return Ok(verdict);
                 }
@@ -171,6 +194,7 @@ fn verify_one_definition<E: AnTTExecutor>(
                 active_boundaries: Vec::new(),
                 progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -181,19 +205,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             Ok(verdict)
         }
         Translation::Shared { unit } => {
-            let mut shared = batch.engine.verify_shared_unit(unit, None)?;
-            if shared.progress.outcome == ProofStatus::Unproved
-                && shared.progress.premises.is_empty()
-                && shared.proof_status == ProofStatus::Proved
-                && shared.active_boundaries.is_empty()
-                && def
-                    .annotation
-                    .as_ref()
-                    .is_some_and(|a| a.progress.is_none() && a.decreases.is_none())
-                && terminating_scalar_leaf(raw)
-            {
-                shared.progress = build_progress_record(ProofStatus::Proved, Vec::new())?;
-            }
+            let shared = batch.engine.verify_shared_unit(unit, None)?;
             let theorem_names = shared.theorem_name.into_iter().collect();
             let verdict = TargetVerdict {
                 target_id: shared.target_id,
@@ -207,6 +219,7 @@ fn verify_one_definition<E: AnTTExecutor>(
                 active_boundaries: shared.active_boundaries,
                 progress: shared.progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: shared.antt_receipt,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -217,6 +230,45 @@ fn verify_one_definition<E: AnTTExecutor>(
             Ok(verdict)
         }
     }
+}
+
+// A passing specialized verdict alone is insufficient when an owner has
+// closures or coroutines. Complete the exit proof before caching the result.
+fn verify_one_fresh<E: AnTTExecutor>(
+    def: &RustDefinition,
+    report: &RustExtractionReport,
+    batch: &MirBatch<'_, E>,
+) -> Result<TargetVerdict, VerifyError> {
+    let mut verdict = verify_one_definition(def, report, batch)?;
+    if verdict.proof_status.is_discharged() {
+        let raw = &report.extraction.functions[def.function_index];
+        let unwind = def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
+        if let Some(proofs) = batch.nested {
+            // Specialized functional proofs need a separate structural
+            // check if their lowering did not already check the children.
+            if !unwind
+                && nested::has_children(raw)
+                && !proofs.lock().unwrap().certificates.contains_key(&def.id)
+            {
+                let meta = def
+                    .annotation
+                    .as_ref()
+                    .ok_or_else(|| VerifyError::RustMir("missing owner annotation".into()))?;
+                let exits =
+                    super::structural::verify_effects_exits(raw, &def.id, meta, false, batch)?
+                        .ok_or_else(|| VerifyError::RustMir("missing owner exits".into()))?;
+                if !matches!(
+                    exits.proof_status,
+                    ProofStatus::Proved | ProofStatus::Conditional
+                ) {
+                    return Ok(exits);
+                }
+                verdict =
+                    super::structural::merge_conjunctive_verdicts(vec![verdict, exits]).unwrap();
+            }
+        }
+    }
+    Ok(verdict)
 }
 
 fn verify_one_with_cache<E: AnTTExecutor>(
@@ -230,7 +282,7 @@ fn verify_one_with_cache<E: AnTTExecutor>(
         // Pending definitions always produce a fresh Unproved verdict. Invalid
         // indices still go through compute_key's checked error path.
         if def.annotation.is_none() && def.function_index < report.extraction.functions.len() {
-            let verdict = verify_one_definition(def, report, batch)?;
+            let verdict = verify_one_fresh(def, report, batch)?;
             store.record_miss();
             return Ok(verdict);
         }
@@ -240,12 +292,12 @@ fn verify_one_with_cache<E: AnTTExecutor>(
             store.record_hit();
             return Ok(cached);
         }
-        let verdict = verify_one_definition(def, report, batch)?;
+        let verdict = verify_one_fresh(def, report, batch)?;
         store.record_miss();
         store.store(&key, &verdict)?;
         return Ok(verdict);
     }
-    verify_one_definition(def, report, batch)
+    verify_one_fresh(def, report, batch)
 }
 
 /// Verify all compiler-extracted definitions in a `RustExtractionReport` through
@@ -278,7 +330,7 @@ pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<VerificationReceipt, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, false, None)?;
     VerificationReceipt::build(
         format!("rust-source:{}", report.extraction.crate_name),
         profile_label,
@@ -295,7 +347,7 @@ pub fn verify_rust_extraction_verdicts<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, false, None)?;
     // Fresh verdicts and cache hits have checked receipts. Local closure
     // changes classification and boundaries, leaving those receipts intact.
     for verdict in &verdicts {
@@ -316,7 +368,7 @@ pub fn verify_dep_extraction_verdicts<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache, true)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, true, None)?;
     // Each dependency verdict has already passed full validation. Closure
     // leaves its receipt intact, so recheck the post-closure fields only.
     for verdict in &verdicts {
@@ -386,6 +438,7 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
             active_boundaries: Vec::new(),
             progress,
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: 0,
@@ -440,6 +493,7 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
         active_boundaries: Vec::new(),
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -458,6 +512,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
     is_dep_crate: bool,
+    nested: Option<&Mutex<nested::NestedProofs>>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
     if report.units.len() != report.extraction.functions.len() {
         return Err(VerifyError::RustMir(format!(
@@ -515,7 +570,13 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     } else {
         Vec::new()
     };
-    let batch = MirBatch::new(engine);
+    let mut batch = MirBatch::new(engine);
+    // A standalone verify has the same obligations as a library replay.
+    // Only the latter publishes its nested certificates in the gate report.
+    let scratch = Mutex::new(nested::NestedProofs::default());
+    if !is_dep_crate {
+        batch.nested = Some(nested.unwrap_or(&scratch));
+    }
     let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
         if is_dep_crate {
             verify_one_dep_definition(def, report, &batch)
@@ -535,6 +596,22 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                         VerificationDomain::Exits,
                         &failures,
                     );
+                }
+                // Shared and stateful scalar lowering use the same live MIR.
+                // Recheck the graph after cache lookup and explicit exit checks.
+                if verdict.domain == VerificationDomain::Scalar
+                    && verdict.progress.outcome == ProofStatus::Unproved
+                    && verdict.progress.premises.is_empty()
+                    && verdict.proof_status == ProofStatus::Proved
+                    && verdict.active_boundaries.is_empty()
+                    && !unwind
+                    && def
+                        .annotation
+                        .as_ref()
+                        .is_some_and(|a| a.progress.is_none() && a.decreases.is_none())
+                    && terminating_scalar_leaf(raw)
+                {
+                    verdict.progress = build_progress_record(ProofStatus::Proved, Vec::new())?;
                 }
             }
             Ok(verdict)
@@ -625,6 +702,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                 active_boundaries: Vec::new(),
                 progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -639,7 +717,154 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         }
     }
 
+    // Check both fresh and cached MIR verdicts before sealing. A theorem
+    // label by itself carries no evidence of execution.
+    for v in &verdicts {
+        if matches!(
+            v.proof_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        ) {
+            for theorem in &v.theorem_names {
+                if !v
+                    .antt_receipt
+                    .iter()
+                    .chain(&v.conjunct_receipts)
+                    .any(|r| r.dual_kernel.shown_theorems.contains(theorem))
+                {
+                    return Err(VerifyError::IntegrityViolation(format!(
+                        "missing kernel evidence for {theorem} in {}",
+                        v.target_id
+                    )));
+                }
+            }
+        }
+    }
     Ok(verdicts)
+}
+
+/// Only a live verification can construct this value. It cannot be imported
+/// from a serialized report, even one with a valid content digest.
+#[derive(Debug, Clone)]
+pub struct LibraryReplay {
+    observations: std::collections::BTreeMap<String, CompilerItem>,
+    scalars: std::collections::BTreeMap<String, contracts_frontend_rust::SharedVerificationUnit>,
+    nested: nested::NestedProofs,
+    receipt: VerificationReceipt,
+    registry_sha256: String,
+}
+
+impl LibraryReplay {
+    pub fn run(
+        units: &[RustExtractionReport],
+        engine: &VerificationEngine<contracts_antt::AnTTRunner>,
+        profile: &str,
+    ) -> Result<Self, VerifyError> {
+        let mut verdicts = Vec::new();
+        let mut scalars = std::collections::BTreeMap::new();
+        let mut observations = std::collections::BTreeMap::new();
+        let nested = Mutex::new(nested::NestedProofs::default());
+        for unit in units {
+            for item in &unit.extraction.compiler_items {
+                if !item.observed() {
+                    continue;
+                }
+                let id = contracts_frontend_rust::rust_definition_id(
+                    &unit.extraction.crate_name,
+                    &item.def_hash,
+                    &item.qualified_name,
+                )
+                .map_err(|e| VerifyError::RustMir(e.to_string()))?;
+                if observations.insert(id, item.clone()).is_some() {
+                    return Err(VerifyError::RustMir(format!(
+                        "duplicate compiler item {}",
+                        item.def_hash
+                    )));
+                }
+            }
+            for def in &unit.units {
+                if let Translation::Shared { unit: scalar } = &def.translation {
+                    if matches!(
+                        scalar.return_type,
+                        contracts_frontend_rust::SharedType::Bool { .. }
+                    ) && scalar
+                        .parameters
+                        .iter()
+                        .all(|p| matches!(p.ty, contracts_frontend_rust::SharedType::Bool { .. }))
+                        && scalars
+                            .insert(def.id.clone(), scalar.as_ref().clone())
+                            .is_some()
+                    {
+                        return Err(VerifyError::RustMir(format!(
+                            "duplicate scalar target {}",
+                            def.id
+                        )));
+                    }
+                }
+            }
+            let results = verify_definitions(unit, engine, None, None, false, Some(&nested))?;
+            for result in &results {
+                validate_verdict_structure(result)?;
+            }
+            verdicts.extend(results);
+        }
+        check_workspace_edges(units, &mut verdicts, &Default::default());
+        let receipt = VerificationReceipt::build(
+            format!("rust-source:library-inventory:{}units", units.len()),
+            profile.to_owned(),
+            verdicts,
+        )?;
+        Ok(Self {
+            observations,
+            scalars,
+            nested: nested.into_inner().unwrap(),
+            receipt,
+            registry_sha256: engine.boundary_registry_sha256()?,
+        })
+    }
+
+    pub fn observations(&self) -> &std::collections::BTreeMap<String, CompilerItem> {
+        &self.observations
+    }
+
+    pub fn boolean_units(
+        &self,
+    ) -> &std::collections::BTreeMap<String, contracts_frontend_rust::SharedVerificationUnit> {
+        &self.scalars
+    }
+
+    pub fn nested_bodies(&self) -> &std::collections::BTreeMap<String, NestedBody> {
+        &self.nested.bodies
+    }
+
+    pub fn nested_certificates(
+        &self,
+    ) -> &std::collections::BTreeMap<String, contracts_antt::AnTTReceipt> {
+        &self.nested.certificates
+    }
+
+    pub fn receipt(&self) -> &VerificationReceipt {
+        &self.receipt
+    }
+
+    pub fn into_receipt(self) -> VerificationReceipt {
+        self.receipt
+    }
+
+    pub fn registry_sha256(&self) -> &str {
+        &self.registry_sha256
+    }
+}
+
+pub fn check_workspace_edges(
+    extractions: &[RustExtractionReport],
+    verdicts: &mut [TargetVerdict],
+    dependencies: &std::collections::BTreeSet<String>,
+) {
+    let refs: Vec<&_> = extractions.iter().collect();
+    super::closure::propagate_unwind_exits(verdicts, &refs, dependencies);
+    super::closure::verify_call_site_preconditions(verdicts, &refs);
+    super::closure::verify_iterator_error_progress(verdicts, &refs);
+    super::closure::apply_workspace_call_graph_closure(verdicts, &refs);
 }
 
 #[cfg(test)]
@@ -959,6 +1184,7 @@ mod tests {
             ],
             events: Value::Null,
             proc_macros: Vec::new(),
+            compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
 
@@ -1350,6 +1576,7 @@ mod tests {
                 )],
                 events: Value::Null,
                 proc_macros: Vec::new(),
+            compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
             };
             let raw_json = serde_json::to_string(&raw).unwrap();
@@ -1522,6 +1749,7 @@ mod tests {
             functions: vec![safe_raw, unsafe_raw],
             events: Value::Null,
             proc_macros: Vec::new(),
+            compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
         let raw_json = serde_json::to_string(&raw).unwrap();
@@ -1590,6 +1818,7 @@ mod tests {
             functions: vec![safe_raw],
             events: Value::Null,
             proc_macros: Vec::new(),
+            compiler_items: Vec::new(),
             missing_error_sources: vec![json!({
                 "type_path": "err_demo::WrapperError",
                 "source_file": "src/errors.rs",
@@ -1624,13 +1853,16 @@ mod tests {
         raw.mir_safety = json!({
             "block_count": 2, "has_normal_return": true, "has_unsafe_block": false,
             "is_acyclic": true, "normal_drops": [], "inline_asm_blocks": [],
-            "callees": [], "callee_qualified_names": [], "verified_sysroot_callees": [],
+            "callees": [], "call_sites": [], "delegated_def_hashes": [],
+            "callee_qualified_names": [], "verified_sysroot_callees": [],
             "verified_uninhabited_unwraps": [], "other_terminators": [],
             "closures": [], "coroutine_bodies": []
         });
         assert!(terminating_scalar_leaf(raw));
         for key in [
             "callees",
+            "call_sites",
+            "delegated_def_hashes",
             "verified_sysroot_callees",
             "normal_drops",
             "closures",

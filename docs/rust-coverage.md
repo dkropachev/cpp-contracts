@@ -401,3 +401,114 @@ on entry. Calls and drops must return or unwind for finite completion.
 Runtime wake delivery, scheduling, library internals, effects of detached
 work and observable panic freedom remain separate. Open records identify
 unsupported frame operations, loops and nonstructural shims.
+
+## Recheck library function bodies against the inventory
+
+With the default Cargo features and every library selected, repeat the
+joint locked build for each profile. Run these commands at the workspace
+root, using the pinned extractor for both jobs.
+
+```sh
+contracts inventory --driver "$CPP_CONTRACTS_DRIVER_BIN" \
+  --workspace-coverage build/coverage.json
+for profile in rust-dev rust-release; do
+  contracts --output "build/library-$profile.json" verify \
+    --manifest-path Cargo.toml --profile "$profile" \
+    --library-inventory build/coverage.json --check-error-sources --json
+done
+```
+
+A single Cargo invocation preserves feature unification across the libraries.
+Separate files retain host and target builds of a proc macro. The verifier
+checks the workspace input digests before and after extraction and matches
+the fresh compiler units, MIR body identities and contract digests to the
+inventory. It runs the source proofs and call graph checks on the newly
+extracted bodies. Any missing unit or function body fails the command.
+
+Joint extraction also records the compiler stage, span and definition hash
+for constant evaluation, safe immutable static initialization and constructors.
+The frontend checks the actual evaluation result or trivial constant value.
+For tuple constructors it compares the declared variant with the MIR aggregate
+and checks each input moves to its corresponding field. Unit constructors
+carry the compiler identity of the declaration that owns them. A failed
+evaluation or an unrecognized transfer remains unresolved. These records
+describe the selected compilation only.
+
+Keep the separate `verify --all-targets` run for binaries, examples and
+benchmarks. The library report covers functions and methods with MIR bodies.
+It grants no proof credit to other graph entries such as declarations,
+constant evaluation or generated coroutine bodies.
+
+## Replay library proofs inside the gate
+
+Run the gate in the same proof environment that produced the inventory.
+Set `CPP_CONTRACTS_DRIVER_BIN` to the pinned driver and choose a new output directory.
+
+```sh
+contracts gate --rust-coverage build/coverage.json \
+  --rust-library-proofs build/library-proofs --deny-unwind-in-public-api
+```
+
+This rebuilds every declared library profile, checks the error chains and
+runs the proof kernels without the project cache. Each profile produces a
+sealed JSON receipt in the new directory. The gate accepts a local termination
+proof only for its original profile and definition from this run. Imported
+reports cannot authorize that claim. A local proof at a catalogued boundary
+is conditional on the exact premises attached by the verifier. The raw
+receipt retains the local result. Unproved progress remains unproved.
+
+The command rejects combinations with supplied profile reports, boundary
+reports or replay bundles. It still checks all remaining inventory entries,
+policy restrictions and independent expectation approvals. Run the separate
+all-target verification for examples, benchmarks and binaries.
+
+Postconditions about state changes, constructor tags and builder fields
+describe particular return paths. The verifier also checks MIR exits on
+all paths, including errors in functions that have no closures. When several checks must pass together, the target stores the
+first kernel receipt in `antt_receipt` and the rest in `conjunct_receipts`.
+This includes temporal proofs of decreasing ranks and conditional progress.
+The verifier checks the receipts on read and requires kernel evidence for
+each theorem listed by a passing MIR verdict. Automatic termination from
+an acyclic call-free graph remains a separate compiler check. For scalar
+functions, including state updates, the verifier checks the freshly extracted
+graph after any cache lookup. A return-value theorem alone supplies no
+termination evidence. Calls, drops, cycles, suspension and incomplete graph
+evidence prevent this automatic leaf check from succeeding.
+
+The Rust builder check follows copies, moves and struct construction along
+a straight-line MIR path. Each return equality binds the local and field
+indices on both sides. Overlapping writes invalidate earlier transfers.
+The kernel checks each requested equality against the final assignments.
+A whole-value move of `self` refers to the receiver after the updates.
+It does not imply that other fields kept their entry values.
+
+For each profile, `rust_nested_bodies` records closures and compiler-generated
+coroutine bodies checked inside an annotated owner. Each entry carries the
+compiler definition and parent hashes, source location, MIR stage, summary
+digest and the digest of the recursive exit certificate. The proof directory
+stores these certificates by owner in `<profile>.exits.json`. The gate counts
+the owner once among annotated functions. It accounts for nested bodies
+separately and never copies the owner's progress result to them. A missing
+summary, a failed owner, or an unwind-only check leaves the nested body
+without this coverage.
+
+The gate records successful observations in `rust_compiler_items` by profile
+and compiler identity. These entries retain their source span, stage and
+evaluation or transfer evidence. They contribute no annotated functions,
+AnTT theorems or progress claims. For example, evaluating a generic associated
+constant may require a concrete instantiation. In that case the unexamined
+definition remains in the gate's pending set.
+
+Only a private `macro_rules!` definition with a compiler-owned HIR node,
+a nonempty token stream and a digest of the declaration is recorded as a
+macro declaration. Each generated item still needs its own evidence. The
+check says nothing about arbitrary downstream expansions.
+
+A required trait method or associated constant must have a bodyless HIR
+declaration with the corresponding compiler signature. The gate records
+the checked local implementation IDs and any required callback premises
+in `rust_interfaces`. A private slot requires a local implementation.
+For publicly reachable slots the callback registry must list the exact
+qualified item and require a caller contract. A broad pattern alone cannot
+supply that premise. A failing local implementation leaves the slot open.
+The gate does not infer safety or progress for downstream implementations.
