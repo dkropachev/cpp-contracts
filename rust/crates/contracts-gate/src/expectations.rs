@@ -719,7 +719,6 @@ pub(crate) fn assess_inputs(
                                     m.detected_mutations += checked.detected;
                                     outstanding |= mutate
                                         && (checked.skipped
-                                            || checked.required == 0
                                             || checked.detected != checked.required);
                                     skipped_sites |= checked.skipped;
                                     receipts.insert(profile.as_str(), checked.receipt);

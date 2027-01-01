@@ -1,5 +1,6 @@
 //! Exhaustive receiver traces, with separate verification conditions for
 //! each source step, contract, invariant, domain and behavioral observation.
+mod equivalence;
 use super::*;
 use contracts_frontend_cpp::transitions::{Edge, Flow, Predicate};
 use contracts_ir::BlockId;
@@ -563,6 +564,13 @@ fn discharge(fingerprint: &str, results: &[VcResult]) -> Result<Value, ScalarErr
 }
 
 impl Record {
+    fn original_flows(&self, i: &Implementation) -> Result<BTreeMap<String, Flow>, ScalarError> {
+        Ok(i.methods
+            .iter()
+            .map(|(op, m)| Ok((op.clone(), self.flow(m)?.clone())))
+            .collect::<Result<BTreeMap<_, _>, String>>()?)
+    }
+
     /// A proof is available only for a complete finite receiver with a
     /// shared state invariant. Progress is deliberately outside this check.
     pub fn receiver_proof(&self, e: &Expectation) -> Result<Value, ScalarError> {
@@ -576,11 +584,7 @@ impl Record {
         self.check_binding(i)?;
         self.check_profile(e)?;
         let machine = Machine::bind(self, e, i).map_err(ScalarError::Unsupported)?;
-        let flows = i
-            .methods
-            .iter()
-            .map(|(op, m)| Ok((op.clone(), self.flow(m)?.clone())))
-            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let flows = self.original_flows(i)?;
         let check = machine.check(&flows, false)?;
         let digest =
             canonical_json_sha256(&(e, &self.source_sha256, &self.inputs, &flows, &check.steps))
@@ -679,15 +683,20 @@ impl Record {
             ));
         }
         let receipt = discharge(&digest, &certified)?;
-        let outcome = if violations > 0 {
-            mutations::Outcome::Detected
+        let (outcome, comparison) = if violations > 0 {
+            (mutations::Outcome::Detected, Value::Null)
         } else {
-            mutations::Outcome::Survived
+            machine.compare(
+                &self.original_flows(i)?,
+                &flows,
+                &self.source_sha256,
+                &digest,
+            )?
         };
         Ok((
             outcome,
             json!({"cfg":digest,"initial":machine.initial,"steps":check.steps,"conditions":check.conditions,
-            "violation":check.violation,"kernel_conditions":certified,"kernel":receipt}),
+            "violation":check.violation,"comparison":comparison,"kernel_conditions":certified,"kernel":receipt}),
         ))
     }
 }

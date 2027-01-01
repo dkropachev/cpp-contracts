@@ -157,3 +157,16 @@ For conditional responses, a model control must challenge each declared
 fairness premise on the same response, retaining exactly the others. The
 baseline must pass and each omission must produce a model counterexample.
 These controls do not establish source-level progress.
+
+### Equivalent receiver edits
+
+If a checked edit satisfies the property, compare both executions from the
+common initial state. For every reachable state, run each enabled operation,
+including calls outside the trigger. Keep the temporary writes and outputs
+of the two paths separate. A difference in a returned value or any field
+leaves a survivor with a trace to the first difference.
+
+When the reachable set closes with no differences, both kernels must also
+prove the paired paths give identical outputs and next states. Only then
+does the edit count as equivalent. It stays visible in the inventory and
+contributes to neither detections nor the required mutation count.
