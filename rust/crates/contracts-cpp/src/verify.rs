@@ -221,6 +221,29 @@ fn require_same_replays(
     Ok(())
 }
 
+/// Each preparation produces only a snapshot, never a coverage verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreparationStage {
+    Projections,
+    Scoped,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Preparation {
+    pub kind: &'static str,
+    pub stage: PreparationStage,
+    pub source_revision: String,
+    pub snapshot_sha256: String,
+    pub elapsed_ms: u64,
+    pub peak_memory_kib: u64,
+}
+
+pub(crate) enum Outcome {
+    Prepared(Preparation),
+    Verified(Box<CppFullVerificationReport>),
+}
+
 /// Execute complete multi-profile C++ source verification, clean-vs-incremental
 /// two-phase replay equivalence (`#186`), and complete-coverage CI gate (`#189`).
 pub fn run_cpp_full_verification(
@@ -228,6 +251,31 @@ pub fn run_cpp_full_verification(
     runner: &AnTTRunner,
     opts: &CppVerifyOptions,
 ) -> Result<CppFullVerificationReport, CppError> {
+    match run(repo_root, runner, opts, None)? {
+        Outcome::Verified(report) => Ok(*report),
+        Outcome::Prepared(_) => Err(CppError::FullVerify("missing verification report".into())),
+    }
+}
+
+pub(crate) fn run(
+    repo_root: &Path,
+    runner: &AnTTRunner,
+    opts: &CppVerifyOptions,
+    preparation: Option<PreparationStage>,
+) -> Result<Outcome, CppError> {
+    let start = std::time::Instant::now();
+    if let Some(stage) = preparation {
+        if opts.reuse_projections_sha256.is_some() || opts.reuse_scoped_sha256.is_some() {
+            return Err(CppError::FullVerify(
+                "preparation requires fresh inputs".into(),
+            ));
+        }
+        if (stage == PreparationStage::Projections) != opts.projection_plan.is_some() {
+            return Err(CppError::FullVerify(
+                "only projections preparation requires --projection-plan".into(),
+            ));
+        }
+    }
     reject_symlink_ancestors(repo_root, None)?;
     reject_symlink_ancestors(&opts.work_dir, None)?;
     if opts.cmake_build_dir.is_some() && opts.compile_commands.is_some() {
@@ -551,6 +599,83 @@ pub fn run_cpp_full_verification(
         )
     };
     let before = context()?;
+    let recheck_inputs = || -> Result<(), CppError> {
+        for (profile, db) in &expectation_databases {
+            if profiles_map[profile]["compile_commands_sha256"] != sha256_file(db)? {
+                return Err(CppError::FullVerify(format!(
+                    "compile database changed for {profile}"
+                )));
+            }
+        }
+        if let Some(dir) = builds {
+            for (profile, info) in &profiles_map {
+                if !project.generated_sources.is_empty() {
+                    let live_gen =
+                        crate::generated::resolve_generated_sources(&root, &project, profile, dir)?;
+                    let live_val = json!(live_gen
+                        .iter()
+                        .map(crate::generated::ResolvedGeneratedSource::digest_record)
+                        .collect::<Vec<_>>());
+                    if info["generated_sources"] != live_val {
+                        return Err(CppError::FullVerify(format!(
+                            "generated source inputs or outputs changed during replay for {profile}"
+                        )));
+                    }
+                }
+            }
+        }
+        if before != context()? {
+            return Err(CppError::FullVerify(
+                "scoped inputs changed during replay".into(),
+            ));
+        }
+        Ok(())
+    };
+    let extract_scoped = || {
+        crate::scoped::Scoped::extract(
+            &root,
+            contracts_root,
+            &project,
+            &declared_profiles,
+            &sidecars,
+            &registry,
+            runner,
+            builds,
+            compile_db,
+            &cfg.project.source_roots,
+            &cfg.project.exclude_prefixes,
+        )
+    };
+    if let Some(stage) = preparation {
+        let snapshot_sha256 = match stage {
+            PreparationStage::Scoped => {
+                let scoped = extract_scoped()?;
+                contracts_incremental::snapshot::save(&snapshot_path, &before, &scoped)?
+            }
+            PreparationStage::Projections => {
+                let (_, pin) = crate::production::verify(&root, opts, &before, &profiles_map)?;
+                pin.ok_or_else(|| CppError::FullVerify("missing production snapshot".into()))?
+            }
+        };
+        recheck_inputs()?;
+        let peak_memory_kib = contracts_incremental::peak_rss_kib();
+        if let Some(budgets) = &cfg.budgets {
+            let limit = BudgetThresholds::from_config(budgets)?.max_peak_memory_kib;
+            if peak_memory_kib == 0 || peak_memory_kib > limit {
+                return Err(CppError::FullVerify(format!(
+                    "preparation peak memory {peak_memory_kib} KiB outside 1..={limit}"
+                )));
+            }
+        }
+        return Ok(Outcome::Prepared(Preparation {
+            kind: "cpp-preparation",
+            stage,
+            source_revision,
+            snapshot_sha256,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            peak_memory_kib,
+        }));
+    }
     let preparing = std::time::Instant::now();
     let (projections, projection_snapshot_sha256) =
         crate::production::verify(&root, opts, &before, &profiles_map)?;
@@ -632,19 +757,7 @@ pub fn run_cpp_full_verification(
             },
         )?
     } else {
-        crate::scoped::Scoped::extract(
-            &root,
-            contracts_root,
-            &project,
-            &declared_profiles,
-            &sidecars,
-            &registry,
-            runner,
-            builds,
-            compile_db,
-            &cfg.project.source_roots,
-            &cfg.project.exclude_prefixes,
-        )?
+        extract_scoped()?
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
     let scoped_snapshot_sha256 = match &opts.reuse_scoped_sha256 {
@@ -785,36 +898,8 @@ pub fn run_cpp_full_verification(
             stats,
         )
     };
-    for (profile, db) in &expectation_databases {
-        if profiles_map[profile]["compile_commands_sha256"] != sha256_file(db)? {
-            return Err(CppError::FullVerify(format!(
-                "compile database changed for {profile}"
-            )));
-        }
-    }
-    if let Some(dir) = builds {
-        for (profile, info) in &profiles_map {
-            if !project.generated_sources.is_empty() {
-                let live_gen =
-                    crate::generated::resolve_generated_sources(&root, &project, profile, dir)?;
-                let live_val = json!(live_gen
-                    .iter()
-                    .map(crate::generated::ResolvedGeneratedSource::digest_record)
-                    .collect::<Vec<_>>());
-                if info["generated_sources"] != live_val {
-                    return Err(CppError::FullVerify(format!(
-                        "generated source inputs or outputs changed during replay for {profile}"
-                    )));
-                }
-            }
-        }
-    }
     catalog.recheck_projections(opts.max_workers)?;
-    if before != context()? {
-        return Err(CppError::FullVerify(
-            "scoped inputs changed during replay".into(),
-        ));
-    }
+    recheck_inputs()?;
     drop(sidecars);
     if !equivalence.equivalent {
         return Err(CppError::FullVerify(format!(
@@ -957,7 +1042,7 @@ pub fn run_cpp_full_verification(
         &opts.work_dir.join("cpp-coverage-gate-report.json"),
         &report.gate_report,
     )?;
-    Ok(report)
+    Ok(Outcome::Verified(Box::new(report)))
 }
 
 #[test]

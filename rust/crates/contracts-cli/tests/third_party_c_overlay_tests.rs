@@ -892,3 +892,125 @@ fn end_to_end_readonly_gnu11_c_overlay_verify_validate_slice_and_all_five_negati
         );
     }
 }
+
+#[test]
+fn preparation_has_no_cache_inputs_or_release_mode() {
+    use clap::Parser;
+    use contracts_cpp::cli::{Args, Command};
+    use contracts_cpp::verify::PreparationStage;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    let parse = |stage: &str, extra: &[&str]| {
+        TestCli::try_parse_from(
+            ["cpp", "prepare", stage, "--output", "out"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse("scoped", &[]).unwrap().args.command,
+        Command::Prepare {
+            stage: PreparationStage::Scoped,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse("projections", &["--projection-plan", "plan.json"])
+            .unwrap()
+            .args
+            .command,
+        Command::Prepare {
+            stage: PreparationStage::Projections,
+            ..
+        }
+    ));
+    assert!(parse("verify", &[]).is_err());
+    for flag in ["--reuse-projections-sha256", "--reuse-scoped-sha256"] {
+        assert!(parse("scoped", &[flag, "pin"]).is_err());
+        assert!(parse(
+            "projections",
+            &["--projection-plan", "plan.json", flag, "pin"]
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn scoped_preparation_is_pinned_and_cannot_grant_release() {
+    if !pinned_tools_available() {
+        assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let (upstream, overlay, db, revision) = setup_upstream_and_overlay(&tmp, RING_OPS_C_GOOD);
+    let work = tmp.path().join("prepared");
+    let run = |args: &[&str], expected| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let cli = [
+            "contracts",
+            "--root",
+            upstream.to_str().unwrap(),
+            "--contracts-dir",
+            overlay.to_str().unwrap(),
+            "cpp",
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .chain([
+            "--compile-commands",
+            db.to_str().unwrap(),
+            "--output",
+            work.to_str().unwrap(),
+            "--json",
+        ]);
+        let result = run_with_io(cli, &mut out, &mut err);
+        assert_eq!(result, expected, "{}", String::from_utf8_lossy(&err));
+        if expected == ExitCode::ToolOrIntegrityError {
+            assert!(out.is_empty());
+            assert!(!err.is_empty());
+            return serde_json::Value::Null;
+        }
+        serde_json::from_slice(&out).unwrap()
+    };
+    run(&["prepare", "projections"], ExitCode::ToolOrIntegrityError);
+    run(
+        &["prepare", "scoped", "--projection-plan", "invalid"],
+        ExitCode::ToolOrIntegrityError,
+    );
+    let receipt = run(&["prepare", "scoped"], ExitCode::Pass);
+    assert_eq!(receipt["kind"], "cpp-preparation");
+    assert_eq!(receipt["stage"], "scoped");
+    assert_eq!(receipt["source_revision"], revision);
+    assert!(receipt.get("gate_report").is_none());
+    assert!(receipt.get("whole_project_complete").is_none());
+    assert!(!work.join("cpp-full-verification-report.json").exists());
+    assert!(!work.join("clean-bundle").exists());
+    let pin = receipt["snapshot_sha256"].as_str().unwrap();
+    assert_eq!(
+        pin,
+        contracts_schema::sha256_file(&work.join("scoped-evidence.json")).unwrap()
+    );
+    run(
+        &["verify", "--reuse-scoped-sha256", &"0".repeat(64)],
+        ExitCode::ToolOrIntegrityError,
+    );
+    let report = run(
+        &["verify", "--reuse-scoped-sha256", pin],
+        ExitCode::GateFailed,
+    );
+    assert_eq!(report["scoped_snapshot_sha256"], pin);
+    assert_eq!(report["whole_project_complete"], false);
+    assert_eq!(report["equivalence"]["equivalent"], true);
+    assert!(report["restored_scoped_targets"].as_u64().unwrap() > 0);
+    fs::remove_file(work.join("scoped-evidence.json")).unwrap();
+    run(
+        &["verify", "--reuse-scoped-sha256", pin],
+        ExitCode::ToolOrIntegrityError,
+    );
+}

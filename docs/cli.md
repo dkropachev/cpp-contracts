@@ -608,6 +608,7 @@ contracts exec ebpf   --object <PATH> [--program <SECTION>] [--allowed-helper <I
 ### `cpp` — Generic C++ Full Verification, Binary Deployment Gate, Generated Sources, Pilots & Matrix
 
 ```bash
+contracts --root /path/to/repo cpp prepare       <scoped|projections> --output <DIR> [--projection-plan <PATH>] [--cmake-build-dir <DIR> | --compile-commands <PATH>] [--workers <N>] [--source-revision <40-HEX>] [--allow-dirty] [--json]
 contracts --root /path/to/repo cpp verify        --output <DIR> [--workers <N>] [--cmake-build-dir <DIR> | --compile-commands <PATH>] [--projection-plan <PATH>] [--reuse-projections-sha256 <HEX>] [--reuse-scoped-sha256 <HEX>] [--source-revision <40-HEX>] [--allow-dirty] [--json]
 contracts --root /path/to/repo cpp verify-binary --binary <PATH> --manifest <PATH> [--scoped-evidence <PATH>] [--kernel-receipt <PATH>] [--output <PATH>] [--json]
 contracts --root /path/to/repo cpp generated     --cmake-build-dir <DIR> [--profile <ID>] [--cache-dir <DIR>] [--json]
@@ -626,6 +627,7 @@ contracts --root /path/to/repo cpp verify-assets [--stage-dir <DIR>] [--json]
 
 | Subcommand | Purpose |
 | --- | --- |
+| `cpp prepare` | Builds a fresh scoped or production snapshot for a later verification. It makes no release decision. |
 | `cpp verify` | Runs complete multi-profile C++/C source verification, incremental replay equivalence, and coverage gate (supports `--cmake-build-dir`, direct `--compile-commands`, and out-of-tree `--contracts-dir`). |
 | `cpp verify-binary` | Verifies a linked ELF64 executable (`ET_EXEC` or `ET_DYN` PIE) against `deployment-manifest.toml`, pinned `.so`/`.a` digests, WS-2 `KernelConformanceReceipt`, and `uninstantiated-template-unit == 0`, emitting a sealed `BinaryDeploymentCertificate`. |
 | `cpp generated` | Directly verifies declared `[[generated_sources]]` (e.g. Ragel/protoc C++ outputs) with dual-SHA binding and FSM bounds/termination audits. |
@@ -669,10 +671,52 @@ again. It then reconstructs the cells and reloads the boundary policy.
 artifacts establishes neither reproducible compilation nor full-program
 preservation. The generic `exec matrix` command without a spec uses sample inputs.
 
+#### Preparing independent snapshots
+
+A CI run can prepare the scoped source evidence and production projections
+in parallel. Use isolated directories on separate workers. Mount the
+same read-only source and compilation inputs at the same absolute paths.
+Use the identical verifier binary, toolchain, project flags and source
+revision for both workers and the final verification.
+
+```sh
+# Source worker
+contracts --root /source --container never cpp prepare scoped \
+  --cmake-build-dir /build --output /out/verify --json
+
+# Production worker
+contracts --root /source --container never cpp prepare projections \
+  --cmake-build-dir /build --projection-plan /plan.json --output /out/verify --json
+```
+
+Only the production worker takes a projection plan. Neither worker accepts
+reuse flags. A successful worker emits a `cpp-preparation` receipt with
+`stage`, `source_revision`, `snapshot_sha256`, `elapsed_ms` and
+`peak_memory_kib`. Configured memory limits apply separately to each worker.
+Check the stage and revision before retaining each digest independently of
+the archive, for example in the producing job's outputs.
+
+Transfer `scoped-evidence.json` from the source worker. Transfer
+`production-evidence.json` and every retained project directory from the
+production worker. Restore their original paths and check both archive
+digests. A preparation receipt alone cannot satisfy the coverage gate.
+
+```sh
+contracts --root /source --container never cpp verify \
+  --cmake-build-dir /build --projection-plan /plan.json --output /out/verify \
+  --reuse-scoped-sha256 "$SCOPED_PIN" --reuse-projections-sha256 "$PROJECTIONS_PIN" --json
+```
+
+The final command rechecks live inputs and retained evidence, runs both
+target passes, reconciles their bundles and evaluates the release gate.
+Only a complete verification can establish release eligibility. Keep the
+worker measurements alongside the final report because its preparation
+times measure restoration and rechecking.
+
 #### Reusing scoped evidence across processes
 
-A fresh run writes `scoped-evidence.json` under the output directory after
-both bundles pass replay and reconciliation. Retain the report's
+A fresh run writes `scoped-evidence.json` under the output directory.
+Retain the report's
 `scoped_snapshot_sha256` separately in a trusted location. A second process
 can use the same directory and the digest from that trusted run.
 
