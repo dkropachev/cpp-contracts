@@ -106,7 +106,7 @@ pub(super) fn check(
         // Never import proof caches or share projects across measured passes.
         let work = tempfile::tempdir().map_err(|e| e.to_string())?;
         let submitted: VerificationReceipt =
-            serde_json::from_value(reports[name.as_str()].clone()).map_err(|e| e.to_string())?;
+            serde::Deserialize::deserialize(reports[name.as_str()]).map_err(|e| e.to_string())?;
         let args = VerifyArgs {
             profile: name.clone(),
             all_targets: true,
@@ -131,11 +131,14 @@ pub(super) fn check(
         let (live, cold) = run()?;
         compare(&submitted, &live)?;
         if cache_report.is_some() {
+            // Keep only one typed reference receipt through the warm pass.
+            if submitted != live {
+                return Err(format!("submitted and clean Rust receipts differ for {name}"));
+            }
+            drop(submitted);
             let (cached, warm) = run()?;
-            if live != cached || submitted != live {
-                return Err(format!(
-                    "submitted, clean and warm Rust receipts differ for {name}"
-                ));
+            if live != cached {
+                return Err(format!("clean and warm Rust receipts differ for {name}"));
             }
             let cold = cold.ok_or("missing clean Rust measurements")?;
             let warm = warm.ok_or("missing warm Rust measurements")?;

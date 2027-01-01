@@ -445,7 +445,7 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
 pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile>, GateError> {
     let mut result = BTreeMap::new();
     for report in reports {
-        let receipt: VerificationReceipt = serde_json::from_value((*report).clone())?;
+        let receipt = VerificationReceipt::deserialize(*report)?;
         receipt
             .verify_integrity()
             .map_err(|e| invalid(e.to_string()))?;

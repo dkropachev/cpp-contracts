@@ -271,13 +271,16 @@ pub fn run<W1: Write, W2: Write>(
             || !budget_vals.is_empty()
             || !boundary_classes.is_empty())
     {
-        json!({
+        // Move the parsed reports into the bundle. Serializing these trees
+        // through json! would retain two copies throughout live replay.
+        let mut bundle = json!({
             "kind": "rust-verification-bundle",
-            "reports": verify_vals,
-            "dep_reports": dep_verify_vals,
-            "budgets": budget_vals,
             "boundary_classes": boundary_classes,
-        })
+        });
+        bundle["reports"] = Value::Array(verify_vals);
+        bundle["dep_reports"] = Value::Array(dep_verify_vals);
+        bundle["budgets"] = Value::Array(budget_vals);
+        bundle
     } else if verify_vals.len() == 1 {
         verify_vals.into_iter().next().unwrap()
     } else {
@@ -305,7 +308,7 @@ pub fn run<W1: Write, W2: Write>(
         match replay::check(
             cli, &verify_val, args.rust_target_dir.as_deref(), args.rust_cache_report.as_deref(),
         ) {
-            Ok(budgets) if args.rust_cache_report.is_some() => verify_val["budgets"] = json!(budgets),
+            Ok(budgets) if args.rust_cache_report.is_some() => verify_val["budgets"] = Value::Array(budgets),
             Ok(_) => (),
             Err(e) => {
                 let _ = writeln!(err, "contracts scorecard: Rust replay failed: {e}");
