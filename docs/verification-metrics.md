@@ -37,10 +37,35 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 
 | Metric | Source Field | Interpretation |
 | --- | --- | --- |
-| **Tier 0 — Acyclic Sync Termination** | `progress_summary.tier0_count` (`by_kind.progress`) | Rust checks a return derivation for each reachable block and every supported direct call. A rank annotation alone gives no credit for cyclic control flow. |
+| **Tier 0 — Synchronous Termination** | `progress_summary.tier0_count` (`by_kind.progress`) | Rust checks a return derivation for each reachable block and every supported direct call. A rank annotation alone gives no credit for cyclic control flow. |
 | **Tier 1 — Async / Coroutine Fair Resumption** | `progress_summary.tier1_count` (`by_kind.progress`) | Rust proves resumption from a wake at an extracted pending state to the next poll. This does not establish completion. Scheduling uses the explicit cooperative executor/reactor fairness premises (`runnable_eventually_polled`, `wake_eventually_delivered`) backed by `Temporal.antt::compose` + `Temporal.antt::propagate`. |
 | **Tier 2 — Protocol & Concurrent-Sync Fair Progress** | `protocol_progress.protocol_count` + `progress_summary.tier2_count` | Stateful concurrency/retry/pool/networking protocols proved via fair Büchi leads-to (`G(trigger -> F target)`) AND per-function C-3 `//@ progress assumes(...) eventually(...)` concurrent-sync protocols (e.g. `peer_eventually_signals_or_drops` for `std::thread::join` / `std::barrier::arrive_and_wait`) backed by dual-kernel `Temporal.antt::compose`/`cases` + omission refutation `Temporal.antt::propagate`. |
 | **Omission-Refutation Rate** | `verified_omission_lassos / required_fairness_premises` (`protocol_progress.omission_counterexample_total`) | Must be **100%**: omitting *each* required fairness premise must yield a concrete fair Büchi lasso counterexample, proving every fairness assumption is genuinely needed and non-vacuous. |
+
+### Rust termination evidence
+
+The compiler records reachable MIR blocks and loop edges in the safety report.
+A `mir_cfg_returns` receipt proves normal return for the covered control flow.
+Direct calls require the resolved definition and provider from the same
+extraction. The proof includes both the callee and the continuation. A change
+to any expanded callee invalidates the caller's proof cache entry.
+
+For a cyclic body, inspect `loop_progress.backedges` and `loop_progress.ranked`.
+The compiler follows local copies, an unsigned positive guard, and the value
+flow to the next iteration. It accepts the predecessor of a positive counter
+and the tail of a nonempty shared slice. An explicit parameter rank must match
+the outer counter. Inner loops may start with any natural bound. The verifier
+proves them first and requires the outer counter to decrease after each
+complete inner traversal. The receipt binds each header, latch and rank local
+to the MIR digest. Both kernels check the lower bound and strict descent.
+
+A recursive group uses one induction over its reachable definitions. The
+zero case must return, each positive path must pass the predecessor to the
+resolved callee, and each continuation must return. This proves termination
+in the MIR model assuming adequate stack space. Recursion involving other
+argument transfers, unaccounted cleanup, arbitrary branches, dynamic dispatch
+and loops without a supported measure stay open. A scheduler proof only
+establishes a subsequent poll under its stated assumptions.
 
 ---
 

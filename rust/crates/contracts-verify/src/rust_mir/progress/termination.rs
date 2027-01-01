@@ -293,6 +293,9 @@ fn source(raw: &RawRustFunction, report: Option<&RustExtractionReport>) -> Optio
 }
 
 pub(crate) fn calls(raw: &RawRustFunction, report: &RustExtractionReport) -> Option<String> {
+    if raw.mir_safety["loop_progress"]["ranked"]["recursive_call"].is_object() {
+        return super::ranked::recursion(raw, report);
+    }
     if raw.mir_safety["termination_cfg"]["calls"]
         .as_array()?
         .is_empty()
@@ -307,7 +310,10 @@ pub(crate) fn check<E: AnTTExecutor>(
     calls: Option<String>,
     engine: &VerificationEngine<E>,
 ) -> Result<CheckedProgress, VerifyError> {
-    let Some(text) = calls.or_else(|| source(raw, None)) else {
+    let Some(text) = calls
+        .or_else(|| source(raw, None))
+        .or_else(|| super::ranked::loops(raw))
+    else {
         return without_kernel(ProofStatus::Unproved, Vec::new());
     };
     let digest = sha256_bytes(text.as_bytes());

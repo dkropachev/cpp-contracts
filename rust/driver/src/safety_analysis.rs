@@ -4667,6 +4667,7 @@ pub(crate) fn extract_loop_progress_facts<'tcx>(
         None
     };
     Json::obj(vec![
+        ("ranked", crate::rank::inspect(tcx, body, &backedges).unwrap_or(Json::Null)),
         ("backedges", Json::Arr(backedges.into_iter().map(|(from, to)| {
             Json::Arr(vec![Json::Uint(from.index() as u128), Json::Uint(to.index() as u128)])
         }).collect())),

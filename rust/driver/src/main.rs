@@ -11,6 +11,7 @@ mod structured;
 mod dispatch;
 mod cursor;
 mod counted;
+mod rank;
 mod suspension;
 mod frame;
 mod guarded_call;

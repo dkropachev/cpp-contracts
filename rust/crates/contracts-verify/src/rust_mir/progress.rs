@@ -12,6 +12,7 @@
 //!   and leave progress open without a source-linked proof of the goal.
 
 mod poll;
+pub(super) mod ranked;
 pub(super) mod termination;
 pub use termination::THEOREM as CFG_RETURNS;
 
@@ -48,6 +49,9 @@ pub fn verify_decreases_progress<E: AnTTExecutor>(
     let rank = rank_expr.trim();
     if rank.is_empty() {
         return without_kernel(ProofStatus::Violated, Vec::new());
+    }
+    if ranked::matches_rank(raw, rank) {
+        return termination::check(raw, None, engine);
     }
     if raw.mir_safety["is_acyclic"] == true {
         return termination::check(raw, None, engine);

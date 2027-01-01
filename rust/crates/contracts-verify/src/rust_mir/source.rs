@@ -276,7 +276,10 @@ fn verify_one_fresh<E: AnTTExecutor>(
         if verdict.progress.outcome == ProofStatus::Unproved
             && verdict.progress.premises.is_empty()
             && !unwind
-            && def.annotation.as_ref().is_some_and(|m| m.progress.is_none() && m.decreases.is_none())
+            && def.annotation.as_ref().is_some_and(|m| {
+                m.progress.is_none() && m.decreases.as_deref()
+                    .is_none_or(|r| super::progress::ranked::matches_rank(raw, r))
+            })
         {
             let (progress, proof) = super::progress::termination::check(raw, calls, batch.engine)?;
             if let Some(receipt) = proof {
@@ -617,7 +620,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                         &failures,
                     );
                 }
-                // Scalar lowering proves succeeds even for ensures(true).
+                // Scalar lowering can succeed even for ensures(true).
                 // That theorem supplies exit safety only. Apply this rule
                 // after cache lookup using the current parsed annotation.
                 if verdict.domain == VerificationDomain::Scalar
