@@ -589,8 +589,7 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
         }
         observations(item, &raw.source_files)?;
     }
-    // Generic scalar lowering is limited to a literal independent of all
-    // input types. Validate the emitted shape before translating the body.
+    // Validate the type-independent generic fragments before translation.
     let independent_literal = || {
         let ret = &f.body["statements"][0];
         f.dependencies.is_empty()
@@ -604,6 +603,24 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
             && ret["value"]["type"] == f.result_type
             && matches!(f.result_type["kind"].as_str(), Some("integer" | "bool"))
     };
+    let scalar_record = || {
+        let [projection] = f.projections.as_slice() else { return false };
+        let Some(bindings) = projection["bindings"].as_array() else { return false };
+        projection["argument"] == 0
+            && projection["record"] == true
+            && projection["shared"] == false
+            && projection["exclusive"] == false
+            && f.dependencies.is_empty()
+            && f.mutable_parameters.is_empty()
+            && f.cleanups.is_empty()
+            && matches!(f.result_type["kind"].as_str(), Some("integer" | "bool"))
+            && !bindings.is_empty()
+            && bindings.len() == f.parameters.len()
+            && bindings.iter().zip(&f.parameters).all(|(b, p)| {
+                b["parameter"] == p.id && b["name"] == p.name && b["type"] == p.ty
+                    && matches!(p.ty["kind"].as_str(), Some("integer" | "bool"))
+            })
+    };
     match f.extraction_status.as_str() {
         "unsupported"
             if f.body.is_null()
@@ -614,7 +631,7 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
             if f.body["op"] == "scope"
                 && f.unsupported_reason.is_none()
                 && !f.is_async
-                && (!f.is_generic || independent_literal())
+                && (!f.is_generic || independent_literal() || scalar_record())
                 && !f.is_unsafe
                 && f.body["id"] == "m0"
                 && f.body["type"] == f.result_type

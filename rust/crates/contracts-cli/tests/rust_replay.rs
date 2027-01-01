@@ -245,6 +245,7 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
     build.target_ids.reverse();
     build.annotations.reverse();
     build.delegations.reverse();
+    build.structured.reverse();
     build.instance_ids.as_mut().unwrap().reverse();
     write(reordered);
     let second = run(&["release.json", "changed.json"], true).unwrap();
@@ -264,6 +265,7 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
     let removed = b.target_ids.pop().unwrap();
     b.annotations.pop();
     b.delegations.pop();
+    b.structured.pop();
     changed.verdicts.retain(|v| v.target_id != removed);
     let reduced = VerificationReceipt::build_with_inventory(
         changed.suite,

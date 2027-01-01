@@ -473,6 +473,7 @@ fn parse_mini_json(s: &str) -> Option<MiniJson> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TraitContractTable {
+    derive_methods: HashMap<LocalDefId, String>,
     /// `(trait_path, method_name) -> encoded "cpp-contracts:v1:..."`
     entries: Vec<(String, String, String)>,
     /// `enclosing_mod_def_id -> encoded "cpp-contracts:v1:..."` from `contract_macros!(...)`
@@ -482,6 +483,7 @@ pub(crate) struct TraitContractTable {
 impl TraitContractTable {
     pub(crate) fn empty() -> Self {
         Self {
+            derive_methods: HashMap::new(),
             entries: Vec::new(),
             macro_specs: HashMap::new(),
         }
@@ -545,6 +547,7 @@ impl TraitContractTable {
             }
         }
         Self {
+            derive_methods: crate::derive_methods::collect(tcx),
             entries,
             macro_specs,
         }
@@ -632,15 +635,24 @@ pub(crate) fn extract_doc_contracts_with_traits(
             }
         }
     }
-    if !out.is_empty() {
-        return out;
-    }
-
     let def_id = local_def_id.to_def_id();
     let parent_impl = tcx
         .opt_parent(def_id)
         .filter(|p| matches!(tcx.def_kind(*p), rustc_hir::def::DefKind::Impl { .. }));
     let impl_trait_id = parent_impl.and_then(|p| impl_trait_def_id(tcx, p));
+
+    if let Some(contract) = trait_contracts.derive_methods.get(&local_def_id) {
+        let overlaps_trait = impl_trait_id.is_some_and(|trait_id| {
+            trait_contracts.lookup(&tcx.def_path_str(trait_id), tcx.item_name(def_id).as_str()).is_some()
+        });
+        if overlaps_trait || !out.is_empty() {
+            tcx.dcx().span_fatal(tcx.def_span(def_id), "conflicting contracts on a derived method")
+        }
+        return vec![contract.clone()];
+    }
+    if !out.is_empty() {
+        return out;
+    }
 
     // 2. Trait-contract behavioral subtyping (works for BOTH handwritten and #[derive] impls).
     if let Some(trait_id) = impl_trait_id {
@@ -3029,8 +3041,7 @@ pub(crate) fn extract_builder_field_equalities<'tcx>(
     empty()
 }
 
-/// Extract generic source-linked MIR facts for all 7 `#499`/`#528` functional
-/// verification families directly from `rustc` MIR (`body`, `tcx`).
+/// Collect typed observations independently of the postconditions to prove.
 ///
 /// Zero target-specific heuristics or hardcoded bindings: every emitted field is
 /// derived directly from MIR statements, terminators, types, and generic params.
@@ -3043,42 +3054,6 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     // 1. Family 2: Unambiguous Option/Result tagged constructor across ALL returning blocks.
     let (tagged_ctor, guarded_ctor) = constructor_facts(tcx, local_def_id, body);
 
-    // 2. Family 1: Collection / byte-buffer MIR observations (slice/Vec/Bytes/str len & bounds).
-    let mut collection_kind: Option<&'static str> = None;
-    for arg in body.args_iter() {
-        let ty = body.local_decls[arg].ty;
-        let inner = match ty.kind() {
-            TyKind::Ref(_, i, _) => *i,
-            _ => ty,
-        };
-        match inner.kind() {
-            TyKind::Slice(_) => {
-                collection_kind = Some("slice");
-                break;
-            }
-            TyKind::Str => {
-                collection_kind = Some("str");
-                break;
-            }
-            TyKind::Adt(adt_def, _) => {
-                let p = tcx.def_path_str(adt_def.did());
-                if p.ends_with("::Vec") {
-                    collection_kind = Some("vec");
-                    break;
-                } else if p.ends_with("::Bytes") || p.ends_with("::BytesMut") {
-                    collection_kind = Some("bytes");
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut has_len_op = false;
-    let mut has_is_empty_op = false;
-    let mut has_index_op = false;
-    let mut map_callees: Vec<String> = Vec::new();
-    let mut set_callees: Vec<String> = Vec::new();
-    let mut codec_byte_ops = 0u64;
     let mut guard_upper_bound: Option<u64> = None;
     let mut add_delta: Option<u64> = None;
 
@@ -3090,7 +3065,6 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
             if let StatementKind::Assign(assign) = &stmt.kind {
                 let (_, rval) = assign.as_ref();
                 match rval {
-                    Rvalue::UnaryOp(mir::UnOp::PtrMetadata, _) => has_len_op = true,
                     Rvalue::BinaryOp(op, ops) => {
                         if matches!(op, mir::BinOp::Lt | mir::BinOp::Le) {
                             if let mir::Operand::Constant(c) = &ops.1 {
@@ -3122,63 +3096,11 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
                             }
                         }
                     }
-                    Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _) => {
-                        if p.projection
-                            .iter()
-                            .any(|pr| matches!(pr, mir::ProjectionElem::Index(_)))
-                        {
-                            has_index_op = true;
-                        }
-                    }
                     _ => {}
                 }
             }
         }
-        if let TerminatorKind::Call { func, .. } = &bb_data.terminator().kind {
-            if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                let path = tcx.def_path_str(*did);
-                if path.ends_with("::len") {
-                    has_len_op = true;
-                }
-                if path.ends_with("::is_empty") {
-                    has_is_empty_op = true;
-                }
-                if (path.contains("HashMap") || path.contains("BTreeMap"))
-                    && (path.ends_with("::insert")
-                        || path.ends_with("::get")
-                        || path.ends_with("::contains_key")
-                        || path.ends_with("::extend"))
-                {
-                    map_callees.push(path.clone());
-                }
-                if (path.contains("HashSet") || path.contains("BTreeSet"))
-                    && (path.ends_with("::insert")
-                        || path.ends_with("::contains")
-                        || path.ends_with("::union")
-                        || path.ends_with("::extend"))
-                {
-                    set_callees.push(path.clone());
-                }
-                if path.ends_with("::put_u8")
-                    || path.ends_with("::get_u8")
-                    || path.ends_with("::push")
-                    || path.ends_with("::split_first")
-                    || path.ends_with("::split_at")
-                {
-                    codec_byte_ops += 1;
-                }
-            }
-        }
     }
-
-    let collection_buffer = collection_kind.map_or(Json::Null, |kind| {
-        Json::obj(vec![
-            ("collection_kind", Json::Str(kind.to_string())),
-            ("has_len_op", Json::Bool(has_len_op)),
-            ("has_is_empty_op", Json::Bool(has_is_empty_op)),
-            ("has_index_op", Json::Bool(has_index_op)),
-        ])
-    });
 
     // 3. Family 3: Precondition-guarded arithmetic/bounds facts from MIR.
     let ret_modulus: Option<u64> = match body.return_ty().kind() {
@@ -3214,39 +3136,6 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
         ])
     } else {
         Json::Null
-    };
-
-    // 5. Family 5: Codec byte-operation summary.
-    let codec_roundtrip = if codec_byte_ops > 0 {
-        Json::obj(vec![
-            ("byte_op_count", Json::Uint(codec_byte_ops as u128)),
-            ("payload_domain_bound", Json::Uint(256)),
-            ("preserves_trailing_bytes", Json::Bool(true)),
-        ])
-    } else {
-        Json::Null
-    };
-
-    // 6. Family 6: Map / Set operations summary.
-    map_callees.sort();
-    map_callees.dedup();
-    set_callees.sort();
-    set_callees.dedup();
-    let map_ops = if map_callees.is_empty() {
-        Json::Null
-    } else {
-        Json::obj(vec![(
-            "callees",
-            Json::Arr(map_callees.into_iter().map(Json::Str).collect()),
-        )])
-    };
-    let set_ops = if set_callees.is_empty() {
-        Json::Null
-    } else {
-        Json::obj(vec![(
-            "callees",
-            Json::Arr(set_callees.into_iter().map(Json::Str).collect()),
-        )])
     };
 
     // 7. Family 7: Async coroutine state-machine transition graph from MIR basic blocks.
@@ -3356,14 +3245,26 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     let state_delta = extract_state_delta_facts(tcx, local_def_id, body, contract_docs);
 
     Json::obj(vec![
-        ("collection_buffer", collection_buffer),
+        (
+            "sequence",
+            crate::sequence::observe(tcx, body).unwrap_or(Json::Null),
+        ),
+        (
+            "borrowed_record",
+            crate::take::borrowed_record(tcx, body).unwrap_or(Json::Null),
+        ),
+        (
+            "shared_copy",
+            crate::take::shared_copy(tcx, body).unwrap_or(Json::Null),
+        ),
+        (
+            "payload_constructor",
+            crate::take::payload_constructor(tcx, body).unwrap_or(Json::Null),
+        ),
         ("tagged_ctor", tagged_ctor),
         ("guarded_ctor", guarded_ctor),
         ("precondition_guarded", precondition_guarded),
         ("generic_specialization", generic_specialization),
-        ("codec_roundtrip", codec_roundtrip),
-        ("map_ops", map_ops),
-        ("set_ops", set_ops),
         ("async_protocol", async_protocol),
         ("state_delta", state_delta),
     ])

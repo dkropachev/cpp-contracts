@@ -254,13 +254,13 @@
       "sha256": "23d9b0b86a396fc6a71872098b53d7e21b412ac3ea1c66e51e294b9d2e2b9705"
     },
     {
-      "byte_len": 944,
+      "byte_len": 2188,
       "domain": "verification",
       "id": "verification/Structured",
       "is_template": false,
       "module_name": "Structured",
       "relative_path": "verification/Structured.antt",
-      "sha256": "5808bd7d88584dd6f7f919ef3a34b9cca28373138a796b64212683bb778128f0"
+      "sha256": "819c0b4a45f03e8b7d14fd000abb563fcb9eac1c68a5b03c78a9809ea22e14c8"
     },
     {
       "byte_len": 2273,

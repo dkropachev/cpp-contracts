@@ -35,7 +35,10 @@ fn index(report: &VerificationReceipt) -> Result<BTreeMap<CargoKey<'_>, &RustBui
             ));
         }
         let n = build.target_ids.len();
-        if n != build.annotations.len() || n != build.delegations.len() {
+        if n != build.annotations.len()
+            || n != build.delegations.len()
+            || n != build.structured.len()
+        {
             return Err(format!(
                 "incomplete target metadata for {key:?} in {}",
                 report.profile
@@ -96,6 +99,7 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
         let reason = match submitted.remove(id) {
             None => "missing definition",
             Some(j) if a.annotations[j] != b.annotations[i] => "changed specification",
+            Some(j) if a.structured[j] != b.structured[i] => "changed structured obligation",
             Some(j) if a.delegations[j] != b.delegations[i] => "changed call or drop evidence",
             Some(_) => continue,
         };

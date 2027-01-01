@@ -8,7 +8,9 @@ mod coverage;
 mod compiler_items;
 mod specialization;
 mod structured;
+mod sequence;
 mod dispatch;
+mod derive_methods;
 mod cursor;
 mod counted;
 mod rank;
@@ -624,6 +626,7 @@ enum SymVal {
     Expr(Json),
     SharedScalar(Json),
     SharedVecLen(Json),
+    SharedSliceLen(Json),
     Mutable { parameter: String, value: Json },
     Guard(ownership::Guard),
     Loan(Local),
@@ -639,6 +642,7 @@ enum SymVal {
         field_slots: Vec<Option<usize>>,
         nested_fields: HashMap<(usize, usize), usize>,
         tagged_fields: HashMap<Vec<usize>, TaggedFieldSlots>,
+        slice_len_slots: HashMap<usize, usize>,
         vec_len_slots: HashMap<Vec<usize>, usize>,
     },
     Enum {
@@ -776,8 +780,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             return Err("shared scalar reference may only be dereferenced".into());
         }
-        if let Some(SymVal::SharedVecLen(_)) = env.get(&place.local) {
-            return Err("shared Vec reference may only be queried for length".into());
+        if let Some(SymVal::SharedVecLen(_) | SymVal::SharedSliceLen(_)) = env.get(&place.local) {
+            return Err("shared collection reference may only be queried for length".into());
         }
         if let Some(SymVal::Mutable { value, .. }) = env.get(&place.local) {
             if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
@@ -846,9 +850,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 // A whole-value move of a scalar newtype transfers its one
                 // projected field, including in a direct record assignment.
                 // Do not infer this from the number of tracked fields alone.
-                (false, true, [])
-                    if scalar_newtype_inner(self.tcx, self.body.local_decls[place.local].ty)
-                        .is_some()
+                (false, true, []) | (true, true, [Deref])
+                    if scalar_newtype_inner(self.tcx, place.ty(self.body, self.tcx).ty).is_some()
                         && field_slots.as_slice() == [Some(0)]
                         && values.len() == 1 =>
                 {
@@ -948,7 +951,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 SymVal::Expr(e) => return Ok(e.clone()),
                 SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
                 SymVal::Loan(_) | SymVal::Guard(_) => return Err("guard or loan cannot be copied as a scalar".into()),
-                SymVal::SharedScalar(_) | SymVal::SharedVecLen(_) | SymVal::TaggedValue { .. } | SymVal::ByteSlice { .. } | SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
+                SymVal::SharedScalar(_) | SymVal::SharedVecLen(_) | SymVal::SharedSliceLen(_) | SymVal::TaggedValue { .. } | SymVal::ByteSlice { .. } | SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -1018,20 +1021,38 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     fn slice_length(op: &Operand<'tcx>, env: &HashMap<Local, SymVal>) -> Result<Json, String> {
         if let Operand::Copy(place) | Operand::Move(place) = op {
             if place.projection.is_empty() {
-                if let Some(SymVal::ByteSlice { length, .. }) = env.get(&place.local) {
+                if let Some(SymVal::ByteSlice { length, .. } | SymVal::SharedSliceLen(length)) = env.get(&place.local) {
                     return Ok(length.clone());
                 }
             }
         }
-        Err("metadata requires a supported byte slice".into())
+        Err("metadata requires a supported slice".into())
     }
 
     fn eval_rvalue(&mut self, rvalue: &Rvalue<'tcx>, target_ty: Ty<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<SymVal, String> {
         match rvalue {
+            Rvalue::CopyForDeref(place)
+            | Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _)
+                if is_shared_slice(target_ty) && !place.projection.is_empty() =>
+            {
+                let [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(field, ty)] =
+                    place.projection.as_ref() else {
+                        return Err("unsupported slice reference projection".into());
+                    };
+                let Some(SymVal::Projected { shared: true, slice_len_slots, values, .. }) =
+                    env.get(&place.local) else {
+                        return Err("slice field requires a shared input".into());
+                    };
+                if !is_shared_slice(*ty) {
+                    return Err("slice field must be an immutable slice reference".into());
+                }
+                let slot = slice_len_slots.get(&field.index()).ok_or("untracked slice field")?;
+                Ok(SymVal::SharedSliceLen(values[*slot].clone()))
+            }
             Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
                 if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
                     match env.get(&place.local) {
-                        Some(slice @ SymVal::ByteSlice { .. }) => return Ok(slice.clone()),
+                        Some(slice @ (SymVal::ByteSlice { .. } | SymVal::SharedSliceLen(_))) => return Ok(slice.clone()),
                         Some(en @ SymVal::Enum { shared: true, .. }) => return Ok(en.clone()),
                         Some(proj @ SymVal::Projected { shared: true, exclusive, .. })
                             if exclusive.is_empty() =>
@@ -1052,7 +1073,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             active: *active,
                         });
                     }
-                    if let Some(SymVal::Projected { shared: false, record, exclusive, values, field_slots, nested_fields, tagged_fields, vec_len_slots }) = env.get(&place.local) {
+                    if let Some(SymVal::Projected { shared: false, record, exclusive, values, field_slots, nested_fields, tagged_fields, slice_len_slots, vec_len_slots }) = env.get(&place.local) {
                         if exclusive.is_empty() {
                             return Ok(SymVal::Projected {
                                 shared: true,
@@ -1062,6 +1083,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 field_slots: field_slots.clone(),
                                 nested_fields: nested_fields.clone(),
                                 tagged_fields: tagged_fields.clone(),
+                                slice_len_slots: slice_len_slots.clone(),
                                 vec_len_slots: vec_len_slots.clone(),
                             });
                         }
@@ -2064,9 +2086,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         ]);
                         local_env.insert(destination.local, SymVal::Expr(eq));
                         self.lower_block(next_bb, local_env, visiting)
-                    } else if krate == "core"
-                        && callee_path.ends_with("::slice::<impl [T]>::is_empty")
-                        && args.len() == 1
+                    } else if slice_is_empty(self.tcx, self.body, &term.kind)
                         && destination.projection.is_empty()
                     {
                         let next_bb = target.ok_or("missing slice::is_empty continuation")?;
@@ -2709,6 +2729,24 @@ fn nonzero_get<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, term: &TerminatorKind
         && nonzero_scalar(tcx, args[0].node.ty(body, tcx)) == Some(destination.ty(body, tcx).ty)
 }
 
+fn is_shared_slice(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), TyKind::Ref(_, inner, mode)
+        if !mode.is_mut() && matches!(inner.kind(), TyKind::Slice(_)))
+}
+
+fn slice_is_empty<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, term: &TerminatorKind<'tcx>) -> bool {
+    let TerminatorKind::Call { func, args, destination, .. } = term else { return false; };
+    let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() else { return false; };
+    let Some(owner) = tcx.impl_of_assoc(id) else { return false; };
+    tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.trait_of_assoc(id).is_none()
+        && matches!(tcx.type_of(owner).instantiate_identity().skip_norm_wip().kind(), TyKind::Slice(_))
+        && tcx.opt_item_name(id).is_some_and(|name| name.as_str() == "is_empty")
+        && args.len() == 1
+        && is_shared_slice(args[0].node.ty(body, tcx))
+        && destination.ty(body, tcx).ty == tcx.types.bool
+}
+
 fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> {
     let mut seen = HashSet::new();
     let mut deps = Vec::new();
@@ -2733,7 +2771,7 @@ fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> 
                             || callee_path.ends_with("::wrapping_mul")
                             || callee_path.ends_with("::cmp::PartialEq::eq")
                             || callee_path.ends_with("::cmp::PartialEq::ne")
-                            || callee_path.ends_with("::slice::<impl [T]>::is_empty")
+                            || slice_is_empty(tcx, body, &bb_data.terminator().kind)
                             || callee_path.ends_with("::option::Option::<T>::is_some")
                             || callee_path.ends_with("::option::Option::<T>::is_none")
                             || callee_path.ends_with("::option::Option::<T>::unwrap_or")
@@ -6805,6 +6843,7 @@ struct Projection<'tcx> {
     field_slots: Vec<Option<usize>>,
     nested_fields: HashMap<(usize, usize), usize>,
     tagged_fields: HashMap<Vec<usize>, TaggedFieldSlots>,
+    slice_len_slots: HashMap<usize, usize>,
     vec_len_slots: HashMap<Vec<usize>, usize>,
     field_variants: HashMap<usize, (Ty<'tcx>, Vec<(u128, String)>)>,
 }
@@ -6834,6 +6873,7 @@ fn projected_inputs<'tcx>(
     def_id: rustc_hir::def_id::DefId,
     ty: Ty<'tcx>,
     name: &str,
+    generic_record: bool,
 ) -> Option<Projection<'tcx>> {
     let (shared, is_mut_ref, inner) = match ty.kind() {
         TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, false, *pointee),
@@ -6852,6 +6892,7 @@ fn projected_inputs<'tcx>(
             field_slots: vec![Some(0)],
             nested_fields: HashMap::new(),
             tagged_fields: HashMap::new(),
+            slice_len_slots: HashMap::new(),
             vec_len_slots: HashMap::new(),
             field_variants: HashMap::new(),
         }),
@@ -6870,6 +6911,7 @@ fn projected_inputs<'tcx>(
                 field_slots,
                 nested_fields: HashMap::new(),
                 tagged_fields: HashMap::new(),
+                slice_len_slots: HashMap::new(),
                 vec_len_slots: HashMap::new(),
                 field_variants: HashMap::new(),
             })
@@ -6943,6 +6985,7 @@ fn projected_inputs<'tcx>(
                 field_slots,
                 nested_fields: HashMap::new(),
                 tagged_fields: HashMap::new(),
+                slice_len_slots: HashMap::new(),
                 vec_len_slots: HashMap::new(),
                 field_variants: HashMap::new(),
             })
@@ -6952,6 +6995,7 @@ fn projected_inputs<'tcx>(
             let mut field_slots = Vec::new();
             let mut nested_fields = HashMap::new();
             let mut tagged_fields = HashMap::new();
+            let mut slice_len_slots = HashMap::new();
             let mut vec_len_slots = HashMap::new();
             let mut field_variants = HashMap::new();
             let mut all_projected = true;
@@ -7000,6 +7044,19 @@ fn projected_inputs<'tcx>(
                     let slot = fields.len();
                     fields.push((format!("{name}.{}", field.name), scalar_ty));
                     field_slots.push(Some(slot));
+                } else if generic_record
+                    && matches!(field_ty.kind(), TyKind::Ref(_, _, mode) if !mode.is_mut())
+                {
+                    // No symbol is allocated for the borrow. Every read of
+                    // this slot fails during projection lowering.
+                    field_slots.push(None);
+                } else if shared && is_shared_slice(field_ty) {
+                    // A shared slice exposes metadata only. No element, pointer,
+                    // or whole-field expression can be read through this slot.
+                    slice_len_slots.insert(f_idx, fields.len());
+                    fields.push((format!("{name}.{}.len", field.name), tcx.types.usize));
+                    field_slots.push(None);
+                    all_projected = false;
                 } else if (shared || is_mut_ref) && tagged_scalar_enum_info(tcx, field_ty).is_some() {
                     let info = tagged_scalar_enum_info(tcx, field_ty).unwrap();
                     field_slots.push(None);
@@ -7058,6 +7115,7 @@ fn projected_inputs<'tcx>(
                 field_slots,
                 nested_fields,
                 tagged_fields,
+                slice_len_slots,
                 vec_len_slots,
                 field_variants,
             })
@@ -7117,6 +7175,37 @@ fn independent_literal_result(body: &mir::Body<'_>) -> bool {
             if !c.const_.has_non_region_param() && !c.const_.has_aliases())
 }
 
+/// Reading scalar fields of an owned record is independent of the referents
+/// of its shared borrows. No callbacks, drop glue or generic arithmetic is
+/// allowed. The normal MIR lowerer rejects reads of unprojected fields and
+/// constants which cannot be evaluated without a substitution.
+fn generic_record_input<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+    if body.arg_count != 1
+        || !matches!(body.return_ty().kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
+        || !body.basic_blocks.iter().all(|bb| matches!(bb.terminator().kind,
+            TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. }
+            | TerminatorKind::Return | TerminatorKind::Assert { .. }
+            | TerminatorKind::Unreachable))
+    {
+        return false;
+    }
+    let TyKind::Adt(def, args) = body.local_decls[Local::from_usize(1)].ty.kind() else {
+        return false;
+    };
+    if !def.is_struct() || def.has_dtor(tcx) {
+        return false;
+    }
+    let mut scalar = false;
+    for field in &def.non_enum_variant().fields {
+        match field.ty(tcx, args).skip_norm_wip().kind() {
+            TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_) => scalar = true,
+            TyKind::Ref(_, _, mode) if !mode.is_mut() => {}
+            _ => return false,
+        }
+    }
+    scalar
+}
+
 fn extract_function<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
@@ -7152,6 +7241,7 @@ fn extract_function<'tcx>(
     let arg_idents = tcx.fn_arg_idents(def_id);
 
     let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
+    let generic_record = is_generic && generic_record_input(tcx, &body);
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
@@ -7174,7 +7264,7 @@ fn extract_function<'tcx>(
             ]));
             continue;
         }
-        if !is_generic && !name.is_empty() {
+        if (!is_generic || generic_record) && !name.is_empty() {
             let mut observations = None;
             let shape = match ty.kind() {
                 _ if preserve && idx == 0 && ty.to_string() == "&mut (&mut [u8], usize)" => {
@@ -7190,6 +7280,7 @@ fn extract_function<'tcx>(
                         field_slots: vec![Some(0), Some(1), Some(2)],
                         nested_fields: HashMap::new(),
                         tagged_fields: HashMap::new(),
+                        slice_len_slots: HashMap::new(),
                         vec_len_slots: HashMap::new(),
                         field_variants: HashMap::new(),
                     })
@@ -7206,6 +7297,7 @@ fn extract_function<'tcx>(
                         field_slots: vec![Some(0), Some(1)],
                         nested_fields: HashMap::new(),
                         tagged_fields: HashMap::new(),
+                        slice_len_slots: HashMap::new(),
                         vec_len_slots: HashMap::new(),
                         field_variants: HashMap::new(),
                     })
@@ -7225,11 +7317,12 @@ fn extract_function<'tcx>(
                         field_slots,
                         nested_fields: HashMap::new(),
                         tagged_fields: HashMap::new(),
+                        slice_len_slots: HashMap::new(),
                         vec_len_slots: HashMap::new(),
                         field_variants: HashMap::new(),
                     })
                 }
-                _ => projected_inputs(tcx, def_id, *ty, &name),
+                _ => projected_inputs(tcx, def_id, *ty, &name, generic_record),
             };
             if let Some(Projection {
                 shared,
@@ -7239,6 +7332,7 @@ fn extract_function<'tcx>(
                 field_slots,
                 nested_fields,
                 tagged_fields,
+                slice_len_slots,
                 vec_len_slots,
                 field_variants,
             }) = shape {
@@ -7342,6 +7436,7 @@ fn extract_function<'tcx>(
                         field_slots,
                         nested_fields,
                         tagged_fields,
+                        slice_len_slots,
                         vec_len_slots,
                     }
                 } else {
@@ -7439,7 +7534,9 @@ fn extract_function<'tcx>(
     } else if is_unsafe {
         extraction_status = "unsupported";
         unsupported_reason = Some("unsafe functions are outside the scalar fragment".into());
-    } else if is_generic && (atomic_word.is_some() || !independent_literal_result(&body)) {
+    } else if is_generic && (atomic_word.is_some()
+        || (!(generic_record && projections.len() == 1) && !independent_literal_result(&body)))
+    {
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
     } else if facts.has_uninhabited_param {

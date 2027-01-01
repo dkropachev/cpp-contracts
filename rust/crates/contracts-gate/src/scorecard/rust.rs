@@ -8,6 +8,7 @@ use super::*;
 use contracts_frontend_rust::ContractMetadata;
 use contracts_schema::{is_valid_sha256_hex, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES};
 use contracts_verify::rust_mir::delegations::Delegations;
+use contracts_verify::rust_mir::functional::StructuredObligation;
 use contracts_verify::rust_mir::progress::CFG_RETURNS;
 use contracts_verify::{ActiveBoundary, TargetVerdict, VerificationDomain, VerificationReceipt};
 use std::fmt::Write;
@@ -278,6 +279,7 @@ impl RustTarget {
         compiler_sha256: String,
         delegations: Delegations,
         annotation: Option<&ContractMetadata>,
+        structured: Option<&StructuredObligation>,
     ) -> Result<Self, GateError> {
         use ProofStatus::{Conditional, Proved};
         let error = |msg: &str| invalid(format!("{}: {msg}", v.target_id));
@@ -344,14 +346,24 @@ impl RustTarget {
             }
             if let [name] = names.as_slice() {
                 if let Some(domain) = supporting_lemma(name) {
-                    if index != 0 || domain != v.domain {
+                    if index != 0 || structured.is_some() || domain != v.domain {
                         return Err(error("mismatched supporting lemma"));
                     }
                     auxiliary = true;
                     continue;
                 }
             }
-            let domain = source_domain(names).ok_or_else(|| error("unknown source theorem"))?;
+            // Freshly reconstructed structured obligations include the exact
+            // AnTT input digest. Never identify them from a theorem prefix.
+            let primary = structured.filter(|_| index == 0);
+            let domain = match primary {
+                Some(expected) => annotation
+                    .and_then(|meta| {
+                        expected.checked_domain(&v.target_id, meta, &v.active_boundaries, check)
+                    })
+                    .ok_or_else(|| error("mismatched structured functional evidence"))?,
+                None => source_domain(names).ok_or_else(|| error("unknown source theorem"))?,
+            };
             // The verifier classifies a scalar succeeds proof with a trivial
             // postcondition as exit safety after fresh annotation extraction.
             let domain = if names[0] == "obligations.source_contract"
@@ -391,10 +403,14 @@ impl RustTarget {
                     return Err(error("missing or promoted unsafe premise"));
                 }
             }
-            // A scalar source contract proves succeeds and its postcondition.
-            // An isolated field or collection equation cannot discharge exits.
-            checked_exits |= proves_exits(&names[0]);
-            if !functional_domain(domain) || names[0] == "obligations.source_contract" {
+            // Whole-trace sequence proofs check every possible bounds
+            // failure. Other structured transfers need an independent exit proof.
+            let whole_trace = primary.is_some_and(StructuredObligation::checks_exits);
+            checked_exits |= whole_trace || proves_exits(&names[0]);
+            if !functional_domain(domain)
+                || names[0] == "obligations.source_contract"
+                || whole_trace
+            {
                 dimensions
                     .safety
                     .proofs
@@ -406,6 +422,14 @@ impl RustTarget {
                     .proofs
                     .insert(check.receipt_sha256.clone(), names.clone());
             }
+        }
+        if checked
+            && structured.is_some_and(|s| !s.checks_exits())
+            && !shown
+                .iter()
+                .any(|name| name.as_str() == "obligations.exits_panic_free_ok")
+        {
+            return Err(error("missing independent structured exit proof"));
         }
         let progress = &v.progress;
         if progress.outcome.is_discharged() == dimensions.progress.proofs.is_empty()
@@ -577,6 +601,7 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
                 || n == 0
                 || build.delegations.len() != n
                 || build.annotations.len() != n
+                || build.structured.len() != n
             {
                 return Err(invalid("incomplete feature build"));
             }
@@ -595,6 +620,7 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
                     build.compiler_sha256.clone(),
                     build.delegations[i].clone(),
                     annotation,
+                    build.structured[i].as_ref(),
                 )?;
                 if let Some(ub) = annotation.and_then(|a| a.unsafe_boundary.as_ref()) {
                     unsafe_assumptions.insert(id.clone(), ub.id.clone());
@@ -665,6 +691,7 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
                 || !contracts_schema::is_valid_sha256_hex(&build.compiler_sha256)
                 || build.target_ids.len() != build.annotations.len()
                 || build.target_ids.len() != build.delegations.len()
+                || build.target_ids.len() != build.structured.len()
                 || consume(&build.target_ids)?.1 != 0
             {
                 return Err(invalid("incomplete dependency parent build"));
@@ -750,6 +777,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 || build.crate_name.trim().is_empty()
                 || build.target.is_empty()
                 || build.annotations.len() != build.target_ids.len()
+                || build.structured.len() != build.target_ids.len()
                 || build.target_ids.is_empty()
                 || !is_valid_sha256_hex(&build.compiler_sha256)
                 || !seen.insert((
@@ -784,15 +812,18 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
             {
                 return Err(invalid(format!("duplicate compiler digest in {name}")));
             }
-            for ((id, links), annotation) in build
-                .target_ids
-                .iter()
-                .zip(&build.delegations)
-                .zip(&build.annotations)
-            {
+            for (i, id) in build.target_ids.iter().enumerate() {
                 if id.trim().is_empty()
                     || inventory
-                        .insert(id, (&build.compiler_sha256, links, annotation.as_ref()))
+                        .insert(
+                            id,
+                            (
+                                &build.compiler_sha256,
+                                &build.delegations[i],
+                                build.annotations[i].as_ref(),
+                                build.structured[i].as_ref(),
+                            ),
+                        )
                         .is_some()
                 {
                     return Err(invalid(format!(
@@ -805,14 +836,20 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         let mut counts = Dimensions::default();
         let mut specifications = SpecRichnessSummary::default();
         for verdict in &receipt.verdicts {
-            let (digest, links, annotation) =
+            let (digest, links, annotation, structured) =
                 inventory.remove(&verdict.target_id).ok_or_else(|| {
                     invalid(format!(
                         "unmatched or duplicate target {} in {name}",
                         verdict.target_id
                     ))
                 })?;
-            let target = RustTarget::read(verdict, digest.clone(), links.clone(), annotation)?;
+            let target = RustTarget::read(
+                verdict,
+                digest.clone(),
+                links.clone(),
+                annotation,
+                structured,
+            )?;
             target.specification.record(&mut specifications);
             counts.record(&target.dimensions);
             builds
@@ -1037,6 +1074,9 @@ mod tests {
             source_domain(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         };
         assert_eq!(domain(&[]), None);
+        assert_eq!(domain(&["obligations.collection_buffer_window_ok"]), None);
+        assert_eq!(domain(&["obligations.map_put_frame_ok"]), None);
+        assert_eq!(domain(&["obligations.sequence_forged"]), None);
         assert_eq!(domain(&POLL), None);
         assert_eq!(domain(&[CFG_RETURNS]), None);
         assert_eq!(

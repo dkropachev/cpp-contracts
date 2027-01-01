@@ -71,6 +71,8 @@ pub struct RustBuild {
     /// Metadata from the same rustc definitions, in target_ids order.
     pub annotations: Vec<Option<contracts_frontend_rust::ContractMetadata>>,
     pub delegations: Vec<crate::rust_mir::delegations::Delegations>,
+    /// Expected structured theorems reconstructed from the same compiler pass.
+    pub structured: Vec<Option<crate::rust_mir::functional::StructuredObligation>>,
 }
 
 /// Deterministic, canonical JSON verification report with SHA-256 integrity seal.

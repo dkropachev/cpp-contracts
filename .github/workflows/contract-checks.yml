@@ -152,6 +152,10 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [libraries, rust-replay, cli, commands]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,8 +180,9 @@ jobs:
             rust/target
             rust/driver/target
             rust/target-container
-          key: container-proof-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/driver/Cargo.lock', 'environment/toolchain.lock.json') }}
+          key: container-proof-${{ matrix.suite }}-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/driver/Cargo.lock', 'environment/toolchain.lock.json') }}
           restore-keys: |
+            container-proof-${{ matrix.suite }}-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
             container-proof-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
             host-cargo-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
       - name: Verify accepted proof image, host resources, and prepare pinned Rust tools in parallel
@@ -212,7 +217,7 @@ jobs:
             echo "The pulled image config differs from the accepted local image."
             exit 1
           fi
-      - name: Run all container-backed proof tests and CLI suites in pinned container
+      - name: Run ${{ matrix.suite }} in the pinned proof container
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE || 'ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e' }}
         run: |
@@ -232,6 +237,7 @@ jobs:
             -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_INCREMENTAL=0 \
             -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e PROOF_SUITE=${{ matrix.suite }} \
             -e CARGO_NET_OFFLINE=true \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
@@ -242,44 +248,55 @@ jobs:
             -e "PATH=$CONTAINER_PATH" \
             "$PROOF_IMAGE" \
             bash -euo pipefail -c '
-              cargo test --manifest-path rust/Cargo.toml --locked \
-                -p contracts-antt \
-                -p contracts-frontend-cpp \
-                -p contracts-frontend-rust \
-                -p contracts-verify \
-                -p contracts-incremental \
-                -p contracts-exec \
-                -p contracts-gate
+              case "$PROOF_SUITE" in
+                libraries)
+                  cargo test --manifest-path rust/Cargo.toml --locked \
+                    -p contracts-antt \
+                    -p contracts-frontend-cpp \
+                    -p contracts-frontend-rust \
+                    -p contracts-verify \
+                    -p contracts-incremental \
+                    -p contracts-exec \
+                    -p contracts-gate
+                  ;;
+                rust-replay)
+                  RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify \
+                      --test rust_nested_replay --test rust_standalone --test rust_ranked -- --ignored
+                  CPP_CONTRACTS_DRIVER_BIN=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+                      --test rust_replay -- --ignored
+                  RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+                      --test rust_sequences -- --ignored
+                  ;;
+                cli)
+                  # Match the installed binaries used by downstream C++ repositories.
+                  ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp -p contracts-cli
+                  ;;
+                commands)
+                  cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
+                  CLI=/workspace/rust/target-container/debug/contracts
+                  bash rust/crates/contracts-cli/tests/rust_boolean.sh "$CLI" \
+                    /workspace/rust/driver/target/debug/cpp-contracts-rustc-driver
 
-              RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
-                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify \
-                  --test rust_nested_replay --test rust_standalone --test rust_ranked -- --ignored
-              CPP_CONTRACTS_DRIVER_BIN=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
-                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
-                  --test rust_replay -- --ignored
-
-              # Match the installed binaries used by downstream C++ repositories.
-              ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
-                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp -p contracts-cli
-
-              cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
-              CLI=/workspace/rust/target-container/debug/contracts
-              bash rust/crates/contracts-cli/tests/rust_boolean.sh "$CLI" \
-                /workspace/rust/driver/target/debug/cpp-contracts-rustc-driver
-
-              "$CLI" --container never verify --suite all --json > build/ci/proof/verify.json
-              "$CLI" --container never mutate --suite all --json > build/ci/proof/mutate.json
-              "$CLI" --container never exec ir --json > build/ci/proof/exec-ir.json
-              "$CLI" --container never exec x86 --json > build/ci/proof/exec-x86.json
-              "$CLI" --container never exec conc --json > build/ci/proof/exec-conc.json
-              "$CLI" --container never exec matrix --json > build/ci/proof/exec-matrix.json
-              "$CLI" --container never exec matrix --repo rust --json > build/ci/proof/exec-matrix-rust.json
+                  "$CLI" --container never verify --suite all --json > build/ci/proof/verify.json
+                  "$CLI" --container never mutate --suite all --json > build/ci/proof/mutate.json
+                  "$CLI" --container never exec ir --json > build/ci/proof/exec-ir.json
+                  "$CLI" --container never exec x86 --json > build/ci/proof/exec-x86.json
+                  "$CLI" --container never exec conc --json > build/ci/proof/exec-conc.json
+                  "$CLI" --container never exec matrix --json > build/ci/proof/exec-matrix.json
+                  "$CLI" --container never exec matrix --repo rust --json > build/ci/proof/exec-matrix-rust.json
+                  ;;
+                *) echo "Unknown proof suite $PROOF_SUITE" >&2; exit 2 ;;
+              esac
             '
       - name: Retain container proof evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: contract-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          name: contract-proof-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci/proof
           compression-level: 5
           retention-days: 14

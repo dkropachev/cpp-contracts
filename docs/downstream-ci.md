@@ -202,7 +202,7 @@ full Rattle/Bazel MIR targets:
 ## Repository CI Structure
 
 Within `dkropachev/cpp-contracts`, [`.github/workflows/contract-checks.yml`](../.github/workflows/contract-checks.yml)
-runs three parallel jobs with Cargo/target caching and PR concurrency cancellation:
+runs parallel jobs with Cargo caching and cancels superseded PR runs.
 
 - `host-checks`: workflow/toolchain policy verification,
   workspace Clippy (`-D warnings`), workspace unit/integration tests (including
@@ -211,11 +211,12 @@ runs three parallel jobs with Cargo/target caching and PR concurrency cancellati
 - `nightly-driver-and-miri`: pinned `nightly-2026-08-20` with `rustc-dev` and Miri
   across the concurrency/collections/boundaries/exits fixtures, pinned
   `cpp-contracts-rustc-driver` build, and live `contracts-frontend-rust` tests.
-- `container-proof-suite`: pulls the pinned accepted toolchain image once (in
-  parallel with building `cpp-contracts-rustc-driver`), then runs all
-  container-backed dual-kernel proof tests and `contracts-cli` verification,
-  mutation, IR/x86/concurrency, and executable matrix suites in a single
-  hardened network-isolated container invocation.
+- `container-proof-suite` runs four jobs in parallel. Each job checks the
+  pinned image and runs in a hardened container with networking disabled.
+  The jobs cover library tests, live Rust replay, CLI tests and end-to-end
+  commands. The last job runs the Boolean contracts, verification, mutation,
+  IR, x86, concurrency and executable matrix checks. Each job retains its
+  own proof evidence. A failure leaves the other jobs running.
 
 ### Production C++ method checks
 

@@ -157,6 +157,14 @@ cargo +stable test --manifest-path rust/Cargo.toml --locked --release \
   original argument index and type, borrow mode, field order and scalar
   bindings. Assignment to an owned field updates only that symbolic path.
   The backend checks the resulting scalar expression for every entry state.
+- Two generic cases admit a type-independent scalar proof. A function
+  taking shared references can return a literal without reading an input.
+  A function taking one owned record can compute a scalar result from its
+  integer and Boolean fields. Other fields must be shared references and
+  have no symbolic value. Reading one fails lowering. This case excludes
+  destructors, calls, inline assembly and constants requiring substitution.
+  Both use the actual MIR and signature. Neither establishes machine-code
+  preservation for any instantiation.
 - By-value enums, including `Option` and `Result`, can be matched if tags
   start at zero and each variant has at most one integer field. The theorem
   restricts the logical tag to the actual variants. Payload reads require
@@ -207,8 +215,8 @@ cargo +stable test --manifest-path rust/Cargo.toml --locked --release \
   It keeps assertions even for discarded results. Each expanded path records
   the call span, argument digest and the identity and fingerprints of the
   callee. The statement budget is 4096 per expanded caller.
-- Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
-  `async fn`, generics, reborrows, escaping references, other destructors, nested records,
+- The scalar fragment reports `unsupported` for `unsafe fn`, `unsafe { ... }` blocks,
+  `async fn`, other generics, reborrows, escaping references, other destructors, nested records,
   other inductive loops and unmodeled calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
 

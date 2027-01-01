@@ -1,5 +1,106 @@
 # Collection and shared ownership proofs
 
+## Inline MIR contracts for sequence operations
+
+Use the [inline contract macro](rust-contracts.md) on a function in the
+crate being verified. The same contract applies to a mutable slice or a
+mutable `Vec` of unsigned integers.
+
+```rust
+#[contract(
+    requires(buf.len >= 3), modifies(buf),
+    ensures(result == old(buf[1]) && replaced(buf[1], x))
+)]
+pub fn replace(buf: &mut [u8], x: u8) -> u8 {
+    let prev = buf[1];
+    buf[1] = x;
+    prev
+}
+
+#[contract(modifies(it), ensures(result == old(it.get(0)) && it == old(it.tail())))]
+pub fn advance<'a>(it: &mut std::slice::Iter<'a, u8>) -> Option<&'a u8> {
+    it.next()
+}
+```
+
+`replaced(buf[k], x)` requires exactly one write to index `k` with the
+second argument's value. All other cells, their order and the length must
+stay unchanged. Use the shown conjunction to require the previous value
+as the return. The length lower bound must imply the requested index is
+valid. For an immutable read, use `requires(buf.len >= 1)` with
+`ensures(result == buf[0])`. The arguments can have other names.
+
+The iterator contract observes the sequence of remaining references.
+`get(0)` returns the first reference or `None`. The tail of an empty
+sequence is empty. A nonempty step must return the original first
+reference and leave exactly the suffix. The equation quantifies over all
+cells. In particular, a singleton step leaves an empty sequence.
+
+### Evidence and limits
+
+The rustc driver follows each local, reference, field, checked index,
+load, store and call destination on the unique path to return. A proof
+requires a complete path through all blocks. The
+[AnTT definitions](../rust/crates/contracts-antt/antt/verification/Structured.antt)
+evaluate each bounds check, the result, the final ordered cells and the
+sequence of writes. For an indexed update the proof quantifies over a
+prefix of the required length and an arbitrary suffix. This checks
+preservation beyond every index observed in the function. The same
+model checks record reconstruction from unsigned fields in declaration
+order against `copy_of(arg0)`.
+
+Vector indexing and iterator advancement use the traits, concrete
+implementation identities and receiver types that rustc resolves.
+The contracts for these standard library operations remain explicit
+external assumptions, so the results are conditional. Intrinsic slice
+operations and direct record transfers need no such assumptions.
+Each proof records the MIR digest, block and statement locations,
+lowered equation and kernel receipt. Counterexamples include the
+violated obligation, path, input and observed bindings. To expose
+constant substitutions, replay assigns different values to each input
+and skips literals in the trace. Only the quantified equation can prove
+the contract. A failed kernel check retains the equation and the MIR
+observation even when replay has no concrete witness.
+
+On a cache hit the verifier regenerates the projects from the current
+compiler evidence and contract. It checks the theorem names and source
+digests against the kernel receipts, replays the external assumptions
+and checks any independent exit obligation. A new counterexample, an
+unsupported operation or a missing proof invalidates the previous
+success even if the cache entry itself has a valid checksum.
+
+The scorecard reconstructs the expected theorem and input digest from
+each fresh build and checks its premises. These checks grant no approval,
+progress or executable preservation credit. Acceptance still requires
+[independent review](expectations.md#review-and-acceptance) against a
+trusted integration baseline.
+
+The sequence model accepts straight-line operations over unsigned
+integer cells, literal indices, records of up to 64 fields, a required
+prefix of 1 to 64 cells and at most 128 events. The input sequence can
+be arbitrarily long. Unsupported statements, unresolved calls, custom
+iterators and incomplete traces cannot discharge this obligation.
+Standalone window, map, set and codec lemmas give no source credit
+for matching method names or operation counts.
+
+### Reproduce the checks
+
+Inside the pinned proof image, run the live CLI test from the verifier
+checkout. It compiles and executes empty, singleton and longer examples,
+compares clean and cached receipts, and compiles each mutation separately.
+It also checks rejection of missing evidence, a substituted proof and
+removed external assumptions.
+
+```sh
+git rev-parse HEAD
+(cd rust/driver && cargo build --locked)
+RUSTC_RECEIPT_DRIVER="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+    cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_sequences -- --ignored --nocapture
+```
+
+## Shared ownership proofs
+
 The [Rust fixture](../tests/fixtures/collections/src/lib.rs) moves opaque
 inputs through one `Vec<Arc<T>>`. The native Rust source adapter in
 `contracts-frontend-rust` reads rustc MIR, and the
