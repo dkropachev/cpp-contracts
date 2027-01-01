@@ -2,6 +2,7 @@
 //! The target specifies the observation boundary and component contracts.
 //! Only the live program determines transitions.
 mod execute;
+mod progress;
 mod proof;
 use super::*;
 use contracts_frontend_cpp::transitions::effects::{Effect, Program};
@@ -38,6 +39,8 @@ struct Component {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Model {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response: Option<progress::Response>,
     resource: String,
     sidecar_sha256: String,
     owner: String,
@@ -97,6 +100,15 @@ impl Model {
                 .any(|(op, m)| model.operations.get(op).is_none_or(|c| c.method != *m))
         {
             return Err("incomplete resource mapping".to_owned().into());
+        }
+        if let Binding::Transition { fairness, .. } = &e.binding {
+            if !fairness.is_empty() {
+                model
+                    .response
+                    .as_ref()
+                    .ok_or_else(|| ScalarError::Unsupported("missing progress binding".into()))?
+                    .validate(root, inputs, &model, e, i)?;
+            }
         }
         Ok(Some(model))
     }

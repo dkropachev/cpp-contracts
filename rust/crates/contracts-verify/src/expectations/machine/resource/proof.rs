@@ -553,18 +553,38 @@ impl Model {
         } else {
             None
         };
+        let response = match &e.binding {
+            Binding::Transition { fairness, .. } if !fairness.is_empty() => self.response.as_ref(),
+            _ => None,
+        };
+        let mut step_goals = BTreeMap::new();
         let mut proof = Evidence::default();
         let mut order = i.methods.keys().collect::<Vec<_>>();
         if let Some((method, _)) = edit {
             order.sort_by_key(|op| i.methods[*op].symbol != method.symbol);
         }
         for op in order {
+            let goal = if response.is_some() {
+                step_goals
+                    .entry(op.clone())
+                    .or_insert_with(|| progress::Response::step(e, self.operations[op].role))
+            } else {
+                e
+            };
             proof
-                .operation(self, op, e, &image, original.as_ref())
+                .operation(self, op, goal, &image, original.as_ref())
                 .map_err(ScalarError::Unsupported)?;
             if edit.is_some() && proof.check.violation.is_some() {
                 break;
             }
+        }
+        if response.is_some()
+            && edit.is_some()
+            && (proof.check.violation.is_some() || proof.divergence.is_some())
+        {
+            return Err(ScalarError::Unsupported(
+                "changed step needs a fair temporal trace".into(),
+            ));
         }
         let check = proof.check;
         let source = match edit {
@@ -627,6 +647,9 @@ impl Model {
         if edit.is_some() {
             evidence["kernel_conditions"] = json!(certified);
         } else {
+            if let Some(response) = response {
+                evidence["progress"] = response.prove(&digest, &evidence["kernel"], &step_goals)?;
+            }
             evidence["passed"] = json!(true);
             evidence["programs"] = json!(image);
         }

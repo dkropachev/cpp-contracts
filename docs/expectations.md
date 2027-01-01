@@ -240,3 +240,28 @@ maps every condition to its theorem and binds the complete condition list
 to the freshly compiled programs and kernel batches. For a refutation the
 edited program must also reach the observation. An incomplete classification
 cannot establish equivalence.
+
+### Conditional completion
+
+For a counted resource, the optional `response` entry names two distinct
+Boolean fairness variables, an eventual completion observation, a protocol
+file and a response claim. The trigger is `closed`. The only supported
+extra assumption is the nonnegative count bound. The implementation must
+include every operation in the reviewed projection. The protocol must
+produce a counterexample for the named response when each service is
+removed independently. These are model checks.
+
+The source proof checks the seal step and every subsequent operation.
+A closed resource stays closed. A zero count implies readiness. Only
+retention can increase the count and each matching release strictly
+decreases it. These are obligations on fresh program paths and on the
+projected contracts. The receipt records each step goal.
+
+The progress theorem quantifies over traces of arbitrary duration starting
+at a closed observation. Finitely many additional copies give a time after
+which the count cannot increase. Eventual return of every registration
+supplies a future matching release whenever the count is positive.
+Induction on the count at that time produces a time with a ready result.
+The proof permits arbitrary finite waits and gives no deadline. Its kernel
+receipt binds the checked step receipts and service mapping. A changed
+step alone cannot establish a temporal counterexample.

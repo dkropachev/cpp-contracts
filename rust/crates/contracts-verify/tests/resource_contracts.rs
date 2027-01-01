@@ -11,18 +11,19 @@ struct Depot {
   unsigned long units = 0;
   std::optional<Bell> bell;
   Depot() noexcept {}
-  bool reserve() noexcept { ++units; return true; }
+  bool reserve() noexcept { if (bell) return false; ++units; return true; }
   Bell *finish() noexcept { bell = std::make_optional(Bell()); if (!units) bell->ring(); return bell->status(); }
   struct Pass {
     Depot *depot;
     Pass(Depot& store) : depot(&store) { ++depot->units; }
+    Pass(const Pass& old) noexcept : depot(old.depot) { if (depot) ++depot->units; }
     Pass(Pass&& old) noexcept : depot(std::exchange(old.depot, nullptr)) {}
     void cancel() noexcept { if (depot) { --depot->units; if (!depot->units && depot->bell) { depot->bell->ring(); } if (std::exchange(depot,nullptr)) { } } }
   };
 };
 "#;
 
-fn fixture(root: &Path) -> (Implementation, Value) {
+fn fixture(root: &Path) -> (Implementation, Value, Method) {
     fs::write(root.join("source.cc"), SOURCE).unwrap();
     let mut sidecar = String::new();
     let mut bind = |name: &str, scope: &str, symbol: &str, signature: &str, pattern: &str| {
@@ -67,6 +68,13 @@ fn fixture(root: &Path) -> (Implementation, Value) {
         "Bell *() noexcept",
         "Bell *finish",
     );
+    let copy = bind(
+        "Pass",
+        "Depot::Pass",
+        "_ZN5Depot4PassC1ERKS0_",
+        "void (const Pass &) noexcept",
+        "Pass(const Pass&",
+    );
     let cancel = bind(
         "cancel",
         "Depot::Pass",
@@ -92,7 +100,7 @@ fn fixture(root: &Path) -> (Implementation, Value) {
         resource_model: Some("object.json".into()),
         methods: [("cancel".into(), cancel)].into(),
     };
-    (binding, model)
+    (binding, model, copy)
 }
 
 fn check(
@@ -121,7 +129,7 @@ fn check(
 fn resource_observations_require_live_updates_and_sufficient_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (binding, mut model) = fixture(root);
+    let (binding, mut model, _) = fixture(root);
     let original = model.clone();
     model["operations"]["cancel"]["ensures"] = json!("!next_live");
     let result = check(root, &binding, &model, None).unwrap();
@@ -176,7 +184,7 @@ fn release_covers_the_full_unsigned_range_and_mutants_need_a_checked_prefix() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (binding, model) = fixture(root);
+    let (binding, model, _) = fixture(root);
     let result = check(root, &binding, &model, Some(ReceiverCampaign::Diagnostics)).unwrap();
     let safety = &result["safety"];
     assert_eq!(safety["passed"], true, "{}", safety["gaps"]);
@@ -205,4 +213,87 @@ fn release_covers_the_full_unsigned_range_and_mutants_need_a_checked_prefix() {
         true
     );
     assert_eq!(fs::read_to_string(root.join("source.cc")).unwrap(), SOURCE);
+}
+
+#[test]
+fn response_requires_both_services_and_all_closed_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut binding, mut model, copy) = fixture(root);
+    model["copy"] = json!(copy);
+    let cancel = &mut model["operations"]["cancel"];
+    cancel["ensures"] = json!(format!(
+        "{} && next_closed == closed && ready == (next_closed && next_count == 0)",
+        cancel["ensures"].as_str().unwrap()
+    ));
+    for (name, key, role, requires, ensures) in [
+        ("seal","seal","seal","!closed","next_closed && next_count == count && ready == (count == 0)"),
+        ("reserve","manual","attempt","closed || count < 18446744073709551615","next_closed == closed && (!closed || next_count == count) && ready == (next_closed && next_count == 0)"),
+        ("retain","copy","retain","!live || count < 18446744073709551615","next_closed == closed && ready == (next_closed && next_count == 0)"),
+    ] {
+        let method=model[key].clone();
+        binding.methods.insert(name.into(),serde_json::from_value(method.clone()).unwrap());
+        model["operations"][name]=json!({"role":role,"method":method,"requires":requires,"ensures":ensures});
+    }
+    model.as_object_mut().unwrap().remove("copy");
+    model["response"] = json!({"finite_copies":"finite","matching_release":"service",
+        "eventual":"done","protocol":"jobs.json","claim":"finish"});
+    fs::write(root.join("object.json"), model.to_string()).unwrap();
+    let spec = json!({
+        "name":"service after last arrival","states":["open","waiting","done"],
+        "initial":0,"terminal":[2],
+        "transitions":[{"from":0,"event":"retain","to":0},{"from":0,"event":"last","to":1},
+            {"from":1,"event":"idle","to":1},{"from":1,"event":"cancel","to":2}],
+        "services":[
+            {"name":"finite","events":["last"],"provider":{"kind":"environment","assumption":"Only finitely many more copies."}},
+            {"name":"service","events":["cancel"],"provider":{"kind":"environment","assumption":"Each ticket is eventually returned."}}],
+        "claims":[{"kind":"response","name":"finish","trigger":[0],"target":[2],"services":["finite","service"]}]
+    });
+    fs::write(root.join("jobs.json"), spec.to_string()).unwrap();
+    let flags = ["-std=c++20".to_owned()];
+    let mut inputs = CompilationInputs::default();
+    let mut record = inputs
+        .record_methods(root, &binding, "dev", &flags, None)
+        .unwrap();
+    let mut prove = |fairness: &[&str], binding: &Implementation| {
+        let e=serde_json::from_value(json!({
+            "id":"completion","behavior":"Outstanding units eventually reach zero after sealing.",
+            "profiles":["dev"],"assumptions":["count >= 0"],"exclusions":[],"evidence":["object.json","jobs.json"],
+            "require_executable":false,"trigger":"closed","property":"done",
+            "binding":{"kind":"transition","variables":{"count":"integer","closed":"bool","done":"bool","finite":"bool","service":"bool"},
+            "operations":binding.methods.keys().collect::<Vec<_>>(),"fairness":fairness,"implementation":binding}
+        })).unwrap();
+        record.assess_receiver(&mut inputs, root, &e, "dev", &flags, None)
+    };
+    for single in [["finite"], ["service"]] {
+        assert!(matches!(
+            prove(&single, &binding),
+            Err(ScalarError::Unsupported(_))
+        ));
+    }
+    let both = ["finite", "service"];
+    let mut incomplete = binding.clone();
+    incomplete.methods.remove("reserve");
+    assert!(matches!(
+        prove(&both, &incomplete),
+        Err(ScalarError::Unsupported(_))
+    ));
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+        return;
+    }
+    let receipt = prove(&both, &binding).unwrap().receipt;
+    let safety = &receipt["safety"];
+    assert_eq!(safety["passed"], true, "{}", safety["gaps"]);
+    let proof = &receipt["progress"];
+    assert_eq!(
+        proof["steps"].as_object().unwrap().len(),
+        binding.methods.len()
+    );
+    assert_eq!(
+        proof["kernel"]["dual_kernel"]["shown_theorems"],
+        json!(["progress.segment", "progress.bound", "progress.response"])
+    );
+    assert_eq!(proof["kernel"]["dual_kernel"]["axioms_none_count"], 3);
+    inputs.verify_live().unwrap();
 }
