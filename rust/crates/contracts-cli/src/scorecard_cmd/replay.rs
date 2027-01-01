@@ -4,6 +4,7 @@ use super::*;
 use crate::cli::VerifyArgs;
 use crate::verify_cmd::{resolve_toolchain, verify_rust_manifest};
 use contracts_antt::AnTTRunner;
+use contracts_incremental::{evaluate_budgets, BudgetThresholds};
 use contracts_verify::{VerificationEngine, VerificationReceipt};
 
 fn compare(submitted: &VerificationReceipt, live: &VerificationReceipt) -> Result<(), String> {
@@ -45,7 +46,12 @@ fn compare(submitted: &VerificationReceipt, live: &VerificationReceipt) -> Resul
     Ok(())
 }
 
-pub(super) fn check(cli: &Cli, verify: &Value, target_dir: Option<&Path>) -> Result<(), String> {
+pub(super) fn check(
+    cli: &Cli,
+    verify: &Value,
+    target_dir: Option<&Path>,
+    cache_report: Option<&Path>,
+) -> Result<Vec<Value>, String> {
     let root = resolve_root(cli)?;
     let config = try_load_optional_config(cli, &root)?
         .filter(|cfg| cfg.project.language == ProjectLanguage::Rust && !cfg.profiles.is_empty())
@@ -81,19 +87,24 @@ pub(super) fn check(cli: &Cli, verify: &Value, target_dir: Option<&Path>) -> Res
         ));
     }
     let toolchain = resolve_toolchain(None, None, None)?;
-    let runner = AnTTRunner::new(toolchain.clone()).with_project_cache();
-    let mut engine = VerificationEngine::new(runner)
-        .with_check_error_sources(true)
-        .with_deny_anti_masking(config.lints.as_ref().is_some_and(|l| l.deny_anti_masking));
-    let registry = root.join(&config.boundaries.registry);
-    if !config.boundaries.registry.is_empty() {
-        let (registry, _) = load_registry(&registry, &root, false).map_err(|e| e.to_string())?;
-        engine = engine.with_boundaries(registry, root.clone());
-    }
-    // Keep replay independent of all submitted proof caches. The runner can
-    // still share identical kernel projects within this invocation.
-    let work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let make_engine = || -> Result<_, String> {
+        let runner = AnTTRunner::new(toolchain.clone()).with_project_cache();
+        let mut engine = VerificationEngine::new(runner)
+            .with_check_error_sources(true)
+            .with_deny_anti_masking(config.lints.as_ref().is_some_and(|l| l.deny_anti_masking));
+        let registry = root.join(&config.boundaries.registry);
+        if !config.boundaries.registry.is_empty() {
+            let (registry, _) =
+                load_registry(&registry, &root, false).map_err(|e| e.to_string())?;
+            engine = engine.with_boundaries(registry, root.clone());
+        }
+        Ok(engine)
+    };
+    let mut measurements = BTreeMap::new();
+    let mut budgets = Vec::new();
     for (name, profile) in &config.profiles {
+        // Never import proof caches or share projects across measured passes.
+        let work = tempfile::tempdir().map_err(|e| e.to_string())?;
         let submitted: VerificationReceipt =
             serde_json::from_value(reports[name.as_str()].clone()).map_err(|e| e.to_string())?;
         let args = VerifyArgs {
@@ -106,23 +117,73 @@ pub(super) fn check(cli: &Cli, verify: &Value, target_dir: Option<&Path>) -> Res
             target_dir: target_dir.map(Path::to_path_buf),
             ..Default::default()
         };
-        let live = verify_rust_manifest(
-            cli,
-            &root,
-            &args,
-            &engine,
-            &toolchain,
-            Some(&config),
-            Path::new("Cargo.toml"),
-        )?;
+        let run = || {
+            verify_rust_manifest(
+                cli,
+                &root,
+                &args,
+                &make_engine()?,
+                &toolchain,
+                Some(&config),
+                Path::new("Cargo.toml"),
+            )
+        };
+        let (live, cold) = run()?;
         compare(&submitted, &live)?;
+        if cache_report.is_some() {
+            let (cached, warm) = run()?;
+            if live != cached || submitted != live {
+                return Err(format!(
+                    "submitted, clean and warm Rust receipts differ for {name}"
+                ));
+            }
+            let cold = cold.ok_or("missing clean Rust measurements")?;
+            let warm = warm.ok_or("missing warm Rust measurements")?;
+            let thresholds = config
+                .budgets
+                .as_ref()
+                .map(BudgetThresholds::from_config)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let evaluation = evaluate_budgets(&cold, Some(&warm), None, &thresholds)
+                .map_err(|e| e.to_string())?;
+            measurements.insert(
+                name,
+                json!({
+                    "receipt_sha256": live.receipt_sha256,
+                    "cold": cold, "warm": warm, "budget": evaluation,
+                }),
+            );
+            budgets.push(json!(evaluation));
+        }
     }
-    Ok(())
+    if let Some(path) = cache_report {
+        contracts_schema::atomic_write_json(path, &measurements).map_err(|e| e.to_string())?;
+    }
+    Ok(budgets)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_replay_requires_the_build_root_and_rejects_imported_timings() {
+        use clap::Parser;
+        let args = [
+            "contracts",
+            "scorecard",
+            "--verify",
+            "report.json",
+            "--rust-cache-report",
+            "cache.json",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        let with_root = args.into_iter().chain(["--rust-target-dir", "target"]);
+        assert!(Cli::try_parse_from(with_root.clone()).is_ok());
+        assert!(Cli::try_parse_from(with_root.chain(["--budget", "imported.json"])).is_err());
+    }
 
     // No generated evidence or canned verdicts. Run alongside verification
     // with the all-target report just produced from the production workspace.

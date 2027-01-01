@@ -164,7 +164,7 @@ pub(crate) fn run(
                 target_dir: target_dir.map(Path::to_path_buf),
                 ..Default::default()
             };
-            let fresh = verify_rust_manifest(
+            let (fresh, _) = verify_rust_manifest(
                 cli,
                 root,
                 &args,

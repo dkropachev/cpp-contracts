@@ -378,8 +378,9 @@ pub fn run<W1: Write, W2: Write>(
     let is_rust_reports = verify_vals
         .iter()
         .all(|v| v.get("kind").and_then(Value::as_str) == Some("contracts-verification-report"));
-    let verify_val: Value = if is_rust_reports
-        && (verify_vals.len() > 1
+    let mut verify_val: Value = if is_rust_reports
+        && (args.rust_cache_report.is_some()
+            || verify_vals.len() > 1
             || !dep_verify_vals.is_empty()
             || !budget_vals.is_empty()
             || !boundary_classes.is_empty())
@@ -401,7 +402,33 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::ToolOrIntegrityError;
     };
 
-    let card = match build_scorecard_from_reports(
+    let limits = match args.rust_limits.as_deref().map(limits::load).transpose() {
+        Ok(limits) => limits,
+        Err(e) => {
+            let _ = writeln!(err, "contracts scorecard: invalid Rust limits: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    };
+    let rust = matches!(verify_val["kind"].as_str(), Some("contracts-verification-report" | "rust-verification-bundle"));
+    if args.replay_rust
+        || args.compact_rust_baseline
+        || args.rust_target_dir.is_some()
+        || limits.is_some()
+        || (args.fail_on_regression && rust)
+    {
+        match replay::check(
+            cli, &verify_val, args.rust_target_dir.as_deref(), args.rust_cache_report.as_deref(),
+        ) {
+            Ok(budgets) if args.rust_cache_report.is_some() => verify_val["budgets"] = json!(budgets),
+            Ok(_) => (),
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: Rust replay failed: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    }
+
+    let mut card = match build_scorecard_from_reports(
         &verify_val,
         matrix_val.as_ref(),
         vc_benchmark_val.as_ref(),
@@ -416,20 +443,16 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    let limits = match args.rust_limits.as_deref().map(limits::load).transpose() {
-        Ok(limits) => limits,
-        Err(e) => {
-            let _ = writeln!(err, "contracts scorecard: invalid Rust limits: {e}");
-            return ExitCode::ToolOrIntegrityError;
-        }
-    };
-    if args.replay_rust || args.compact_rust_baseline || args.rust_target_dir.is_some() || limits.is_some()
-        || (args.fail_on_regression && !card.rust_profiles.is_empty())
-    {
-        if let Err(e) = replay::check(cli, &verify_val, args.rust_target_dir.as_deref()) {
-            let _ = writeln!(err, "contracts scorecard: Rust replay failed: {e}");
-            return ExitCode::ToolOrIntegrityError;
-        }
+    if args.rust_cache_report.is_some() {
+        card.integrity.replay_equivalent = Some(true);
+        card.fingerprint.clear();
+        card.fingerprint = match contracts_schema::canonical_json_sha256(&card) {
+            Ok(digest) => digest,
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
     }
 
     let comparison = match &args.baseline {

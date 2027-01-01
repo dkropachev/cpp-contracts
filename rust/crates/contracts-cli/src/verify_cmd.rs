@@ -743,7 +743,7 @@ pub(crate) fn verify_rust_manifest(
     toolchain: &AnTTToolchain,
     loaded_cfg: Option<&ContractsConfig>,
     manifest_raw: &Path,
-) -> Result<VerificationReceipt, String> {
+) -> Result<(VerificationReceipt, Option<PhaseTelemetry>), String> {
     let started = Instant::now();
     if args.cargo_check {
         for key in [
@@ -831,7 +831,7 @@ pub(crate) fn verify_rust_manifest(
             engine,
             &args.profile,
         )
-        .map(|r| r.into_receipt())
+        .map(|r| (r.into_receipt(), None))
         .map_err(|e| e.to_string());
     }
 
@@ -1150,45 +1150,6 @@ pub(crate) fn verify_rust_manifest(
         all_verdicts.extend(cell_verdicts);
     }
 
-    // G-1 (#527): Emit optional sealed incremental budget evaluation report.
-    if let Some(ref budget_path) = args.budget_report {
-        reject_symlink_ancestors(budget_path, None).map_err(|e| {
-            format!(
-                "--budget-report `{}` failed symlink check: {e}",
-                budget_path.display()
-            )
-        })?;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let (hits, misses) = match proof_cache.as_ref() {
-            Some(c) => {
-                let s = c.stats(elapsed_ms as u64);
-                (s.cache_hits as u64, s.cache_misses as u64)
-            }
-            None => (0u64, all_verdicts.len() as u64),
-        };
-        let telemetry = PhaseTelemetry::from_measured(
-            elapsed_ms,
-            peak_rss_kib(),
-            hits,
-            misses,
-            args.no_cache,
-        )
-        .map_err(|e| format!("failed to build phase telemetry: {e}"))?;
-        let thresholds = match loaded_cfg.and_then(|c| c.budgets.as_ref()) {
-            Some(bcfg) => BudgetThresholds::from_config(bcfg)
-                .map_err(|e| format!("invalid contracts.toml [budgets]: {e}"))?,
-            None => BudgetThresholds::default(),
-        };
-        let evaluation = evaluate_incremental_only_budget(&telemetry, &thresholds)
-            .map_err(|e| format!("failed to evaluate incremental budgets: {e}"))?;
-        atomic_write_json(budget_path, &evaluation).map_err(|e| {
-            format!(
-                "failed to write budget report `{}`: {e}",
-                budget_path.display()
-            )
-        })?;
-    }
-
     let mut suite_label = if args.feature_plan {
         if let Some(ref shard) = args.shard {
             format!(
@@ -1227,8 +1188,48 @@ pub(crate) fn verify_rust_manifest(
     } else {
         format!("{}:{}cells", args.profile, cell_summaries.len())
     };
-    VerificationReceipt::build_with_inventory(suite_label, effective_profile, all_verdicts, rust_builds)
-        .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
+    let receipt = VerificationReceipt::build_with_inventory(suite_label, effective_profile, all_verdicts, rust_builds)
+        .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (hits, misses) = match proof_cache.as_ref() {
+        Some(c) => {
+            let s = c.stats(elapsed_ms as u64);
+            (s.cache_hits as u64, s.cache_misses as u64)
+        }
+        None => (0u64, receipt.target_count as u64),
+    };
+    let telemetry = PhaseTelemetry::from_measured(
+        elapsed_ms,
+        peak_rss_kib(),
+        hits,
+        misses,
+        args.no_cache,
+    )
+    .map_err(|e| format!("failed to build phase telemetry: {e}"))?;
+    // G-1 (#527): Emit optional sealed incremental budget evaluation report.
+    if let Some(ref budget_path) = args.budget_report {
+        reject_symlink_ancestors(budget_path, None).map_err(|e| {
+            format!(
+                "--budget-report `{}` failed symlink check: {e}",
+                budget_path.display()
+            )
+        })?;
+        let thresholds = match loaded_cfg.and_then(|c| c.budgets.as_ref()) {
+            Some(bcfg) => BudgetThresholds::from_config(bcfg)
+                .map_err(|e| format!("invalid contracts.toml [budgets]: {e}"))?,
+            None => BudgetThresholds::default(),
+        };
+        let evaluation = evaluate_incremental_only_budget(&telemetry, &thresholds)
+            .map_err(|e| format!("failed to evaluate incremental budgets: {e}"))?;
+        atomic_write_json(budget_path, &evaluation).map_err(|e| {
+            format!(
+                "failed to write budget report `{}`: {e}",
+                budget_path.display()
+            )
+        })?;
+    }
+
+    Ok((receipt, Some(telemetry)))
 }
 
 fn check_workspace_edges(
@@ -1478,7 +1479,7 @@ pub fn run<W1: Write, W2: Write>(
             loaded_cfg.as_ref(),
             manifest_path,
         ) {
-            Ok(r) => r,
+            Ok((r, _)) => r,
             Err(e) => {
                 let _ = writeln!(err, "contracts verify: {e}");
                 return ExitCode::ToolOrIntegrityError;

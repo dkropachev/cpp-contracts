@@ -509,6 +509,21 @@ report-only path checks internal consistency and cannot establish freshness.
 Feature shards and dependency-only reports have different scopes and cannot
 replace either workspace profile.
 
+Use `--rust-cache-report cache-replay.json` together with `--rust-target-dir`
+to measure two live passes per profile. The first starts with an empty proof
+cache. The second uses that cache with a new verification engine and fresh MIR.
+Both must reproduce the entire submitted receipt, including compiler inputs
+and theorem evidence. The Cargo build directory can already contain compiled
+dependencies. Peak memory is the process and child high-water mark, so a
+later phase may include a previous phase's peak.
+
+The JSON report binds the two measurements and their budget checks to each
+profile's receipt digest. The scorecard uses these measurements and records
+`integrity.replay_equivalent`. This option conflicts with imported `--budget`
+files. A budget breach is recorded in the report for enforcement by release
+policy. These measurements cover an unchanged checkout. Measuring the effect
+of edits requires a separate incremental run.
+
 Pass `--rust-limits limits.json` to require live replay and evaluate absolute
 limits per profile. Combine this option with `--baseline` and
 `--fail-on-regression` to require both checks. A limit failure exits with

@@ -1126,6 +1126,10 @@ pub struct ScorecardArgs {
     #[arg(long)]
     pub rust_target_dir: Option<PathBuf>,
 
+    /// Measure fresh and warm proof caches during Rust replay, writing per-profile comparisons to JSON.
+    #[arg(long, requires = "rust_target_dir", conflicts_with = "budget")]
+    pub rust_cache_report: Option<PathBuf>,
+
     /// Emit a compact JSON baseline after replay, keeping every denominator and inventory digest.
     #[arg(long, conflicts_with_all = ["baseline", "fail_on_regression", "rust_limits"])]
     pub compact_rust_baseline: bool,
