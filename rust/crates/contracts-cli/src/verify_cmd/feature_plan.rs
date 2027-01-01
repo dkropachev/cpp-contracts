@@ -9,6 +9,34 @@ pub(super) struct Cell {
     pub builds: Vec<(usize, Vec<String>)>,
 }
 
+/// Return the effective package flags and whether required features were added.
+/// A disabled target has no build unless explicitly supplemented.
+pub(super) fn project(
+    features: &[String],
+    package: &str,
+    required: &[String],
+    supplement: bool,
+) -> Option<(Vec<String>, bool)> {
+    let mut flags: Vec<_> = features
+        .iter()
+        .filter_map(|feature| match feature.split_once('/') {
+            Some((pkg, flag)) if pkg == package => Some(flag.to_owned()),
+            Some(_) => None,
+            None => Some(feature.clone()),
+        })
+        .collect();
+    let missing = required.iter().any(|flag| !flags.contains(flag));
+    if missing {
+        if !supplement {
+            return None;
+        }
+        flags.extend_from_slice(required);
+    }
+    flags.sort();
+    flags.dedup();
+    Some((flags, missing))
+}
+
 pub(super) fn plan(
     profiles: &[(String, String)],
     requests: &[(Vec<String>, bool)],
@@ -33,21 +61,9 @@ pub(super) fn plan(
             let supplement = profile + 1 == profiles.len() && request >= requests.len() - n;
             let mut builds = Vec::new();
             for (target, (pkg, kind, required)) in targets.iter().enumerate() {
-                let mut projected: Vec<String> = features
-                    .iter()
-                    .filter_map(|f| match f.split_once('/') {
-                        Some((p, feat)) if p == pkg => Some(feat.to_string()),
-                        Some(_) => None,
-                        None => Some(f.clone()),
-                    })
-                    .collect();
-                if supplement {
-                    projected.extend(required.iter().cloned());
-                } else if !required.iter().all(|f| projected.contains(f)) {
+                let Some((projected, _)) = project(features, pkg, required, supplement) else {
                     continue;
-                }
-                projected.sort();
-                projected.dedup();
+                };
                 // The target index identifies the package, kind and target name.
                 // CLI cfgs apply equally to every profile in this invocation.
                 // Library extractions also supply callee proofs for other
@@ -212,5 +228,25 @@ mod tests {
         for spec in ["1/2", "2/2", "1/3"] {
             assert!(plan(&profiles, &requests, &targets, None, Some(spec)).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::project;
+
+    #[test]
+    fn distinguish_missing_required_flags_from_requested_flags() {
+        let flags = ["a/x", "a/x", "b/y", "z"].map(String::from);
+        let required = ["y".to_owned()];
+        assert_eq!(project(&flags, "a", &required, false), None);
+        assert_eq!(
+            project(&flags, "a", &required, true),
+            Some((vec!["x".into(), "y".into(), "z".into()], true))
+        );
+        assert_eq!(
+            project(&flags, "b", &required, true),
+            Some((vec!["y".into(), "z".into()], false))
+        );
     }
 }

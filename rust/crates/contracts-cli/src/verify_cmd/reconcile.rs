@@ -60,6 +60,58 @@ fn inventory(
     Ok(())
 }
 
+/// Physical build positions are zero based within each ordered receipt.
+/// A shared package invocation does not establish workspace equivalence or
+/// transfer a dependency proof between different cells.
+#[derive(serde::Serialize)]
+struct BuildRef {
+    shard: usize,
+    build: usize,
+    request: usize,
+    compiler_sha256: String,
+    target_ids_sha256: String,
+}
+
+type Index = BTreeMap<(usize, usize), BuildRef>;
+
+fn projections(
+    requests: &[(Vec<String>, bool)],
+    targets: &[(String, RustTargetKind, Vec<String>)],
+    shards: usize,
+    index: &Index,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut seen = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (request, (features, no_default)) in requests.iter().enumerate() {
+        let mut builds = Vec::new();
+        for (target, (pkg, kind, required)) in targets.iter().enumerate() {
+            let supplement = request >= requests.len() - shards;
+            let Some((flags, supplemented)) =
+                feature_plan::project(features, pkg, required, supplement)
+            else {
+                builds.push(serde_json::Value::Null);
+                continue;
+            };
+            let partition = matches!(kind, RustTargetKind::Lib).then_some(request % shards);
+            let origin = *seen
+                .entry((target, no_default, flags, partition))
+                .or_insert(request);
+            let source = index.get(&(origin, target)).ok_or_else(|| {
+                format!("missing projected build for request {request}, target {target}")
+            })?;
+            builds.push(serde_json::json!({
+                "source": source,
+                "supplemented": supplemented,
+            }));
+        }
+        rows.push(serde_json::json!({"request": request, "builds": builds}));
+    }
+    if seen.len() != index.len() {
+        return Err("unreferenced feature build".into());
+    }
+    Ok(rows)
+}
+
 pub(crate) fn run(
     cli: &Cli,
     root: &Path,
@@ -104,7 +156,9 @@ pub(crate) fn run(
         has("bench"),
         None,
     )?;
-    let plan = crate::features_cmd::compute_feature_plan_cells(cli, root, cargo)?;
+    let space = crate::features_cmd::live_build_plan(cli, root, cargo)?;
+    let plan = crate::features_cmd::verification_requests(&space)?;
+    let mut positions = Index::new();
     // Replay may share only proofs constructed during this invocation.
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let live = if replay {
@@ -166,6 +220,26 @@ pub(crate) fn run(
                 ));
             }
         }
+        for (build, ((request, target), evidence)) in cells
+            .iter()
+            .flat_map(|cell| cell.builds.iter().map(|(t, _)| (cell.request, *t)))
+            .zip(&submitted.rust_builds)
+            .enumerate()
+        {
+            let reference = BuildRef {
+                shard: index,
+                build,
+                request,
+                compiler_sha256: evidence.compiler_sha256.clone(),
+                target_ids_sha256: contracts_schema::canonical_json_sha256(&evidence.target_ids)
+                    .map_err(|e| e.to_string())?,
+            };
+            if positions.insert((request, target), reference).is_some() {
+                return Err(format!(
+                    "duplicate build for request {request}, target {target}"
+                ));
+            }
+        }
         checked.push(serde_json::json!({
             "shard": shard,
             "builds": submitted.rust_builds.len(),
@@ -174,7 +248,23 @@ pub(crate) fn run(
             "cells": coverage,
         }));
     }
-    let report = serde_json::json!({"profile":profile, "planned_requests":plan.requests.len(), "plan_sha256":plan.fingerprint, "source_replayed":replay, "shards":checked, "equivalence":ProofStatus::Unproved});
+    let projections = projections(&plan.requests, &targets, reports.len(), &positions)?;
+    let cargo_targets: Vec<_> = targets.iter().map(|(package, kind, required)| {
+        serde_json::json!({"package": package, "target": kind.cargo_args(), "required": required})
+    }).collect();
+    let report = serde_json::json!({
+        "profile": profile,
+        "planned_requests": plan.requests.len(),
+        "plan_sha256": plan.fingerprint,
+        "raw_space_size": space.raw_space_size,
+        "effective_space_size": space.effective_space_size,
+        "unplanned_raw_requests": space.unplanned_raw_requests,
+        "source_replayed": replay,
+        "shards": checked,
+        "cargo_targets": cargo_targets,
+        "projections": projections,
+        "equivalence": ProofStatus::Unproved,
+    });
     if let Some(path) = &cli.output {
         atomic_write_json(&path.join("feature-reconciliation.json"), &report)
             .map_err(|e| e.to_string())?;

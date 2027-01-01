@@ -751,6 +751,14 @@ pub(crate) fn compute_feature_plan_cells(
     root: &Path,
     profile: &str,
 ) -> Result<VerificationPlan, String> {
+    verification_requests(&live_build_plan(cli, root, profile)?)
+}
+
+pub(crate) fn live_build_plan(
+    cli: &Cli,
+    root: &Path,
+    profile: &str,
+) -> Result<FeatureBuildPlan, String> {
     let loaded = load_workspace_features(cli, root, &[], &[])?;
     let fim = build_feature_interference_matrix(
         &loaded.workspace_root,
@@ -761,8 +769,11 @@ pub(crate) fn compute_feature_plan_cells(
         true,
     )
     .map_err(|e| e.to_string())?;
-    let plan = plan_feature_builds(&fim, &loaded.features_cfg, loaded.usage_cfg.as_ref())
-        .map_err(|e| e.to_string())?;
+    plan_feature_builds(&fim, &loaded.features_cfg, loaded.usage_cfg.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn verification_requests(plan: &FeatureBuildPlan) -> Result<VerificationPlan, String> {
     let mut cells = Vec::new();
     for build in &plan.planned_builds {
         let mut feats: Vec<String> = build.request.features.clone();
@@ -773,7 +784,7 @@ pub(crate) fn compute_feature_plan_cells(
     if cells.is_empty() {
         return Err("empty Rust feature plan".into());
     }
-    Ok(VerificationPlan { fingerprint: plan.fingerprint, requests: cells })
+    Ok(VerificationPlan { fingerprint: plan.fingerprint.clone(), requests: cells })
 }
 
 pub fn run<W1: Write, W2: Write>(

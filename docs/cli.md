@@ -585,6 +585,17 @@ contracts --root "$PWD" features reconcile --profile rust-dev \
 
 The command recomputes the plan and its partitions, checks the report seals
 and matches the ordered Cargo targets, feature selections and definition IDs.
+The report lists every planned request in `projections`, even when all of
+its package invocations have already run. Each row's `builds` array follows
+`cargo_targets` in order. A null entry means the required features were
+missing. When the scheduler adds missing features to exercise a target,
+`supplemented` is true. This additional build does not prove the original
+request. The zero-based `source.shard` and `source.build` indices identify a
+receipt and its `rust_builds` entry. The reference also records the original
+request, compiler digest and digest of the ordered definition IDs. Reused
+invocations point to the same evidence. The raw and effective space sizes
+and `unplanned_raw_requests` come from the live plan.
+
 Each entry in `shards[].cells` reports the request index, target count,
 digest of the target evidence, five proof dimensions, specification counts
 and dependency counts. A target contributes once per retained cell.
