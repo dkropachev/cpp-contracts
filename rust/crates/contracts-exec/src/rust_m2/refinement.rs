@@ -26,11 +26,29 @@ fn index(v: &Value) -> Option<usize> {
     v.as_u64()?.try_into().ok()
 }
 
-fn single(v: &Value) -> Option<usize> {
-    let [slot] = v.as_array()?.as_slice() else {
-        return None;
-    };
-    index(slot)
+fn storage_marker(stmt: &Value) -> Option<(&Value, bool)> {
+    stmt.get("storage_live")
+        .map(|slot| (slot, true))
+        .or_else(|| stmt.get("storage_dead").map(|slot| (slot, false)))
+}
+
+// As in rustc's always_storage_live_locals, even a marker on a different
+// branch prevents a temporary from being implicitly live at entry.
+fn initial_storage(g: &Value) -> Option<Vec<bool>> {
+    let mut live = vec![true; g["types"].as_array()?.len()];
+    let args = index(&g["arguments"])?;
+    for block in g["blocks"].as_array()? {
+        for stmt in block["statements"].as_array()? {
+            if let Some((n, _)) = storage_marker(stmt) {
+                let slot = index(n)?;
+                if slot <= args || stmt.as_object()?.len() != 1 {
+                    return None;
+                }
+                *live.get_mut(slot)? = false;
+            }
+        }
+    }
+    Some(live)
 }
 
 fn binary(op: &str, ty: &str, a: String, b: String) -> Option<String> {
@@ -55,6 +73,7 @@ fn binary(op: &str, ty: &str, a: String, b: String) -> Option<String> {
 #[derive(Clone, Default)]
 struct State {
     values: BTreeMap<usize, String>,
+    live: Vec<bool>,
     reached: BTreeSet<usize>,
     cell: Option<usize>,
     memory: String,
@@ -67,6 +86,9 @@ impl State {
             memory: "0".into(),
             ..Self::default()
         };
+        if !hir {
+            state.live = initial_storage(endpoint)?;
+        }
         let signature = endpoint["signature"].as_array()?;
         let mut bound = BTreeSet::new();
         for (arg, parameter) in signature.iter().enumerate().skip(1) {
@@ -181,11 +203,23 @@ impl State {
         Some(with_writes(stores, tail))
     }
 
+    fn live_slot(&self, local: &Value) -> Option<usize> {
+        let slot = index(local)?;
+        self.live.get(slot)?.then_some(slot)
+    }
+
+    fn live_local(&self, place: &Value) -> Option<usize> {
+        let [local] = place.as_array()?.as_slice() else {
+            return None;
+        };
+        self.live_slot(local)
+    }
+
     fn is_cell(&self, place: &Value) -> Option<bool> {
         let [local, deref] = place.as_array()?.as_slice() else {
             return Some(false);
         };
-        Some(self.cell == Some(index(local)?) && deref == "*")
+        Some(self.cell == Some(self.live_slot(local)?) && deref == "*")
     }
 
     fn operand(&mut self, op: &Value) -> Option<String> {
@@ -196,7 +230,7 @@ impl State {
             if self.is_cell(p)? {
                 return Some(self.memory.clone());
             }
-            let slot = single(p)?;
+            let slot = self.live_local(p)?;
             if op.get("move").is_some() {
                 return self.values.remove(&slot);
             }
@@ -233,7 +267,11 @@ impl State {
             stores.push(value.clone());
             self.memory = value;
         } else {
-            self.values.insert(single(p)?, value);
+            let slot = self.live_local(p)?;
+            if self.cell == Some(slot) || self.owner == Some(slot) {
+                return None;
+            }
+            self.values.insert(slot, value);
         }
         Some(())
     }
@@ -248,13 +286,14 @@ impl State {
         let mut stores = Vec::new();
         for stmt in block["statements"].as_array()? {
             *budget = budget.checked_sub(1)?;
-            if let Some(n) = stmt.get("clear") {
+            if let Some((n, live)) = storage_marker(stmt) {
+                // Reallocating a live slot discards its previous contents.
+                // A second StorageDead on the same slot is a no-op.
                 let slot = index(n)?;
-                if slot <= index(&g["arguments"])? {
-                    return None;
-                }
+                *self.live.get_mut(slot)? = live;
                 self.values.remove(&slot);
-            } else if stmt["value"] == "unit" && g["types"][single(&stmt["dest"])?] == "()" {
+            } else if stmt["value"] == "unit" && g["types"][self.live_local(&stmt["dest"])?] == "()"
+            {
                 continue;
             } else {
                 self.assign(stmt, &mut stores)?;
@@ -289,7 +328,7 @@ impl State {
             }
             "drop" if !cleanup => {
                 let arg = self.owner.take()?;
-                if single(&block["place"])? != arg
+                if self.live_local(&block["place"])? != arg
                     || block["drop_type"] != g["types"][arg]
                     || successors.first()? != &block["normal"]
                 {

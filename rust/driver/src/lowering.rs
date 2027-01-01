@@ -28,8 +28,13 @@ fn layout<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Json> {
     ]))
 }
 
-pub(super) fn stage<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, query: &str) -> Option<Json> {
-    let Json::Obj(mut graph) = effects::preservation(tcx, body)? else {
+pub(super) fn stage<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    query: &str,
+    mode: effects::GraphMode,
+) -> Option<Json> {
+    let Json::Obj(mut graph) = effects::extended_graph(tcx, body, mode)? else {
         return None;
     };
     graph.insert("query".into(), Json::Str(query.into()));
@@ -216,7 +221,8 @@ pub(super) fn capture<'tcx>(
         pair.insert("settings".into(), settings(tcx));
         pair.insert(
             "optimized".into(),
-            stage(tcx, body, "instance_mir").unwrap_or(Json::Null),
+            stage(tcx, body, "instance_mir", effects::GraphMode::Preservation)
+                .unwrap_or(Json::Null),
         );
         pair.insert(
             "units".into(),

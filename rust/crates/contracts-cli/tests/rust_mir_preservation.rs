@@ -89,6 +89,63 @@ fn check_profile(profile: &Value, count: usize) {
     assert_eq!(proofs, count);
 }
 
+fn reject_dead_locals(profile: &Value) {
+    let row = &profile["build"]["inventory"]["instances"][0];
+    let build = profile["build_sha256"].as_str().unwrap();
+    // Find the local that saves the old cell. Removing its StorageLive
+    // leaves StorageDead markers on the return paths, so this slot cannot
+    // be implicitly live at function entry.
+    let mut missing = row.clone();
+    let entry = missing["pair"]["mir"]["blocks"][0]["statements"]
+        .as_array_mut()
+        .unwrap();
+    let write = entry
+        .iter()
+        .position(|s| s["value"]["copy"][1] == "*")
+        .unwrap();
+    let slot = entry[write]["dest"][0].clone();
+    let marker = entry
+        .iter()
+        .position(|s| s["storage_live"] == slot)
+        .unwrap();
+    assert!(marker < write);
+    entry.remove(marker);
+    assert_eq!(
+        refinement::project(build, &missing, true).unwrap_err(),
+        "unsupported pre-optimization MIR"
+    );
+
+    let mut dead = row.clone();
+    dead["pair"]["mir"]["blocks"][0]["statements"][marker] =
+        serde_json::json!({"storage_dead": slot});
+    assert!(refinement::project(build, &dead, true).is_err());
+
+    // Keep the allocation and the store, but end its lifetime before
+    // the read on just one branch. The other path remains well formed.
+    let mut after = row.clone();
+    let blocks = after["pair"]["mir"]["blocks"].as_array_mut().unwrap();
+    let branch = blocks
+        .iter_mut()
+        .skip(1)
+        .find(|b| {
+            b["statements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["value"]["copy"][0] == slot)
+        })
+        .unwrap();
+    branch["statements"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, serde_json::json!({"storage_dead": slot}));
+    assert!(refinement::project(build, &after, true).is_err());
+    eprintln!(
+        "{}/{} rejected unallocated write and read after StorageDead",
+        profile["build"]["compiler"]["profile"], row["instance_id"]
+    );
+}
+
 #[test]
 fn replay_is_fresh_and_rejects_changed_optimization() {
     let Some(mut cmd) = command() else { return };
@@ -99,6 +156,7 @@ fn replay_is_fresh_and_rejects_changed_optimization() {
     for name in ["dev", "release"] {
         let profile = &positive["profiles"][name];
         check_profile(profile, 2);
+        reject_dead_locals(profile);
         let replay = &positive["replay"][name];
         assert_eq!(
             replay["clean_sha256"],

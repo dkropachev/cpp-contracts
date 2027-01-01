@@ -78,7 +78,10 @@ into an observation over arbitrary input bit patterns. It follows boolean
 branches, early returns, scalar copies and moves, bitwise operations,
 equality and unsigned comparisons. One exclusive scalar referent supports
 direct reads and writes. Each write appears in order, including overwritten
-values. A normal exit includes the return value and final cell. The source
+values. The checker tracks storage on each MIR path. Locals without
+storage markers are always live. A `StorageLive` starts a fresh,
+uninitialized lifetime and `StorageDead` ends it. Reads and writes to
+dead slots block the proof. A normal exit includes the return value and final cell. The source
 implicitly drops one untouched owned parameter that requires destruction.
 Each MIR graph must explicitly drop that same argument at the right point.
 A drop is an observable interaction with normal and panic continuations.

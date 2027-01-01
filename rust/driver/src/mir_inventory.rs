@@ -69,7 +69,8 @@ fn stage<'tcx>(
         return None;
     }
     let sig = signature(tcx, body.local_decls.iter().take(args).map(|decl| decl.ty))?;
-    let Json::Obj(mut graph) = lowering::stage(tcx, &body, query)? else {
+    let Json::Obj(mut graph) = lowering::stage(tcx, &body, query, effects::GraphMode::Refinement)?
+    else {
         return None;
     };
     graph.insert("body_hash".into(), fingerprint(tcx, &body));

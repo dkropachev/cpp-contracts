@@ -7452,7 +7452,11 @@ fn extract_function<'tcx>(
         ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !facts.has_unsafe_block {
             Json::obj(vec![
                 ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
-                ("mir", lowering::stage(tcx, &body, MIR_STAGE).unwrap_or(Json::Null)),
+                (
+                    "mir",
+                    lowering::stage(tcx, &body, MIR_STAGE, effects::GraphMode::Preservation)
+                        .unwrap_or(Json::Null),
+                ),
             ])
         } else {
             Json::Null
