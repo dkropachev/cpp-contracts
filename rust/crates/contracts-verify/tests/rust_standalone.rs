@@ -225,6 +225,7 @@ impl Config {
                     .antt_receipt
                     .iter()
                     .chain(&verdict.conjunct_receipts);
+                for (theorem, check) in expected.into_iter().zip(checks) {
                     check.verify_integrity().unwrap();
                     assert!(check.dual_kernel.terminal_passed);
                     assert!(check
