@@ -849,7 +849,9 @@ fn is_opaque_antt_call(expr: &str, antt_names: &std::collections::BTreeSet<&str>
     false
 }
 
-fn is_trivial_tautology(expr: &str) -> bool {
+/// Exclude constant clauses and simple reflexive equalities from functional
+/// coverage. This check makes no claim about the adequacy of other clauses.
+pub fn is_trivial_tautology(expr: &str) -> bool {
     let e = expr.trim();
     if e.is_empty() || e == "true" || e == "false" {
         return true;

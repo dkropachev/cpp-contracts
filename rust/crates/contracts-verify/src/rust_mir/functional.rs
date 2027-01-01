@@ -236,7 +236,7 @@ pub fn verify_collection_buffer_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         format!(
             "verified {} buffer window [{}..{}) <= init({}) <= cap({}) via Loans.antt::buffer + Collections.antt",
             spec.collection_kind, spec.window_pos, end, spec.initialized, spec.capacity
@@ -320,7 +320,7 @@ pub fn verify_struct_opaque_fields_spec<E: AnTTExecutor>(
             &project,
             theorem,
             Vec::new(),
-            build_progress_record(ProofStatus::Proved, Vec::new())?,
+            build_progress_record(ProofStatus::Unproved, Vec::new())?,
             format!(
                 "verified tagged constructor {:?} via Structured.antt::downcast",
                 actual_ctor
@@ -337,11 +337,7 @@ pub fn verify_struct_opaque_fields_spec<E: AnTTExecutor>(
         opaque_sibling_fields: spec.opaque_sibling_fields.clone(),
     };
     let res = verify_opaque_sibling_field_frame(&frame_spec, engine)?;
-    let progress = if res.proof_status == ProofStatus::Proved {
-        build_progress_record(ProofStatus::Proved, Vec::new())?
-    } else {
-        build_progress_record(ProofStatus::Unproved, Vec::new())?
-    };
+    let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     Ok(FunctionalVerdict {
         family: FunctionalFamily::StructsAndOpaqueBuilders,
         target_id: spec.target_id.clone(),
@@ -445,7 +441,7 @@ pub fn verify_precondition_guarded_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         format!(
             "verified precondition-guarded spec `requires(x < {})` discharging guard `x < {}` and `result == x + {}` via Scalar.antt",
             spec.precondition_upper_bound, spec.guard_upper_bound, spec.delta
@@ -533,7 +529,7 @@ pub fn verify_generic_specialization_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         format!(
             "verified monomorphic generic specialization (def={}, sub={}, args={:?}) via Specialization.antt::specialize",
             spec.definition_id, spec.substitution_id, spec.emitted_type_args
@@ -650,7 +646,7 @@ pub fn verify_codec_roundtrip_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         desc,
         engine,
     )
@@ -755,7 +751,7 @@ pub fn verify_map_semantics_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         desc,
         engine,
     )
@@ -855,7 +851,7 @@ pub fn verify_set_semantics_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         desc,
         engine,
     )
@@ -1151,7 +1147,7 @@ pub fn verify_stateful_delta_spec<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         diag,
         engine,
     )
@@ -1259,7 +1255,7 @@ fn verify_guarded_tag<E: AnTTExecutor>(
         &project,
         theorem,
         Vec::new(),
-        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        build_progress_record(ProofStatus::Unproved, Vec::new())?,
         format!("verified {yes} when {arg} < {limit} and {no} otherwise on every MIR return path"),
         engine,
     )

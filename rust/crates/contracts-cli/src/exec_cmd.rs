@@ -2069,18 +2069,7 @@ fn run_rust_m2_pipeline(
                         .get("is_acyclic")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false)
-                    && f.mir_safety
-                        .get("loop_progress")
-                        .and_then(|lp| lp.as_object())
-                        .is_some_and(|lp| {
-                            !lp.get("has_unbounded_backedge")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true)
-                                && lp
-                                    .get("strictly_decreasing_vars")
-                                    .and_then(|v| v.as_array())
-                                    .is_some_and(|a| !a.is_empty())
-                        })
+                    && f.induction.is_object()
             })
             .count();
         const LOCK_GUARDS: &[&str] = &[

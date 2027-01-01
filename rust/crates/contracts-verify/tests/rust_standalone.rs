@@ -157,7 +157,10 @@ impl Config {
         for verdict in &receipt.verdicts {
             if verdict.qualified_name == "nested_test::Toggle::set" {
                 assert_eq!(verdict.proof_status, ProofStatus::Proved, "{verdict:?}");
-                assert_eq!(verdict.theorem_names, ["obligations.source_contract"]);
+                assert_eq!(verdict.theorem_names, [
+                    "obligations.source_contract",
+                    contracts_verify::rust_mir::progress::CFG_RETURNS,
+                ]);
                 assert_eq!(verdict.progress.outcome, ProofStatus::Proved);
                 assert!(verdict.progress.premises.is_empty());
                 assert!(!verdict.progress.discharged_by_safety);
@@ -171,6 +174,7 @@ impl Config {
                         == [
                             "obligations.progress_leads_ok",
                             "obligations.omission_refutes_progress",
+                            "obligations.missing_poll_refutes_progress",
                         ]
                 }));
                 continue;
@@ -215,12 +219,16 @@ impl Config {
                     ),
                     "{verdict:?}"
                 );
-                assert_eq!(verdict.conjunct_receipts.len(), 1);
+                let mut expected = vec![primary, "exits_panic_free_ok"];
+                if verdict.progress.outcome == ProofStatus::Proved {
+                    expected.push(contracts_verify::rust_mir::progress::CFG_RETURNS);
+                }
+                assert_eq!(verdict.conjunct_receipts.len() + 1, expected.len());
                 let checks = verdict
                     .antt_receipt
                     .iter()
                     .chain(&verdict.conjunct_receipts);
-                for (theorem, check) in [primary, "exits_panic_free_ok"].into_iter().zip(checks) {
+                for (theorem, check) in expected.into_iter().zip(checks) {
                     check.verify_integrity().unwrap();
                     assert!(check.dual_kernel.terminal_passed);
                     assert!(check
@@ -322,7 +330,21 @@ fn helper(flag: bool) -> bool { flag }
 "#;
     fs::write(&file, calls).unwrap();
     let before = extract("before");
-    assert_eq!(verify(&before).proved_count, 2);
+    let verified = verify(&before);
+    assert_eq!(verified.proved_count, 2);
+    for v in &verified.verdicts {
+        use contracts_verify::VerificationDomain;
+        let expected = if v.qualified_name == "nested_test::helper" {
+            VerificationDomain::Exits
+        } else {
+            VerificationDomain::Scalar
+        };
+        assert_eq!(v.domain, expected);
+    }
+    assert!(verified.verdicts.iter().all(|v| {
+        v.progress.outcome == ProofStatus::Proved &&
+            v.theorem_names.iter().any(|n| n == contracts_verify::rust_mir::progress::CFG_RETURNS)
+    }));
     fs::write(&file, calls.replace("{ flag }", "{ !flag }")).unwrap();
     let after = extract("after");
     let changed = verify(&after);

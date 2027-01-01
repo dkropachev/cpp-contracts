@@ -36,8 +36,8 @@ use crate::error::VerifyError;
 use crate::model::TargetVerdict;
 
 /// Schema version for on-disk Rust MIR proof cache entries.
-// Scalar leaf termination now runs on live MIR after cache lookup.
-pub const RUST_MIR_CACHE_SCHEMA_VERSION: u32 = 6;
+// Include the source-linked kernel proof for automatic termination.
+pub const RUST_MIR_CACHE_SCHEMA_VERSION: u32 = 8;
 
 /// Prefix for Rust MIR proof cache keys.
 pub const RUST_MIR_CACHE_KEY_PREFIX: &str = "rmc:v1:";
@@ -187,7 +187,9 @@ impl RustMirProofCache {
         def: &RustDefinition,
         report: &RustExtractionReport,
     ) -> Result<String, VerifyError> {
-        self.compute_key_with_cfgs(def, report, &non_feature_cfgs(report))
+        let calls = report.extraction.functions.get(def.function_index)
+            .and_then(|raw| super::progress::termination::calls(raw, report));
+        self.compute_key_with_cfgs(def, report, &non_feature_cfgs(report), calls.as_deref())
     }
 
     fn normalized_mir_digest(raw: &RawRustFunction) -> Result<String, VerifyError> {
@@ -239,6 +241,7 @@ impl RustMirProofCache {
         def: &RustDefinition,
         report: &RustExtractionReport,
         extra_cfgs: &[(&str, Option<&str>)],
+        calls: Option<&str>,
     ) -> Result<String, VerifyError> {
         let raw = report
             .extraction
@@ -300,7 +303,9 @@ impl RustMirProofCache {
             toolchain_digest: &self.toolchain_digest,
             translation_sha256: &translation_sha256,
         };
-        let digest = canonical_json_sha256(&payload)?;
+        // A change to a transitive callee must invalidate the caller even
+        // when its own MIR and direct callee identities are unchanged.
+        let digest = canonical_json_sha256(&(&payload, calls))?;
         Ok(format!("{RUST_MIR_CACHE_KEY_PREFIX}{digest}"))
     }
 
