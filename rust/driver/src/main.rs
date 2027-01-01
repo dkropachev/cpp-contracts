@@ -6055,11 +6055,16 @@ fn extract_mir_safety<'tcx>(
                     let display_path = tcx.def_path_str(*callee_id);
                     // Direct, resolved items only. A proof of normal return
                     // for the exact callee is required before using target.
+                    let resolved_item = match ty::Instance::try_resolve(
+                        tcx, typing_env, *callee_id, callee_args_ref,
+                    ) {
+                        Ok(Some(inst)) if matches!(inst.def, ty::InstanceKind::Item(_)) => {
+                            Some(inst.def_id())
+                        }
+                        _ => None,
+                    };
                     let direct = target.and_then(|next| {
-                        let inst = ty::Instance::try_resolve(
-                            tcx, typing_env, *callee_id, callee_args_ref,
-                        ).ok()??;
-                        let ty::InstanceKind::Item(item) = inst.def else { return None };
+                        let item = resolved_item?;
                         // Region substitution cannot change the callee's control
                         // flow. Keep excluding type and const parameters on the
                         // method and its enclosing impl, including inherited ones.
@@ -6239,6 +6244,12 @@ fn extract_mir_safety<'tcx>(
                             call_sites.push(Json::obj(vec![
                                 ("block", Json::Uint(bb.index() as u128)),
                                 ("callee", Json::Str(qname.clone())),
+                                ("callee_def_hash", resolved_item.map_or(Json::Null, |id| {
+                                    Json::Str(tcx.def_path_hash(id).0.to_string())
+                                })),
+                                ("callee_provider", resolved_item.map_or(Json::Null, |id| {
+                                    Json::Str(origins::safety_provider(tcx, id))
+                                })),
                                 ("args", Json::Arr(arg_entries)),
                                 ("arg_rels", Json::Arr(arg_rels)),
                             ]));
@@ -6388,21 +6399,13 @@ fn extract_mir_safety<'tcx>(
                             if class != safety_analysis::SysrootCalleeClass::PanicFree
                                 || pin_calls.contains_key(&bb)
                             {
-                                match ty::Instance::try_resolve(
-                                    tcx,
-                                    typing_env,
-                                    *callee_id,
-                                    callee_args_ref,
-                                ) {
-                                    Ok(Some(inst))
-                                        if matches!(inst.def, ty::InstanceKind::Item(_)) =>
-                                    {
-                                        delegated_providers.insert(
-                                            tcx.def_path_hash(inst.def_id()).0.to_string(),
-                                            origins::safety_provider(tcx, inst.def_id()),
-                                        );
-                                    }
-                                    _ => open_dispatch = true,
+                                if let Some(item) = resolved_item {
+                                    delegated_providers.insert(
+                                        tcx.def_path_hash(item).0.to_string(),
+                                        origins::safety_provider(tcx, item),
+                                    );
+                                } else {
+                                    open_dispatch = true;
                                 }
                             }
                             match class {

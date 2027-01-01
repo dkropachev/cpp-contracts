@@ -98,17 +98,32 @@ impl Graph {
         let blocks = cfg
             .calls
             .iter()
-            .map(|c| u64::from(c.block))
+            .map(|c| (u64::from(c.block), c.callee.as_str()))
             .collect::<BTreeSet<_>>();
         let sites = mir["call_sites"].as_array()?;
         let observed = sites
             .iter()
-            .map(|s| s["block"].as_u64())
+            .map(|s| {
+                let hash = s["callee_def_hash"].as_str()?;
+                let provider = s["callee_provider"].as_str()?;
+                if provider.is_empty()
+                    || mir["provider_hash"] != provider
+                    || mir["call_providers"][hash] != provider
+                {
+                    return None;
+                }
+                Some((s["block"].as_u64()?, hash))
+            })
             .collect::<Option<BTreeSet<_>>>()?;
         if hashes != declared
             || hashes.contains("")
             || sites.len() != cfg.calls.len()
-            || blocks.len() != cfg.calls.len()
+            || blocks
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != cfg.calls.len()
             || blocks != observed
             || raw
                 .dependencies

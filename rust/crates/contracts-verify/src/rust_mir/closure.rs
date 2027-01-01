@@ -300,6 +300,7 @@ pub fn propagate_unwind_exits(
 
 #[derive(Debug, Clone)]
 enum RequiresConjunct {
+    Unsupported(String),
     ConstCmp {
         raw_expr: String,
         target: String, // e.g. "n" or "self.msb_ignore"
@@ -362,7 +363,7 @@ fn strip_matched_parens(mut s: &str) -> &str {
 
 fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
     let inner = strip_matched_parens(expr);
-    if inner.is_empty() || inner == "true" {
+    if inner == "true" {
         return;
     }
 
@@ -411,19 +412,17 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             let lhs = strip_matched_parens(lhs_raw);
             let rhs = strip_matched_parens(rhs_raw);
             if lhs.is_empty() || rhs.is_empty() {
-                return;
+                break;
             }
             if let Ok(v) = rhs.replace('_', "").parse::<i128>() {
                 // WS-5: Duration accessor preconditions (`d.as_nanos() > 0`, `d.as_secs() >= 1`).
                 let dur_base = lhs
                     .strip_suffix(".as_nanos()")
                     .map(|b| (b, false))
-                    .or_else(|| lhs.strip_suffix(".as_micros()").map(|b| (b, false)))
-                    .or_else(|| lhs.strip_suffix(".as_millis()").map(|b| (b, false)))
                     .or_else(|| lhs.strip_suffix(".as_secs()").map(|b| (b, true)));
                 if let Some((base, is_secs)) = dur_base {
-                    let is_pos = (op == ">" && v >= 0)
-                        || (op == ">=" && v >= 1)
+                    let is_pos = (op == ">" && v == 0)
+                        || (op == ">=" && v == 1)
                         || (op == "!=" && v == 0);
                     if is_pos {
                         out.push(RequiresConjunct::DomainFact {
@@ -448,8 +447,7 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             }
             if let Some(fv) = parse_float_lit(rhs) {
                 let req = match (op, fv) {
-                    (">", v) if v >= 0.0 => Some("float_pos"),
-                    (">=", v) if v > 0.0 => Some("float_pos"),
+                    (">", 0.0) => Some("float_pos"),
                     (">=", 0.0) => Some("float_nonneg"),
                     _ => None,
                 };
@@ -482,8 +480,7 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             }
             if let Some(fv) = parse_float_lit(lhs) {
                 let req = match (op, fv) {
-                    ("<", v) if v >= 0.0 => Some("float_pos"),
-                    ("<=", v) if v > 0.0 => Some("float_pos"),
+                    ("<", 0.0) => Some("float_pos"),
                     ("<=", 0.0) => Some("float_nonneg"),
                     _ => None,
                 };
@@ -505,6 +502,7 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             return;
         }
     }
+    out.push(RequiresConjunct::Unsupported(inner.to_owned()));
 }
 
 fn parse_interval_json(v: &Value) -> Option<(i128, i128)> {
@@ -518,7 +516,8 @@ fn parse_interval_json(v: &Value) -> Option<(i128, i128)> {
             .or_else(|| x.as_i64().map(i128::from))
             .or_else(|| x.as_u64().map(i128::from))
     };
-    Some((parse_num(&arr[0])?, parse_num(&arr[1])?))
+    let bounds = (parse_num(&arr[0])?, parse_num(&arr[1])?);
+    (bounds.0 <= bounds.1).then_some(bounds)
 }
 
 fn interval_implies_op(lo: i128, hi: i128, op: &str, val: i128) -> bool {
@@ -556,10 +555,20 @@ pub fn verify_call_site_preconditions(
     verdicts: &mut [TargetVerdict],
     extractions: &[&RustExtractionReport],
 ) -> usize {
-    // 1. Collect callee preconditions and parameter names across all extracted crates.
-    let mut callee_specs: BTreeMap<String, (Vec<String>, Vec<RequiresConjunct>)> = BTreeMap::new();
-    for report in extractions {
+    // A display name cannot distinguish duplicate crate versions or impls.
+    // DefPathHash identifies the item, and its provider binds the actual build.
+    let mut callee_specs = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    let mut definitions = BTreeSet::new();
+    for (owner, report) in extractions.iter().enumerate() {
         for def in &report.units {
+            let Some(raw) = report.extraction.functions.get(def.function_index) else {
+                continue;
+            };
+            let hash = raw.def_hash.as_str();
+            if !definitions.insert(hash) {
+                ambiguous.insert(hash);
+            }
             let Some(meta) = def.annotation.as_ref() else {
                 continue;
             };
@@ -570,9 +579,6 @@ pub fn verify_call_site_preconditions(
             if conjuncts.is_empty() {
                 continue;
             }
-            let Some(raw) = report.extraction.functions.get(def.function_index) else {
-                continue;
-            };
             let param_names: Vec<String> = raw
                 .mir_safety
                 .get("param_names")
@@ -585,7 +591,8 @@ pub fn verify_call_site_preconditions(
                 })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| raw.parameters.iter().map(|p| p.name.clone()).collect());
-            callee_specs.insert(raw.qualified_name.clone(), (param_names, conjuncts));
+            let provider = raw.mir_safety["provider_hash"].as_str();
+            callee_specs.insert(hash, (owner, provider, param_names, conjuncts));
         }
     }
 
@@ -596,15 +603,18 @@ pub fn verify_call_site_preconditions(
     let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, v) in verdicts.iter().enumerate() {
         verdict_indices
-            .entry(v.qualified_name.clone())
+            .entry(v.target_id.clone())
             .or_default()
             .push(idx);
     }
 
     let mut violated_count = 0usize;
-    for report in extractions {
-        for raw in &report.extraction.functions {
-            if !raw.mir_safety.is_object() {
+    for (owner, report) in extractions.iter().enumerate() {
+        for unit in &report.units {
+            let Some(raw) = report.extraction.functions.get(unit.function_index) else {
+                continue;
+            };
+            if !verdict_indices.contains_key(&unit.id) || !raw.mir_safety.is_object() {
                 continue;
             }
             let mut sites = Vec::new();
@@ -614,12 +624,28 @@ pub fn verify_call_site_preconditions(
             }
             let mut site_errors: Vec<String> = Vec::new();
             for site in sites {
-                let Some(callee) = site.get("callee").and_then(Value::as_str) else {
+                let callee = site["callee"].as_str().unwrap_or("<unknown>");
+                let (hash, provider) = match (site.get("callee_def_hash"), site.get("callee_provider")) {
+                    // Open dispatch remains an unresolved delegated obligation.
+                    (Some(Value::Null), Some(Value::Null)) => continue,
+                    (Some(Value::String(h)), Some(Value::String(p))) if !h.is_empty() && !p.is_empty() => {
+                        (h.as_str(), p.as_str())
+                    }
+                    _ => {
+                        site_errors.push(format!("missing compiler identity for call to `{callee}`"));
+                        continue;
+                    }
+                };
+                let Some((source, expected, param_names, conjuncts)) = callee_specs.get(hash) else {
                     continue;
                 };
-                let Some((param_names, conjuncts)) = callee_specs.get(callee) else {
+                if ambiguous.contains(hash)
+                    || *expected != Some(provider)
+                    || (owner != *source && provider.starts_with("local:"))
+                {
+                    site_errors.push(format!("ambiguous or mismatched provider for `{callee}`"));
                     continue;
-                };
+                }
                 let bb = site.get("block").and_then(Value::as_u64).unwrap_or(0);
                 let args = site
                     .get("args")
@@ -644,6 +670,9 @@ pub fn verify_call_site_preconditions(
 
                 for conj in conjuncts {
                     match conj {
+                        RequiresConjunct::Unsupported(expr) => {
+                            site_errors.push(format!("unsupported precondition `{expr}` for `{callee}`"));
+                        }
                         RequiresConjunct::ConstCmp {
                             raw_expr,
                             target,
@@ -655,6 +684,7 @@ pub fn verify_call_site_preconditions(
                                 None => (target.as_str(), None),
                             };
                             let Some(arg_idx) = resolve_param_idx(base) else {
+                                site_errors.push(format!("unresolved argument in `{raw_expr}` for `{callee}`"));
                                 continue;
                             };
                             let iv_opt = args.get(arg_idx).and_then(|a| match field_opt {
@@ -684,6 +714,7 @@ pub fn verify_call_site_preconditions(
                             let (Some(li), Some(ri)) =
                                 (resolve_param_idx(lhs), resolve_param_idx(rhs))
                             else {
+                                site_errors.push(format!("unresolved arguments in `{raw_expr}` for `{callee}`"));
                                 continue;
                             };
                             let has_rel = |a: usize, b: usize, min_off: i64| -> bool {
@@ -735,6 +766,7 @@ pub fn verify_call_site_preconditions(
                             required_fact,
                         } => {
                             let Some(arg_idx) = resolve_param_idx(target) else {
+                                site_errors.push(format!("unresolved argument in `{raw_expr}` for `{callee}`"));
                                 continue;
                             };
                             let has_fact = args
@@ -757,7 +789,7 @@ pub fn verify_call_site_preconditions(
             }
 
             if !site_errors.is_empty() {
-                if let Some(indices) = verdict_indices.get(&raw.qualified_name) {
+                if let Some(indices) = verdict_indices.get(&unit.id) {
                     let msg = site_errors.join("; ");
                     for &idx in indices {
                         let v = &mut verdicts[idx];
@@ -1572,6 +1604,7 @@ mod tests {
                 mk_raw_fn(
                     "routing::Sharder::shard_of",
                     json!({
+                        "provider_hash": "test-provider",
                         "param_names": ["self", "token"],
                         "call_sites": []
                     }),
@@ -1583,6 +1616,8 @@ mod tests {
                         "call_sites": [{
                             "block": 2,
                             "callee": "routing::Sharder::shard_of",
+                            "callee_def_hash": "h_routing::Sharder::shard_of",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null, "fields": {"msb_ignore": ["0", "255"]}},
                                 {"interval": null}
@@ -1598,6 +1633,8 @@ mod tests {
                         "call_sites": [{
                             "block": 3,
                             "callee": "routing::Sharder::shard_of",
+                            "callee_def_hash": "h_routing::Sharder::shard_of",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null, "fields": {"msb_ignore": ["0", "63"]}},
                                 {"interval": null}
@@ -1609,6 +1646,7 @@ mod tests {
                 mk_raw_fn(
                     "routing::first_candidate",
                     json!({
+                        "provider_hash": "test-provider",
                         "param_names": ["shard", "count"],
                         "call_sites": []
                     }),
@@ -1620,6 +1658,8 @@ mod tests {
                         "call_sites": [{
                             "block": 1,
                             "callee": "routing::first_candidate",
+                            "callee_def_hash": "h_routing::first_candidate",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": ["0", "65535"]},
                                 {"interval": ["1", "65535"]}
@@ -1635,6 +1675,8 @@ mod tests {
                         "call_sites": [{
                             "block": 1,
                             "callee": "routing::first_candidate",
+                            "callee_def_hash": "h_routing::first_candidate",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": ["0", "65535"]},
                                 {"interval": ["1", "65535"]}
@@ -1663,6 +1705,18 @@ mod tests {
             mk_verdict("routing::rel_good_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
         ];
 
+        for (unit, verdict) in rep.units.iter().zip(&mut verdicts) {
+            verdict.target_id.clone_from(&unit.id);
+        }
+        // The same display name on both callers must not conflate their
+        // verdicts. Renaming a displayed callee cannot hide its requirement.
+        rep.extraction.functions[2].qualified_name = rep.extraction.functions[1].qualified_name.clone();
+        rep.extraction.functions[1].mir_safety["call_sites"][0]["callee"] = json!("other");
+        let mut changed = rep.clone();
+        changed.extraction.functions[2].mir_safety["call_sites"][0]["callee_provider"] = json!("changed");
+        let mut valid_caller = [verdicts[2].clone()];
+        assert_eq!(verify_call_site_preconditions(&mut valid_caller, &[&changed]), 1);
+        assert!(valid_caller[0].diagnostic.as_deref().unwrap().contains("provider"));
         let violated = verify_call_site_preconditions(&mut verdicts, &[&rep]);
         assert_eq!(violated, 2);
         assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
@@ -1751,6 +1805,24 @@ mod tests {
     }
 
     #[test]
+    fn coarse_domain_facts_do_not_establish_stronger_bounds() {
+        for requirement in [
+            "timeout.as_secs() > 1",
+            "delay.as_millis() > 0",
+            "delay.as_micros() >= 1",
+            "factor >= 2.5",
+            "1.0 < factor",
+            "flag",
+        ] {
+            let mut parts = Vec::new();
+            parse_requires_conjuncts(requirement, &mut parts);
+            assert_eq!(parts.len(), 1);
+            assert!(!matches!(parts[0], RequiresConjunct::DomainFact { .. }));
+        }
+        assert_eq!(parse_interval_json(&json!([40, 4])), None);
+    }
+
+    #[test]
     fn call_site_preconditions_enforce_duration_and_float_domain_facts() {
         let mk_unit = |idx: usize, id: &str, requires: Vec<&str>| {
             contracts_frontend_rust::RustDefinition {
@@ -1782,6 +1854,7 @@ mod tests {
                 mk_raw_fn(
                     "policy::configure",
                     json!({
+                        "provider_hash": "test-provider",
                         "param_names": ["timeout", "factor"],
                         "call_sites": []
                     }),
@@ -1793,6 +1866,8 @@ mod tests {
                         "call_sites": [{
                             "block": 2,
                             "callee": "policy::configure",
+                            "callee_def_hash": "h_policy::configure",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null},
                                 {"interval": null}
@@ -1808,6 +1883,8 @@ mod tests {
                         "call_sites": [{
                             "block": 2,
                             "callee": "policy::configure",
+                            "callee_def_hash": "h_policy::configure",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null, "domain_facts": ["duration_nonzero", "duration_secs_ge1"]},
                                 {"interval": null, "domain_facts": ["float_finite", "float_pos", "float_nonneg"]}
@@ -1830,6 +1907,9 @@ mod tests {
             mk_verdict("policy::good_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
         ];
 
+        for (unit, verdict) in rep.units.iter().zip(&mut verdicts) {
+            verdict.target_id.clone_from(&unit.id);
+        }
         let violated = verify_call_site_preconditions(&mut verdicts, &[&rep]);
         assert_eq!(violated, 1);
         assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
