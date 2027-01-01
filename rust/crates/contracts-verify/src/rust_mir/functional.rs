@@ -1419,6 +1419,8 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
     }
 }
 
+mod payload;
+
 /// Dispatch compiler-extracted `mir_safety.functional_facts` (#528 G-2) directly
 /// to the 7 constructive `rust_mir::functional` dual-kernel provers.
 ///
@@ -1456,6 +1458,15 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         .iter()
         .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect())
         .collect();
+
+    if let [clause] = compact_ensures.as_slice() {
+        if let Some(name) = clause
+            .strip_prefix("(result==variant(")
+            .and_then(|s| s.strip_suffix(",arg0))"))
+        {
+            return payload::prove(raw, target_id, meta, name, batch);
+        }
+    }
 
     // 1. Family 7: Async protocol state-machine refinement when explicit `progress(...)` + extracted coroutine graph exist.
     if let Some(ref prog) = meta.progress {

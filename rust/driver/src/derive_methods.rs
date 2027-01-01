@@ -6,6 +6,7 @@ use rustc_span::{def_id::DefId, ExpnKind, MacroKind, Symbol};
 
 fn required_method(tcx: TyCtxt<'_>, selector: &str) -> Option<DefId> {
     let tr = match selector {
+        "From" => tcx.get_diagnostic_item(Symbol::intern("From"))?,
         "Clone" => tcx.lang_items().clone_trait()?,
         "PartialEq" => tcx.lang_items().eq_trait()?,
         "Default" => tcx.get_diagnostic_item(Symbol::intern("Default"))?,
@@ -38,13 +39,35 @@ pub(crate) fn collect(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, String> {
                 tcx.dcx()
                     .span_fatal(tcx.def_span(adt), "malformed derived method contract")
             };
+            // Several derived From implementations can share one enum.
+            // Resolve the requested variant's payload type before inspecting
+            // any method body. A wrong constructor must fail the proof.
+            let (selector, input) = if let Some(variant) = selector.strip_prefix("From.") {
+                let ty = tcx.type_of(adt).instantiate_identity().skip_norm_wip();
+                let TyKind::Adt(def, args) = ty.kind() else {
+                    unreachable!()
+                };
+                let field = def
+                    .variants()
+                    .iter()
+                    .find(|v| def.is_enum() && v.name.as_str() == variant && v.fields.len() == 1)
+                    .and_then(|v| v.fields.iter().next())
+                    .unwrap_or_else(|| {
+                        tcx.dcx()
+                            .span_fatal(tcx.def_span(adt), "expected a one-field variant for From")
+                    });
+                ("From", Some(field.ty(tcx, args).skip_norm_wip()))
+            } else {
+                (selector, None)
+            };
             let Some(method) = required_method(tcx, selector) else {
                 tcx.dcx()
                     .span_fatal(tcx.def_span(adt), "unresolved required trait method")
             };
-            if !contract.starts_with("cpp-contracts:v1:")
+            if (selector == "From" && input.is_none())
+                || !contract.starts_with("cpp-contracts:v1:")
                 || requested
-                    .insert((adt.to_def_id(), method), contract.to_owned())
+                    .insert((adt.to_def_id(), method, input), contract.to_owned())
                     .is_some()
             {
                 tcx.dcx().span_fatal(
@@ -79,11 +102,18 @@ pub(crate) fn collect(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, String> {
         let TyKind::Adt(adt, _) = ty.kind() else {
             continue;
         };
-        if let Some(contract) = requested.remove(&(adt.did(), method)) {
+        let input = if Some(method) == required_method(tcx, "From") {
+            let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+            let [arg] = sig.inputs() else { continue };
+            Some(*arg)
+        } else {
+            None
+        };
+        if let Some(contract) = requested.remove(&(adt.did(), method, input)) {
             result.insert(local, contract);
         }
     }
-    if let Some(((adt, _), _)) = requested.into_iter().next() {
+    if let Some(((adt, _, _), _)) = requested.into_iter().next() {
         tcx.dcx().span_fatal(
             tcx.def_span(adt),
             "contract has no matching compiler-derived method",

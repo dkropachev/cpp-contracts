@@ -42,6 +42,31 @@ These attributes declare obligations. The generated MIR and its proof
 determine whether they hold. A tag check alone says nothing about the
 contents of a variant's fields.
 
+### Preserving enum payloads
+
+Use `#[contract_derive_from(First, Second)]` on an enum to specify two
+derived `From` conversions. For each listed variant the compiler resolves
+the single field type and uses it to identify the corresponding
+`From<Input>` implementation. The expected constructor comes from the
+attribute, independently of the implementation body. Use
+`#[contract(ensures(result == variant(First, arg0)))]` for a handwritten
+conversion. Here `arg0` denotes the complete first argument.
+
+The verifier follows whole-value moves and copies to the returned
+aggregate. The checked statement compares the variant index, discriminant
+and transferred value for every input token. It requires a direct
+single-block construction without calls, field projections or cleanup
+paths. An implicit unsizing coercion qualifies only if the complete input
+and output types agree after erasing regions. Type-changing casts are
+unsupported. Generic output types can qualify because the proof uses
+the entire argument without inspecting its representation. Exit safety
+and termination need separate proofs.
+
+A shared reference to a single-field, non-dropping integer wrapper can
+supply a complete scalar value to a derived `Clone` contract. Use
+`ensures(result == self.0)` for a tuple struct. The extractor checks the
+actual dereferenced type and field mapping before lowering that copy.
+
 ### Supported Clauses
 
 - `requires(<expr>)`: optional precondition (at most one per attribute; combine

@@ -3369,6 +3369,10 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
 
     Json::obj(vec![
         ("collection_buffer", collection_buffer),
+        (
+            "payload_constructor",
+            crate::take::payload_constructor(tcx, body).unwrap_or(Json::Null),
+        ),
         ("tagged_ctor", tagged_ctor),
         ("guarded_ctor", guarded_ctor),
         ("precondition_guarded", precondition_guarded),

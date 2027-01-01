@@ -566,6 +566,27 @@ impl<'a> ExprParser<'a> {
         args: &[Tok],
         arg_span: Span,
     ) -> Result<String, Error> {
+        if name == "variant" {
+            if let [Tok {
+                kind: TokKind::Ident(variant),
+                ..
+            }, Tok {
+                kind: TokKind::Comma,
+                ..
+            }, Tok {
+                kind: TokKind::Ident(arg),
+                ..
+            }] = args
+            {
+                if self.phase == "ensures" && !self.in_old && arg == "arg0" {
+                    return Ok(format!("variant({variant}, arg0)"));
+                }
+            }
+            return Err(Error::new(
+                arg_span,
+                "expected variant(Name, arg0) in a postcondition",
+            ));
+        }
         if name == "none" {
             if !args.is_empty() {
                 return Err(Error::new(arg_span, "`none()` takes no arguments"));
@@ -578,7 +599,7 @@ impl<'a> ExprParser<'a> {
         ) {
             return Err(Error::new(
                 name_span,
-                format!("unsupported call `{name}(...)` in contract expression (supported: old, math, machine, serialize, deserialize, ok, err, some, none)"),
+                format!("unsupported call `{name}(...)` in contract expression (supported: old, math, machine, serialize, deserialize, ok, err, some, none, variant)"),
             ));
         }
         if name == "old" && (self.phase != "ensures" || self.in_old) {
@@ -1629,21 +1650,20 @@ pub fn contract_derives(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn contract_derive_method(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut input = attr.into_iter();
-    let selector = match (input.next(), input.next()) {
-        (Some(TokenTree::Ident(id)), Some(TokenTree::Punct(comma)))
-            if comma.as_char() == ','
-                && matches!(id.to_string().as_str(), "Clone" | "PartialEq" | "Default") =>
-        {
-            id
-        }
-        _ => {
-            return Error::new(
+    let selector =
+        match (input.next(), input.next()) {
+            (Some(TokenTree::Ident(id)), Some(TokenTree::Punct(comma)))
+                if comma.as_char() == ','
+                    && matches!(id.to_string().as_str(), "Clone" | "PartialEq" | "Default") =>
+            {
+                id
+            }
+            _ => return Error::new(
                 Span::call_site(),
                 "expected Clone, PartialEq, or Default followed by a comma and contract clauses",
             )
-            .into_compile_error()
-        }
-    };
+            .into_compile_error(),
+        };
     let clauses = match parse_clauses(input.collect()) {
         Ok(c) => c,
         Err(err) => return err.into_compile_error(),
@@ -1655,6 +1675,47 @@ pub fn contract_derive_method(attr: TokenStream, item: TokenStream) -> TokenStre
     let mut output = build_doc_attr(&format!(
         "cpp-contracts-derive-method:v1:{selector}:{metadata}"
     ));
+    output.extend(item);
+    output
+}
+
+/// For each listed one-field enum variant, specify that the derived
+/// From implementation wraps its complete argument in that variant.
+#[proc_macro_attribute]
+pub fn contract_derive_from(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if let Err(err) = validate_derive_target_item(&item) {
+        return err.into_compile_error();
+    }
+    let invalid =
+        || Error::new(Span::call_site(), "expected a list of enum variants").into_compile_error();
+    let mut input = attr.into_iter().peekable();
+    let mut output = TokenStream::new();
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let Some(TokenTree::Ident(id)) = input.next() else {
+            return invalid();
+        };
+        if !seen.insert(id.to_string()) {
+            return Error::new(id.span(), "duplicate From variant").into_compile_error();
+        }
+        let clause = format!("ensures(result == variant({id}, arg0))");
+        let contract = match parse_clauses(clause.parse().expect("valid identifier")) {
+            Ok(spec) => encode_metadata(&spec),
+            Err(e) => return e.into_compile_error(),
+        };
+        output.extend(build_doc_attr(&format!(
+            "cpp-contracts-derive-method:v1:From.{id}:{contract}"
+        )));
+        match input.next() {
+            None => break,
+            Some(TokenTree::Punct(p)) if p.as_char() == ',' => {
+                if input.peek().is_none() {
+                    break;
+                }
+            }
+            _ => return invalid(),
+        }
+    }
     output.extend(item);
     output
 }

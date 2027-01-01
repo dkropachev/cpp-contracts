@@ -411,3 +411,107 @@ pub(super) fn constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<
         ),
     ]))
 }
+
+/// Observe a direct one-field enum constructor. Follow only whole-value
+/// copies and moves, so no partial or transformed payload can qualify.
+pub(super) fn payload_constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    if body.arg_count != 1 || body.basic_blocks.len() != 1 {
+        return None;
+    }
+    let TyKind::Adt(adt, args) = body.return_ty().kind() else {
+        return None;
+    };
+    let bb = &body.basic_blocks[mir::START_BLOCK];
+    if !adt.is_enum() || bb.is_cleanup || !matches!(bb.terminator().kind, TerminatorKind::Return) {
+        return None;
+    }
+    let input = Local::from_usize(1);
+    // The signature retains explicit lifetimes while the temporary
+    // locals in post-cleanup MIR may have erased regions.
+    let erased = |ty: Ty<'tcx>| tcx.erase_and_anonymize_regions(ty);
+    let ty = erased(body.local_decls[input].ty);
+    let mut sources = HashMap::from([(input, input)]);
+    let mut built = None;
+    for stmt in &bb.statements {
+        match &stmt.kind {
+            StatementKind::StorageLive(i) | StatementKind::StorageDead(i) if i.index() > 1 => {
+                sources.remove(i);
+            }
+            StatementKind::Assign(a) => {
+                let dst = a.0.as_local()?;
+                match &a.1 {
+                    // Rustc can retain an implicit unsizing coercion even
+                    // when the complete source and destination types are
+                    // identical. Reject every change of pointee or metadata.
+                    Rvalue::Use(op, _)
+                    | Rvalue::Cast(
+                        mir::CastKind::PointerCoercion(
+                            rustc_middle::ty::adjustment::PointerCoercion::Unsize,
+                            _,
+                        ),
+                        op,
+                        _,
+                    ) if dst.index() > 1
+                        && erased(body.local_decls[dst].ty) == ty
+                        && erased(op.ty(body, tcx)) == ty
+                        && erased(a.1.ty(body, tcx)) == ty =>
+                    {
+                        let origin = *sources.get(&argument(op)?)?;
+                        if matches!(op, Operand::Move(_)) {
+                            sources.remove(&argument(op)?);
+                        }
+                        sources.insert(dst, origin);
+                    }
+                    Rvalue::Aggregate(kind, ops)
+                        if dst == mir::RETURN_PLACE && built.is_none() && ops.len() == 1 =>
+                    {
+                        let mir::AggregateKind::Adt(id, variant, substs, _, None) = **kind else {
+                            return None;
+                        };
+                        if adt.did() != id || args != &substs {
+                            return None;
+                        }
+                        let fields = &adt.variant(variant).fields;
+                        if fields.len() != 1
+                            || erased(fields.iter().next()?.ty(tcx, args).skip_norm_wip()) != ty
+                        {
+                            return None;
+                        }
+                        let op = ops.iter().next()?;
+                        let origin = *sources.get(&argument(op)?)?;
+                        if matches!(op, Operand::Move(_)) {
+                            sources.remove(&argument(op)?);
+                        }
+                        built = Some((variant, origin));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (variant, origin) = built?;
+    Some(Json::obj(vec![
+        ("enum", Json::Str(coverage::id(tcx, adt.did()))),
+        (
+            "variants",
+            Json::Arr(
+                adt.variants()
+                    .iter()
+                    .map(|v| Json::Str(v.name.to_string()))
+                    .collect(),
+            ),
+        ),
+        (
+            "tags",
+            Json::Arr(
+                adt.discriminants(tcx)
+                    .map(|(_, d)| Json::Str(d.val.to_string()))
+                    .collect(),
+            ),
+        ),
+        ("index", Json::Uint(variant.index() as u128)),
+        ("argument_count", Json::Uint(body.arg_count as u128)),
+        ("input_local", Json::Uint(origin.index() as u128)),
+    ]))
+}

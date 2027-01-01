@@ -257,6 +257,16 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "can only be applied to function definitions",
         ),
         (
+            "duplicate_from_variant",
+            "#[cpp_contracts_macros::contract_derive_from(A, A)] pub enum E { A(u32) }",
+            "duplicate From variant",
+        ),
+        (
+            "wrong_payload_position",
+            "#[cpp_contracts_macros::contract(ensures(result == variant(A, arg1)))] pub fn f(x: u32) -> u32 { x }",
+            "expected variant(Name, arg0)",
+        ),
+        (
             "unsupported_derive_method",
             "#[cpp_contracts_macros::contract_derive_method(Debug, ensures(true))] pub struct S;",
             "expected Clone, PartialEq, or Default",
@@ -307,6 +317,10 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
         (
             "external_trait_contract_macro",
             "cpp_contracts_macros::trait_contract! {\n    trait core::fmt::Debug {\n        #[contract(ensures(true))]\n        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result;\n    }\n}\n",
+        ),
+        (
+            "from_variant_list",
+            "#[cpp_contracts_macros::contract_derive_from(A, B,)] pub enum E { A(u32), B(u64) }",
         ),
         (
             "method_specific_derive_attributes",

@@ -846,9 +846,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 // A whole-value move of a scalar newtype transfers its one
                 // projected field, including in a direct record assignment.
                 // Do not infer this from the number of tracked fields alone.
-                (false, true, [])
-                    if scalar_newtype_inner(self.tcx, self.body.local_decls[place.local].ty)
-                        .is_some()
+                (false, true, []) | (true, true, [Deref])
+                    if scalar_newtype_inner(self.tcx, place.ty(self.body, self.tcx).ty).is_some()
                         && field_slots.as_slice() == [Some(0)]
                         && values.len() == 1 =>
                 {
