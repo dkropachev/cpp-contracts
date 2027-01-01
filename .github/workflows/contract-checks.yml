@@ -269,6 +269,10 @@ jobs:
                   RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
                     cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
                       --test rust_sequences -- --ignored
+
+                  RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+                      --test rust_response -- --ignored
                   ;;
                 cli)
                   # Match the installed binaries used by downstream C++ repositories.

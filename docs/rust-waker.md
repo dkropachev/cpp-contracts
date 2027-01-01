@@ -77,3 +77,83 @@ prefixes before each lock and the expected mutex receivers. The caller
 must establish address selection, lifetime, the shutdown traversal and
 release semantics. The local rule checks the guarded actions and every
 notification itself. Unsupported effects and missing paths fail closed.
+
+## Completion and cancellation of nested cooperative futures
+
+For an async function that polls a finite cooperative task, declare the
+response and the three services it needs.
+
+```rust
+#[contract(ensures(true), progress(
+    assumes(runnable_eventually_polled, wake_eventually_delivered,
+            external_call_eventually_completes),
+    eventually(CompletedOrCancelled)
+))]
+```
+
+The obligation begins when the executor has a runnable task. It ends
+when the outer poll returns Ready or the executor cancels by dropping
+the task. Every acquired release marker must be set at that point. A
+marker is a local guard with a single exclusive Boolean borrow. The
+extractor checks that its actual destructor stores true through that
+borrow. A guard created on entry has no release obligation before the
+first poll. Forgetting a suspended task violates the executor contract.
+
+The three premises have separate jobs.
+
+| Service | Required behavior |
+| --- | --- |
+| `runnable_eventually_polled` | Poll a runnable task eventually, unless the executor cancels it. |
+| `wake_eventually_delivered` | Preserve the notification across Pending and eventually make the task runnable, unless cancelled. |
+| `external_call_eventually_completes` | The task's waker callback returns normally in finite time. |
+
+The model assumes the standard library semantics of `poll_fn`, pinning,
+`IntoFuture` on a future, and context access. The executor serializes
+polls and destruction. It may coalesce notifications and poll spuriously.
+The prime example is a wake inside the first poll, before Pending reaches
+the caller. No sleep bound is required. A timer or peer premise alone
+supplies no transition or completion proof.
+
+The compiler follows one await per frame through nested async blocks. It
+records the saved child type and identity, the pin and context passed to
+the poll, the two poll outcomes, and the drop glue. Each suspended frame
+must resume at the corresponding poll. Each Ready and cancellation path
+must drop every owned field exactly once. Initial and completed frames
+must have no outstanding releases.
+
+The leaf must be a local `poll_fn` closure with at most six Boolean
+captures and at most 512 MIR blocks. The extractor executes every capture
+valuation. It follows branches, field writes and reborrows from the
+poll's current context. Each Pending row must invoke that context's
+`wake_by_ref` once and lead to another checked row. Ready returns unit.
+A lost wake, unknown call, cyclic callback path, unexplained effect or
+unresolved child leaves the response open. The proof covers all possible
+initial capture values. A counterexample for one of those values can keep
+a claim open even if the caller only constructs a subset.
+
+The verifier checks the closed transition graph and finds a repeating
+counterexample when each service is withdrawn in turn. Its diagnostic
+records the per-frame block paths, Boolean transition table, wake sites
+and omission traces. Both AnTT kernels check the temporal composition
+over the extracted successor function and compare observed drop effects
+against required slots on every terminal path. The compiler adapter and
+path interpreter belong to the source correspondence boundary. A cached
+response must match the project regenerated from the current extraction.
+A successful proof is conditional. It gives no executable or independent
+requirements approval.
+
+Run the [live regression](../rust/crates/contracts-cli/tests/rust_response.rs)
+inside the pinned proof image after building the compiler wrapper.
+
+```sh
+RUSTC_RECEIPT_DRIVER="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+    --test rust_response -- --ignored --nocapture
+```
+
+The test exercises a notification before the first poll, two successive
+Pending polls, completion, and cancellation before and after suspension.
+It checks fresh and cached reports from separate Cargo builds. It also
+removes a wake, changes a release, leaks a guard, repeats a state, changes
+the declared response, inserts an opaque await, and withdraws each service.
+Each changed program must reject the original sealed response.

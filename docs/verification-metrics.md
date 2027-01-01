@@ -76,6 +76,9 @@ in the MIR model assuming adequate stack space. Recursion involving other
 argument transfers, unaccounted cleanup, arbitrary branches, dynamic dispatch
 and loops without a supported measure stay open. A scheduler proof only
 establishes a subsequent poll under its stated assumptions.
+A [cooperative response proof](rust-waker.md#completion-and-cancellation-of-nested-cooperative-futures)
+checks the poll outcomes and release paths for an explicitly declared
+`CompletedOrCancelled` goal, under three recorded service premises.
 
 ---
 

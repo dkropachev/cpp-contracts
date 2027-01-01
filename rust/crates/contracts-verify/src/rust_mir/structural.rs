@@ -711,7 +711,7 @@ fn verify_coroutines<E: AnTTExecutor>(
         &conj,
         "",
         format!(
-            "verified {} coroutine frame(s) ({} poll blocks, {} saved locals, 0 lock guards across await; progress remains unproved)",
+            "verified {} coroutine frame(s) ({} poll blocks, {} saved locals, 0 lock guards across await; progress checked separately)",
             raw.coroutines.len(),
             total_poll_blocks,
             total_saved_fields
