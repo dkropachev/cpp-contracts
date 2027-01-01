@@ -525,7 +525,9 @@ Use `--rust-cache-report cache-replay.json` together with `--rust-target-dir`
 to measure two live passes per profile. The first starts with an empty proof
 cache. The second uses that cache with a new verification engine and fresh MIR.
 Both must reproduce the entire submitted receipt, including compiler inputs
-and theorem evidence. The Cargo build directory can already contain compiled
+and theorem evidence. During an all-target check, one proof worker can
+process owned MIR while Cargo extracts the next target. Cargo invocations
+stay serialized. Reports and workspace closure use the original plan order. The Cargo build directory can already contain compiled
 dependencies. Peak memory is the process and child high-water mark, so a
 later phase may include a previous phase's peak.
 
@@ -583,6 +585,11 @@ contracts --root "$PWD" features reconcile --profile rust-dev \
 
 The command recomputes the plan and its partitions, checks the report seals
 and matches the ordered Cargo targets, feature selections and definition IDs.
+Each entry in `shards[].cells` reports the request index, target count,
+digest of the target evidence, five proof dimensions, specification counts
+and dependency counts. A target contributes once per retained cell.
+Dependency resolution stays within that cell. Proofs for one feature
+selection cannot discharge a call in a different selection.
 With `--replay` it also runs the compiler and both kernels using a new proof
 cache and checks every receipt against the submitted evidence. Without this
 option `source_replayed` is false and the result is an inventory audit only.

@@ -35,7 +35,6 @@ fn inventory(
         ));
     }
     let mut inputs = report.rust_builds.iter();
-    let mut verdicts = report.verdicts.iter();
     for cell in cells {
         for (index, features) in &cell.builds {
             let (package, kind, _) = &targets[*index];
@@ -49,9 +48,6 @@ fn inventory(
                 || !build.feature_selection.as_ref().is_some_and(|selection| {
                     selection.plan_sha256 == plan.fingerprint && selection.request == cell.request
                 })
-                || build.target_ids.len() != build.delegations.len()
-                || build.target_ids.len() != build.annotations.len()
-                || build.target_ids.is_empty()
             {
                 return Err(format!(
                     "wrong build for {profile} shard {shard}, request {} {package} {:?}",
@@ -59,18 +55,7 @@ fn inventory(
                     kind.cargo_args()
                 ));
             }
-            let mut seen = BTreeSet::new();
-            for id in &build.target_ids {
-                if !seen.insert(id) || verdicts.next().map(|v| &v.target_id) != Some(id) {
-                    return Err(format!(
-                        "missing, duplicate or reordered target {id} in {package}"
-                    ));
-                }
-            }
         }
-    }
-    if verdicts.next().is_some() {
-        return Err(format!("extra targets in {profile} shard {shard}"));
     }
     Ok(())
 }
@@ -150,7 +135,8 @@ pub(crate) fn run(
         let submitted: VerificationReceipt =
             serde_json::from_str(&read_regular_to_string(file).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        submitted.verify_integrity().map_err(|e| e.to_string())?;
+        let coverage = contracts_gate::scorecard::rust::feature_coverage(&submitted)
+            .map_err(|e| e.to_string())?;
         inventory(
             &submitted, profile, &shard, &cells, &plan, &targets, excluded,
         )?;
@@ -180,7 +166,13 @@ pub(crate) fn run(
                 ));
             }
         }
-        checked.push(serde_json::json!({"shard":shard, "builds":submitted.rust_builds.len(), "targets":submitted.target_count,"receipt_sha256":submitted.receipt_sha256}));
+        checked.push(serde_json::json!({
+            "shard": shard,
+            "builds": submitted.rust_builds.len(),
+            "targets": submitted.target_count,
+            "receipt_sha256": submitted.receipt_sha256,
+            "cells": coverage,
+        }));
     }
     let report = serde_json::json!({"profile":profile, "planned_requests":plan.requests.len(), "plan_sha256":plan.fingerprint, "source_replayed":replay, "shards":checked, "equivalence":ProofStatus::Unproved});
     if let Some(path) = &cli.output {

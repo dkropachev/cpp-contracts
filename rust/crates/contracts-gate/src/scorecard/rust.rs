@@ -327,6 +327,84 @@ impl RustTarget {
     }
 }
 
+/// Coverage for one retained feature request. The same definition may occur
+/// again under a different request. Only definitions built together in this
+/// cell may discharge each other's dependencies.
+#[derive(Debug, Serialize)]
+pub struct FeatureCoverage {
+    pub request: usize,
+    pub target_count: usize,
+    pub targets_sha256: String,
+    pub counts: Dimensions<Counts>,
+    pub specifications: SpecRichnessSummary,
+    pub dependencies: DependencyCounts,
+}
+
+/// Check a feature receipt independently of the plan. The CLI also checks
+/// exactly which builds the live plan assigned to this shard.
+pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCoverage>, GateError> {
+    receipt
+        .verify_integrity()
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut verdicts = receipt.verdicts.iter();
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    for cell in receipt
+        .rust_builds
+        .chunk_by(|a, b| a.feature_selection == b.feature_selection)
+    {
+        let request = cell[0]
+            .feature_selection
+            .as_ref()
+            .ok_or_else(|| invalid("missing feature selection"))?
+            .request;
+        if !seen.insert(request) {
+            return Err(invalid("repeated feature request"));
+        }
+        let mut targets = BTreeMap::new();
+        let mut counts = Dimensions::default();
+        let mut specifications = SpecRichnessSummary::default();
+        for build in cell {
+            let n = build.target_ids.len();
+            if n == 0 || build.delegations.len() != n || build.annotations.len() != n {
+                return Err(invalid("incomplete feature build"));
+            }
+            for (i, id) in build.target_ids.iter().enumerate() {
+                let v = verdicts
+                    .next()
+                    .ok_or_else(|| invalid("missing feature verdict"))?;
+                if id.trim().is_empty() || *id != v.target_id || targets.contains_key(id) {
+                    return Err(invalid(format!(
+                        "unmatched or duplicate feature target {id}"
+                    )));
+                }
+                let spec = Specification::read(build.annotations[i].as_ref());
+                let row = RustTarget::read(
+                    v,
+                    build.compiler_sha256.clone(),
+                    build.delegations[i].clone(),
+                    spec,
+                )?;
+                counts.record(&row.dimensions);
+                spec.record(&mut specifications);
+                targets.insert(id.clone(), row);
+            }
+        }
+        result.push(FeatureCoverage {
+            request,
+            target_count: targets.len(),
+            targets_sha256: canonical_json_sha256(&targets)?,
+            counts,
+            specifications,
+            dependencies: dependencies(&targets)?,
+        });
+    }
+    if result.is_empty() || verdicts.next().is_some() {
+        return Err(invalid("empty or unmatched feature inventory"));
+    }
+    Ok(result)
+}
+
 pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile>, GateError> {
     let mut result = BTreeMap::new();
     for report in reports {
