@@ -1432,11 +1432,11 @@ mod tests {
         assert_eq!(cache.stats(0).cache_misses, 1);
         assert_eq!(std::fs::read_dir(cache.store_dir()).unwrap().count(), 0);
 
-        // Only the unsupported annotated definition can hit across nonces.
-        // Shared units include the fresh driver receipt in their translation.
+        // The nonce changes the envelope, but all three annotated definitions
+        // have unchanged proof inputs. The unannotated one still misses.
         let fresh = mixed_report("1234567890abcdef");
         assert_ne!(report.receipt_sha256, fresh.receipt_sha256);
-        for (extraction, expected_hits) in [(&report, 0), (&report, 3), (&fresh, 1)] {
+        for (extraction, expected_hits) in [(&report, 0), (&report, 3), (&fresh, 3)] {
             let sealed = verify_rust_extraction_report(extraction, &engine, "dev", None).unwrap();
             cache.reset_stats();
             let verdicts =

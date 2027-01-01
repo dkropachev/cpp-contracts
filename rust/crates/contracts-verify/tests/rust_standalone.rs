@@ -1,4 +1,4 @@
-//! Exercise live nested proof accounting with the pinned compiler and both kernels.
+//! Exercise live Rust proof receipts with the pinned compiler and both kernels.
 use contracts_antt::{AnTTRunner, AnTTToolchain};
 use contracts_frontend_rust::{
     build_driver_plan, execute_driver_plan, generate_random_nonce, DriverConfig, DriverMode,
@@ -10,13 +10,7 @@ use contracts_verify::{
 };
 use std::{fs, path::Path, process::Command};
 
-#[test]
-#[ignore = "requires RUSTC_RECEIPT_DRIVER and both AnTT kernels"]
-fn success_postcondition_does_not_hide_an_error_path_overflow() {
-    let bin = std::env::var("RUSTC_RECEIPT_DRIVER").unwrap();
-    let pinned = PinnedDriver::locate_and_pin(Path::new(&bin), None).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+fn test_crate(root: &Path, source: &str) -> DriverConfig {
     let macros = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../contracts-macros")
         .canonicalize()
@@ -37,8 +31,37 @@ cpp-contracts-macros = {{ path = {:?} }}
         ),
     )
     .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+    assert!(Command::new("cargo")
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    DriverConfig {
+        manifest_path: root.join("Cargo.toml"),
+        packages: vec!["nested-test".into()],
+        profile: "dev".into(),
+        features: vec![],
+        no_default_features: false,
+        toolchain: Some(PINNED_NIGHTLY.into()),
+        target_dir: root.join("target"),
+        mode: DriverMode::Build,
+        target_kind: RustTargetKind::Lib,
+        extra_cfgs: Vec::new(),
+        rustflags: Vec::new(),
+    }
+}
+
+#[test]
+#[ignore = "requires RUSTC_RECEIPT_DRIVER and both AnTT kernels"]
+fn success_postcondition_does_not_hide_an_error_path_overflow() {
+    let bin = std::env::var("RUSTC_RECEIPT_DRIVER").unwrap();
+    let pinned = PinnedDriver::locate_and_pin(Path::new(&bin), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = test_crate(
+        root,
         r#"
 use cpp_contracts_macros::contract;
 #[contract(ensures(result.is_ok() ==> input.is_empty()))]
@@ -100,27 +123,7 @@ impl Config {
     }
 }
 "#,
-    )
-    .unwrap();
-    assert!(Command::new("cargo")
-        .current_dir(root)
-        .args(["generate-lockfile", "--offline"])
-        .status()
-        .unwrap()
-        .success());
-    let cfg = DriverConfig {
-        manifest_path: root.join("Cargo.toml"),
-        packages: vec!["nested-test".into()],
-        profile: "dev".into(),
-        features: vec![],
-        no_default_features: false,
-        toolchain: Some(PINNED_NIGHTLY.into()),
-        target_dir: root.join("target"),
-        mode: DriverMode::Build,
-        target_kind: RustTargetKind::Lib,
-        extra_cfgs: Vec::new(),
-        rustflags: Vec::new(),
-    };
+    );
     let plan = build_driver_plan(
         &cfg,
         pinned,
@@ -217,10 +220,7 @@ impl Config {
                     .antt_receipt
                     .iter()
                     .chain(&verdict.conjunct_receipts);
-                for (theorem, check) in [primary, "exits_panic_free_ok"]
-                    .into_iter()
-                    .zip(checks)
-                {
+                for (theorem, check) in [primary, "exits_panic_free_ok"].into_iter().zip(checks) {
                     check.verify_integrity().unwrap();
                     assert!(check.dual_kernel.terminal_passed);
                     assert!(check
@@ -245,4 +245,90 @@ impl Config {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires RUSTC_RECEIPT_DRIVER and both AnTT kernels"]
+fn fresh_scalar_extractions_reuse_only_unchanged_proofs() {
+    let bin = std::env::var("RUSTC_RECEIPT_DRIVER").unwrap();
+    let pinned = PinnedDriver::locate_and_pin(Path::new(&bin), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"
+use cpp_contracts_macros::contract;
+#[contract(ensures(result == flag))]
+pub fn identity(flag: bool) -> bool { flag }
+"#;
+    let mut cfg = test_crate(root, source);
+    let engine = VerificationEngine::new(AnTTRunner::new(AnTTToolchain::discover().unwrap()));
+    let cache = contracts_verify::rust_mir::cache::RustMirProofCache::open(
+        root.join("cache"),
+        contracts_schema::sha256_file(Path::new(&bin)).unwrap(),
+        engine.boundary_registry_sha256().unwrap(),
+    )
+    .unwrap();
+    let mut extract = |run: &str| {
+        cfg.target_dir = root.join(run);
+        let plan = build_driver_plan(
+            &cfg,
+            pinned.clone(),
+            root.join(format!("{run}.json")),
+            generate_random_nonce().unwrap(),
+        )
+        .unwrap();
+        execute_driver_plan(&plan, "dev").unwrap()
+    };
+    let verify = |report: &contracts_frontend_rust::RustExtractionReport| {
+        cache.reset_stats();
+        verify_rust_extraction_report_with_cache(report, &engine, "rust-dev", None, Some(&cache))
+            .unwrap()
+    };
+    let first = extract("first");
+    let cold = verify(&first);
+    assert_eq!(cold.proved_count, 1);
+    assert_eq!(cache.stats(0).cache_misses, 1);
+
+    let mut repeat = extract("repeat");
+    assert_ne!(first.receipt_sha256, repeat.receipt_sha256);
+    let warm = verify(&repeat);
+    assert_eq!(cold.receipt_sha256, warm.receipt_sha256);
+    assert_eq!(cache.stats(0).cache_hits, 1);
+
+    repeat.receipt_sha256 = first.receipt_sha256;
+    assert!(cache.compute_key(&repeat.units[0], &repeat).is_err());
+
+    let file = root.join("src/lib.rs");
+    for (run, changed) in [
+        ("body", source.replace("{ flag }", "{ !flag }")),
+        (
+            "contract",
+            source.replace("result == flag", "result != flag"),
+        ),
+    ] {
+        fs::write(&file, changed).unwrap();
+        let receipt = verify(&extract(run));
+        assert_eq!(cache.stats(0).cache_misses, 1);
+        assert_eq!(receipt.violated_count, 1);
+    }
+
+    // Only the callee changes. The caller's source is identical, but its
+    // freshly lowered expression must reflect the new callee body.
+    let calls = r#"
+use cpp_contracts_macros::contract;
+#[contract(ensures(result == flag))]
+pub fn identity(flag: bool) -> bool { helper(flag) }
+#[contract(ensures(true))]
+fn helper(flag: bool) -> bool { flag }
+"#;
+    fs::write(&file, calls).unwrap();
+    let before = extract("before");
+    assert_eq!(verify(&before).proved_count, 2);
+    fs::write(&file, calls.replace("{ flag }", "{ !flag }")).unwrap();
+    let after = extract("after");
+    let changed = verify(&after);
+    assert_eq!(cache.stats(0).cache_misses, 2);
+    assert_eq!(changed.violated_count, 1);
+    assert!(changed.verdicts.iter().any(|v| {
+        v.qualified_name == "nested_test::identity" && v.proof_status == ProofStatus::Violated
+    }));
 }

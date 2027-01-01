@@ -264,8 +264,16 @@ coverage and executable verification continue to use full builds.
 
 Rust MIR verification caches only annotated definitions. It derives each unannotated
 verdict directly from the fresh extraction and counts it as a cache miss in
-`--budget-report`, including on warm runs. With `--feature-plan`, verification plans
-feature requests once per invocation. It projects features onto each Cargo target
+`--budget-report`, including on warm runs.
+
+For scalar proofs, each run checks the sealed unit against the fresh compiler
+report before consulting the cache. When only the extraction nonce changes,
+the key stays the same. It retains the compiler identity, source, MIR, lowered body
+including inlined calls, contract, profile, toolchain and boundary registry.
+Workspace call checks still run on the current extraction.
+
+With `--feature-plan`, verification plans feature requests once per invocation.
+It projects features onto each Cargo target
 and compares builds by target, package features, Cargo profile, default feature
 mode, cfgs and Rust flags.
 

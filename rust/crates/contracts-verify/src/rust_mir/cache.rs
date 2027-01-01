@@ -7,7 +7,8 @@
 //!   (including `mir_sha256`, `contract_docs`, `body`, `mir_safety`,
 //!   `synchronization`, `coroutines`, `guarded_take`, `reader_paths`,
 //!   `extern_boundaries`, `closures`, `dependencies`)
-//! - lowered `Translation` and parsed `ContractMetadata`
+//! - lowered `Translation` and parsed `ContractMetadata`. Shared scalar units
+//!   validate the fresh extraction receipt before excluding its per-run digest.
 //! - loaded `#219` `BoundaryRegistry` digest
 //! - verifier toolchain digest (driver binary + `antt` + `antt-core` + embedded
 //!   AnTT library manifest digest)
@@ -19,7 +20,7 @@
 //! lookup/verification.
 
 use contracts_antt::embedded_manifest_sha256;
-use contracts_frontend_rust::{RustDefinition, RustExtractionReport, Translation};
+use contracts_frontend_rust::{RawRustFunction, RustDefinition, RustExtractionReport, Translation};
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string,
     reject_symlink_ancestors, ProofStatus,
@@ -189,20 +190,9 @@ impl RustMirProofCache {
         self.compute_key_with_cfgs(def, report, &non_feature_cfgs(report))
     }
 
-    pub(super) fn compute_key_with_cfgs(
-        &self,
-        def: &RustDefinition,
-        report: &RustExtractionReport,
-        extra_cfgs: &[(&str, Option<&str>)],
-    ) -> Result<String, VerifyError> {
-        let raw = report.extraction.functions.get(def.function_index).ok_or_else(|| {
-            VerifyError::RustMir(format!(
-                "definition `{}` references out-of-bounds function index {}",
-                def.id, def.function_index
-            ))
-        })?;
-        // Normalize out crate-level rustc SVH (`StableCrateId`) hashes carried in
-        // `def_hash` / `coroutine` / `unit.id` so toggling an unrelated Cargo feature
+    fn normalized_mir_digest(raw: &RawRustFunction) -> Result<String, VerifyError> {
+        // For non-scalar translations, normalize out crate-level rustc SVH (`StableCrateId`) hashes carried in
+        // `def_hash` / `coroutine` so toggling an unrelated Cargo feature
         // in another module does not invalidate cached proofs for functions with identical MIR.
         fn strip_svh_hashes(val: &mut serde_json::Value) {
             match val {
@@ -241,12 +231,54 @@ impl RustMirProofCache {
         {
             *sub_id = serde_json::Value::from(0u64);
         }
+        Ok(canonical_json_sha256(&norm_raw)?)
+    }
+
+    pub(super) fn compute_key_with_cfgs(
+        &self,
+        def: &RustDefinition,
+        report: &RustExtractionReport,
+        extra_cfgs: &[(&str, Option<&str>)],
+    ) -> Result<String, VerifyError> {
+        let raw = report
+            .extraction
+            .functions
+            .get(def.function_index)
+            .ok_or_else(|| {
+                VerifyError::RustMir(format!(
+                    "definition `{}` references out-of-bounds function index {}",
+                    def.id, def.function_index
+                ))
+            })?;
         let mut norm_translation = def.translation.clone();
-        if let Translation::Shared { ref mut unit } = norm_translation {
-            unit.id = raw.qualified_name.clone();
+        let raw_function_sha256 = if let Translation::Shared { ref mut unit } = norm_translation {
+            // The receipt covers the extraction nonce and every other function
+            // in the crate. Validate it against the live report before removing
+            // it from the key copy. Keep the exact rustc identity, full MIR,
+            // lowered body (including inlined callees), and all other extensions.
+            unit.validate()?;
+            let receipt = unit.lifetime_extensions.remove("rustc_receipt_sha256");
+            if !is_valid_sha256_hex(&report.receipt_sha256)
+                || receipt.as_ref().and_then(|v| v.as_str()) != Some(report.receipt_sha256.as_str())
+                || unit.id != def.id
+                || unit.qualified_name != raw.qualified_name
+                || unit
+                    .lifetime_extensions
+                    .get("rustc_def_hash")
+                    .and_then(|v| v.as_str())
+                    != Some(raw.def_hash.as_str())
+                || Some(&unit.source_sha256) != def.source_sha256.as_ref()
+            {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "scalar unit does not match the current Rust extraction for `{}`",
+                    def.id
+                )));
+            }
             unit.fingerprint.clear();
-        }
-        let raw_function_sha256 = canonical_json_sha256(&norm_raw)?;
+            canonical_json_sha256(raw)?
+        } else {
+            Self::normalized_mir_digest(raw)?
+        };
         let translation_sha256 = canonical_json_sha256(&norm_translation)?;
         let annotation_sha256 = canonical_json_sha256(&def.annotation)?;
         let payload = RustMirCacheKeyPayload {
