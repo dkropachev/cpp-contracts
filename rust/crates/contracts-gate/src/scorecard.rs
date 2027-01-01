@@ -1281,8 +1281,8 @@ fn inspect_single_rust_report(
     let target_count = usize_at(report, &["target_count"]).ok_or_else(|| {
         GateError::InvalidInput("contracts-verification-report missing `target_count`".into())
     })?;
-    let proved_count = usize_at(report, &["proved_count"]).unwrap_or(0);
-    let conditional_count = usize_at(report, &["conditional_count"]).unwrap_or(0);
+    let mut proved_count = usize_at(report, &["proved_count"]).unwrap_or(0);
+    let mut conditional_count = usize_at(report, &["conditional_count"]).unwrap_or(0);
     let unsupported_count = usize_at(report, &["unsupported_count"]).unwrap_or(0);
     let unproved_count = usize_at(report, &["unproved_count"]).unwrap_or(0);
     let violated_count = usize_at(report, &["violated_count"]).unwrap_or(0);
@@ -1406,7 +1406,17 @@ fn inspect_single_rust_report(
         let is_checked = matches!(status, "proved" | "conditional");
         if is_checked {
             let domain = v.get("domain").and_then(Value::as_str).unwrap_or("");
-            if matches!(domain, "scalar" | "structured" | "collections" | "specialization") {
+            if theorems.iter().any(|name| rust::supporting_lemma(name).is_some()) {
+                if theorems.iter().any(|name| rust::proves_exits(name)) {
+                    l1_exits += 1;
+                } else {
+                    // A checked library law alone gives no source coverage.
+                    let count = if status == "proved" { &mut proved_count } else { &mut conditional_count };
+                    *count = count.checked_sub(1).ok_or_else(|| GateError::Integrity(
+                        "Rust verdicts disagree with checked source counts".into()
+                    ))?;
+                }
+            } else if matches!(domain, "scalar" | "structured" | "collections" | "specialization") {
                 l3_source_contracts += 1;
             } else if domain == "exits" {
                 l1_exits += 1;
@@ -1699,90 +1709,32 @@ fn aggregate_rust_metrics(
         )?);
     }
 
-    // Conservative per-profile minimums across all supplied workspace profiles so
-    // any regression in EITHER `rust-dev` or `rust-release` surfaces immediately.
-    let target_count = stats_list.iter().map(|s| s.target_count).min().unwrap_or(0);
-    let proved_count = stats_list.iter().map(|s| s.proved_count).min().unwrap_or(0);
-    let checked_targets = stats_list
-        .iter()
-        .map(|s| s.proved_count + s.conditional_count)
-        .min()
-        .unwrap_or(0);
-    let conditional_count = checked_targets.saturating_sub(proved_count);
-    let missing_targets = stats_list
-        .iter()
-        .map(|s| s.target_count.saturating_sub(s.proved_count + s.conditional_count))
-        .max()
-        .unwrap_or(0);
-    let l1_exits = stats_list.iter().map(|s| s.l1_exits).min().unwrap_or(0);
-    let l1_ownership = stats_list.iter().map(|s| s.l1_ownership).min().unwrap_or(0);
-    let l1_source_safety = stats_list
-        .iter()
-        .map(|s| s.l1_source_safety)
-        .min()
-        .unwrap_or(0);
-    let l3_source_contracts = stats_list
-        .iter()
-        .map(|s| s.l3_source_contracts)
-        .min()
-        .unwrap_or(0);
-    let l3_structural_ast_audits = stats_list
-        .iter()
-        .map(|s| s.l3_structural_ast_audits)
-        .min()
-        .unwrap_or(0);
-    let l3_semantic_vc_proved = stats_list
-        .iter()
-        .map(|s| s.l3_semantic_vc_proved)
-        .min()
-        .unwrap_or(0);
-    let unlowered_clause_count = stats_list
-        .iter()
-        .map(|s| s.unlowered_clause_count)
-        .max()
-        .unwrap_or(0);
-    let tier0_proved = stats_list.iter().map(|s| s.tier0_proved).min().unwrap_or(0);
-    let tier1_conditional = stats_list
-        .iter()
-        .map(|s| s.tier1_conditional)
-        .min()
-        .unwrap_or(0);
-    let tier2_explicit = stats_list
-        .iter()
-        .map(|s| s.tier2_explicit)
-        .min()
-        .unwrap_or(0);
-    let tier2_omission_lassos = stats_list
-        .iter()
-        .map(|s| s.tier2_omission_lassos)
-        .min()
-        .unwrap_or(0);
-    let tier2_antt_theorems = stats_list
-        .iter()
-        .map(|s| s.tier2_antt_theorems)
-        .min()
-        .unwrap_or(0);
+    // Each profile-target pair contributes exactly once, including to the
+    // specification denominator. Per-profile regressions are checked separately.
+    let target_count: usize = stats_list.iter().map(|s| s.target_count).sum();
+    let proved_count: usize = stats_list.iter().map(|s| s.proved_count).sum();
+    let conditional_count: usize = stats_list.iter().map(|s| s.conditional_count).sum();
+    let checked_targets = proved_count + conditional_count;
+    let missing_targets = target_count - checked_targets;
+    let l1_exits = stats_list.iter().map(|s| s.l1_exits).sum();
+    let l1_ownership = stats_list.iter().map(|s| s.l1_ownership).sum();
+    let l1_source_safety = stats_list.iter().map(|s| s.l1_source_safety).sum();
+    let l3_source_contracts = stats_list.iter().map(|s| s.l3_source_contracts).sum();
+    let l3_structural_ast_audits = stats_list.iter().map(|s| s.l3_structural_ast_audits).sum();
+    let l3_semantic_vc_proved = stats_list.iter().map(|s| s.l3_semantic_vc_proved).sum();
+    let unlowered_clause_count = stats_list.iter().map(|s| s.unlowered_clause_count).sum();
+    let tier0_and_tier1_progress_facts = stats_list.iter()
+        .map(|s| s.tier0_proved + s.tier1_conditional).sum();
+    let tier0_per_profile_min = stats_list.iter().map(|s| s.tier0_proved).min();
+    let tier1_per_profile_min = stats_list.iter().map(|s| s.tier1_conditional).min();
+    let tier2_explicit = stats_list.iter().map(|s| s.tier2_explicit).sum();
+    let tier2_omission_lassos = stats_list.iter().map(|s| s.tier2_omission_lassos).sum();
+    let tier2_antt_theorems = stats_list.iter().map(|s| s.tier2_antt_theorems).sum();
     let progress_violated: usize = stats_list.iter().map(|s| s.progress_violated).sum();
-    let unwind_allowed_targets = stats_list
-        .iter()
-        .map(|s| s.unwind_allowed_targets)
-        .max()
-        .unwrap_or(0);
-    let public_api_unwind_targets = stats_list
-        .iter()
-        .map(|s| s.public_api_unwind_targets)
-        .max()
-        .unwrap_or(0);
-    let anti_masking_warning_count = stats_list
-        .iter()
-        .map(|s| s.anti_masking_warning_count)
-        .max()
-        .unwrap_or(0);
-    let missing_error_source_count = stats_list
-        .iter()
-        .map(|s| s.missing_error_source_count)
-        .max()
-        .unwrap_or(0);
+    let unwind_allowed_targets = stats_list.iter().map(|s| s.unwind_allowed_targets).sum();
+    let public_api_unwind_targets = stats_list.iter().map(|s| s.public_api_unwind_targets).sum();
+    let anti_masking_warning_count = stats_list.iter().map(|s| s.anti_masking_warning_count).sum();
+    let missing_error_source_count = stats_list.iter().map(|s| s.missing_error_source_count).sum();
 
     let (l4_source_and_preservation, l4_matrix_replayed_receipts, l4_matrix_extra_checks) =
         if let Some(m) = matrix {
@@ -1888,9 +1840,9 @@ fn aggregate_rust_metrics(
         },
         progress: ProgressMetrics {
             discharged_by_safety: false,
-            tier0_and_tier1_progress_facts: tier0_proved + tier1_conditional,
-            tier0_per_profile_min: Some(tier0_proved),
-            tier1_per_profile_min: Some(tier1_conditional),
+            tier0_and_tier1_progress_facts,
+            tier0_per_profile_min,
+            tier1_per_profile_min,
             tier2_protocols: tier2_explicit,
             tier2_omission_lassos,
             tier2_antt_theorems,
@@ -3366,13 +3318,38 @@ mod tests {
         assert_eq!(card.trust.specification_premises, 1);
         assert_eq!(card.trust.unverified_tcb_boundaries, 1);
         assert_eq!(card.trust.imported_verified_dependencies, 1);
-        assert_eq!(card.progress.tier2_protocols, 1);
-        assert_eq!(card.progress.tier2_omission_lassos, 1);
-        assert_eq!(card.progress.tier2_antt_theorems, 2);
+        assert_eq!(card.progress.tier2_protocols, 2);
+        assert_eq!(card.progress.tier2_omission_lassos, 2);
+        assert_eq!(card.progress.tier2_antt_theorems, 4);
         assert_eq!(card.integrity.warm_cache_hit_rate, Some(0.92));
         assert_eq!(card.integrity.warm_elapsed_ms, Some(12000.0));
         assert_eq!(card.integrity.warm_peak_memory_kib, Some(524288));
         assert_eq!(card.integrity.all_timing_and_memory_budgets_passed, Some(true));
+    }
+
+    #[test]
+    fn rust_breadth_counts_each_target_in_unequal_profiles_once() {
+        // Arithmetic only. These summary rows cannot create a scorecard
+        // through the verification entry point.
+        let report = |size: usize| {
+            let mut rows = vec![json!({"proof_status": "proved"}), json!({"proof_status": "conditional"})];
+            rows.resize(size, json!({"proof_status": "unsupported"}));
+            json!({
+                "target_count": size, "proved_count": 1, "conditional_count": 1,
+                "unsupported_count": size - 2, "verdicts": rows
+            })
+        };
+        let bundle = json!({"kind": "rust-verification-bundle", "reports": [report(2), report(3)]});
+        let specs = SpecRichnessSummary { total_targets: 5, pending: 5, ..Default::default() };
+        let card = aggregate_rust_metrics(&bundle, None, None, Some(specs), None, None).unwrap();
+        assert_eq!(card.breadth.total_targets, 5);
+        assert_eq!(card.breadth.checked_targets, 4);
+        assert_eq!(card.breadth.missing_targets, 1);
+        assert_eq!(card.breadth.inventory_coverage_pct, 80.0);
+        assert_eq!(card.breadth.definition_coverage_pct, 80.0);
+        assert_eq!(card.depth.l2_spec_richness.unwrap().total_targets, 5);
+        assert_eq!(card.trust.proved_pure_targets, 2);
+        assert_eq!(card.trust.conditional_tcb_targets, 2);
     }
 
     #[test]

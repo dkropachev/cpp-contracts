@@ -189,6 +189,40 @@ const POLL: [&str; 3] = [
     "obligations.missing_poll_refutes_progress",
 ];
 
+/// These lowerings only establish a library property, or assume the
+/// generic law to specialize. They do not relate the extracted body's
+/// result or state change to its declared postcondition.
+pub(super) fn supporting_lemma(name: &str) -> Option<VerificationDomain> {
+    use VerificationDomain::*;
+    Some(match name {
+        "obligations.stateful_delta_err_rollback_ok"
+        | "obligations.stateful_delta_ok_exhausted_ok"
+        | "obligations.stateful_delta_err_preserves_field_ok"
+        | "obligations.stateful_delta_backoff_growth_ok" => Structured,
+        "obligations.specialization_ok" => Specialization,
+        "obligations.codec_roundtrip_ok" | "obligations.codec_tagged_roundtrip_ok" => Scalar,
+        "obligations.collection_buffer_window_ok"
+        | "obligations.map_merge_ok"
+        | "obligations.map_put_frame_ok"
+        | "obligations.set_union_ok"
+        | "obligations.set_insert_frame_ok" => Collections,
+        _ => return None,
+    })
+}
+
+pub(super) fn proves_exits(name: &str) -> bool {
+    matches!(
+        name,
+        "obligations.source_contract"
+            | "obligations.exits_panic_free_ok"
+            | "obligations.exits_unwind_safe_ok"
+            | "obligations.mem_forget_replacement_cleanup_ok"
+            | "obligations.u3_unsafe_boundary_ok"
+            | "obligations.u2_covariant_erasure_ok"
+            | "obligations.u2_hrtb_mut_reborrow_ok"
+    )
+}
+
 /// Match a complete kernel check to the domain of the corresponding MIR
 /// lowering. A field transfer batch proves each indexed projection in order.
 fn source_domain(theorems: &[String]) -> Option<VerificationDomain> {
@@ -211,22 +245,8 @@ fn source_domain(theorems: &[String]) -> Option<VerificationDomain> {
     }
     let [name] = theorems else { return None };
     Some(match name.as_str() {
-        "obligations.source_contract"
-        | "obligations.guarded_spec_ok"
-        | "obligations.codec_roundtrip_ok"
-        | "obligations.codec_tagged_roundtrip_ok" => Scalar,
-        "obligations.tagged_ctor_ok"
-        | "obligations.guarded_tag"
-        | "obligations.stateful_delta_err_rollback_ok"
-        | "obligations.stateful_delta_ok_exhausted_ok"
-        | "obligations.stateful_delta_err_preserves_field_ok"
-        | "obligations.stateful_delta_backoff_growth_ok" => Structured,
-        "obligations.collection_buffer_window_ok"
-        | "obligations.map_merge_ok"
-        | "obligations.map_put_frame_ok"
-        | "obligations.set_union_ok"
-        | "obligations.set_insert_frame_ok" => Collections,
-        "obligations.specialization_ok" => Specialization,
+        "obligations.source_contract" | "obligations.guarded_spec_ok" => Scalar,
+        "obligations.tagged_ctor_ok" | "obligations.guarded_tag" => Structured,
         "obligations.exits_panic_free_ok"
         | "obligations.exits_unwind_safe_ok"
         | "obligations.mem_forget_replacement_cleanup_ok"
@@ -279,6 +299,7 @@ impl RustTarget {
         }
         let mut shown = BTreeSet::new();
         let mut checked_exits = false;
+        let mut auxiliary = false;
         for (index, check) in v
             .antt_receipt
             .iter()
@@ -312,6 +333,15 @@ impl RustTarget {
                     .proofs
                     .insert(check.receipt_sha256.clone(), names.clone());
                 continue;
+            }
+            if let [name] = names.as_slice() {
+                if let Some(domain) = supporting_lemma(name) {
+                    if index != 0 || domain != v.domain {
+                        return Err(error("mismatched supporting lemma"));
+                    }
+                    auxiliary = true;
+                    continue;
+                }
             }
             let domain = source_domain(names).ok_or_else(|| error("unknown source theorem"))?;
             // The verifier classifies a scalar succeeds proof with a trivial
@@ -355,13 +385,7 @@ impl RustTarget {
             }
             // A scalar source contract proves succeeds and its postcondition.
             // An isolated field or collection equation cannot discharge exits.
-            checked_exits |= domain == VerificationDomain::Exits
-                || matches!(
-                    names[0].as_str(),
-                    "obligations.source_contract"
-                        | "obligations.u2_covariant_erasure_ok"
-                        | "obligations.u2_hrtb_mut_reborrow_ok"
-                );
+            checked_exits |= proves_exits(&names[0]);
             if !functional_domain(domain) || names[0] == "obligations.source_contract" {
                 dimensions
                     .safety
@@ -400,7 +424,7 @@ impl RustTarget {
         if !checked_exits && !dimensions.safety.proofs.is_empty() {
             return Err(error("safety claim lacks its exit proof"));
         }
-        if checked && functional && dimensions.functional.proofs.is_empty() {
+        if checked && functional && !auxiliary && dimensions.functional.proofs.is_empty() {
             return Err(error("functional claim lacks a postcondition proof"));
         }
         // Shared scalar lowering exports the precondition witness as
@@ -426,7 +450,7 @@ impl RustTarget {
         {
             source(&mut dimensions.safety);
         }
-        if functional && functional_domain(v.domain) {
+        if functional && functional_domain(v.domain) && !auxiliary {
             source(&mut dimensions.functional);
         }
         dimensions.progress.status = progress.outcome;
@@ -665,6 +689,25 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_lemmas_cannot_discharge_method_postconditions_or_exits() {
+        for name in [
+            "obligations.stateful_delta_err_rollback_ok",
+            "obligations.stateful_delta_ok_exhausted_ok",
+            "obligations.stateful_delta_err_preserves_field_ok",
+            "obligations.stateful_delta_backoff_growth_ok",
+            "obligations.specialization_ok",
+            "obligations.collection_buffer_window_ok",
+            "obligations.map_merge_ok",
+            "obligations.set_insert_frame_ok",
+            "obligations.codec_roundtrip_ok",
+        ] {
+            assert!(supporting_lemma(name).is_some());
+            assert_eq!(source_domain(&[name.into()]), None);
+            assert!(!proves_exits(name));
+        }
+    }
 
     #[test]
     fn only_complete_theorem_groups_match_lowerings() {

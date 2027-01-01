@@ -152,8 +152,15 @@ proof. A scheduling premise appears only on the progress obligation.
 External source assumptions stay attached to the affected source proofs.
 Each build and profile counts `proved`, `conditional` and `outstanding`
 separately. Their sum for each dimension is exactly its target count.
-A profile comparison checks unconditional coverage separately from the total
-with assumptions.
+The project totals count each target once per profile, including for the
+specification denominator. Only the explicitly named per-profile minima use
+the smallest count. A profile comparison checks unconditional coverage
+separately from the total with assumptions.
+
+A general library identity or a specialization theorem that assumes the
+generic law provides no proof of the method's postcondition. The scorecard
+keeps that functional obligation open and counts any independently checked
+exit proof under safety.
 
 The Rust `trust.overall_verdict` summarizes the source verification reports.
 Those reports carry neither independent human approvals nor executable

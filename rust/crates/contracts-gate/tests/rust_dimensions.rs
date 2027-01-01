@@ -42,6 +42,36 @@ fn reconcile_dimensions_and_reject_cross_obligation_receipts() {
         profile.counts
     );
 
+    assert_eq!(
+        card.depth.l3_source_contracts,
+        profile.counts.functional.proved + profile.counts.functional.conditional
+    );
+    for v in &report.verdicts {
+        let Some(proof) = &v.antt_receipt else {
+            continue;
+        };
+        if matches!(proof.dual_kernel.shown_theorems.as_slice(), [name] if matches!(
+            name.as_str(),
+            "obligations.stateful_delta_err_rollback_ok"
+                | "obligations.stateful_delta_ok_exhausted_ok"
+                | "obligations.stateful_delta_err_preserves_field_ok"
+                | "obligations.stateful_delta_backoff_growth_ok"
+                | "obligations.specialization_ok"
+        )) {
+            let d = &profile.targets[&v.target_id].dimensions;
+            assert_eq!(d.functional.status, ProofStatus::Unproved);
+            assert!(d.functional.proofs.is_empty());
+            if v.theorem_names
+                .iter()
+                .any(|n| n == "obligations.exits_panic_free_ok")
+            {
+                assert_eq!(d.safety.status, v.proof_status);
+                assert!(!d.safety.proofs.contains_key(&proof.receipt_sha256));
+                assert!(!d.safety.proofs.is_empty());
+            }
+        }
+    }
+
     let (poll_id, polled) = profile
         .targets
         .iter()
