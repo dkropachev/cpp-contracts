@@ -217,7 +217,7 @@ impl RustTarget {
         v: &TargetVerdict,
         compiler_sha256: String,
         delegations: Delegations,
-        specification: Specification,
+        annotation: Option<&contracts_frontend_rust::ContractMetadata>,
     ) -> Result<Self, GateError> {
         use ProofStatus::{Conditional, Proved, Unproved};
         let checked = matches!(v.proof_status, Proved | Conditional);
@@ -286,9 +286,40 @@ impl RustTarget {
                 v.target_id
             )));
         }
+        // Audited unsafe code has a conditional exit theorem only. Require
+        // the same explicit premise in the compiler metadata and the checked
+        // verdict. A boundary declaration by itself provides no proof.
+        let audited = names.contains("obligations.u3_unsafe_boundary_ok");
+        if audited {
+            let linked = annotation
+                .and_then(|a| a.unsafe_boundary.as_ref())
+                .is_some_and(|ub| {
+                    !ub.id.trim().is_empty()
+                        && !ub.safety.trim().is_empty()
+                        && v.active_boundaries.iter().any(|b| {
+                            b.boundary_id == ub.id
+                                && b.category == "ffi"
+                                && b.reason == "audited-unsafe-boundary"
+                                && b.assumption_text
+                                    .strip_prefix(&format!(
+                                        "U3 audited unsafe boundary `{}` (mir_sha256=",
+                                        ub.id
+                                    ))
+                                    .and_then(|s| s.strip_suffix(&format!("): {}", ub.safety)))
+                                    .is_some_and(contracts_schema::is_valid_sha256_hex)
+                        })
+                });
+            if !linked || v.proof_status != Conditional || v.domain != VerificationDomain::Exits {
+                return Err(invalid(format!(
+                    "missing or promoted unsafe premise for {}",
+                    v.target_id
+                )));
+            }
+        }
         // The scalar theorem proves succeeds together with its postcondition.
         // A standalone field or collection equation has no such implication.
         let safety = if !checked
+            || audited
             || names.iter().any(|n| exit(n))
             || names.iter().any(|n| {
                 matches!(
@@ -305,7 +336,7 @@ impl RustTarget {
         Ok(Self {
             compiler_sha256,
             delegations,
-            specification,
+            specification: Specification::read(annotation),
             qualified_name: v.qualified_name.clone(),
             source_file: v.source_file.clone(),
             dimensions: Dimensions {
@@ -334,6 +365,7 @@ impl RustTarget {
 pub struct FeatureCoverage {
     pub request: usize,
     pub target_count: usize,
+    pub unsafe_assumptions: BTreeMap<String, String>,
     pub targets_sha256: String,
     pub counts: Dimensions<Counts>,
     pub specifications: SpecRichnessSummary,
@@ -364,6 +396,7 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
         let mut targets = BTreeMap::new();
         let mut counts = Dimensions::default();
         let mut specifications = SpecRichnessSummary::default();
+        let mut unsafe_assumptions = BTreeMap::new();
         for build in cell {
             let n = build.target_ids.len();
             if n == 0 || build.delegations.len() != n || build.annotations.len() != n {
@@ -378,20 +411,24 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
                         "unmatched or duplicate feature target {id}"
                     )));
                 }
-                let spec = Specification::read(build.annotations[i].as_ref());
+                let annotation = build.annotations[i].as_ref();
                 let row = RustTarget::read(
                     v,
                     build.compiler_sha256.clone(),
                     build.delegations[i].clone(),
-                    spec,
+                    annotation,
                 )?;
+                if let Some(ub) = annotation.and_then(|a| a.unsafe_boundary.as_ref()) {
+                    unsafe_assumptions.insert(id.clone(), ub.id.clone());
+                }
                 counts.record(&row.dimensions);
-                spec.record(&mut specifications);
+                row.specification.record(&mut specifications);
                 targets.insert(id.clone(), row);
             }
         }
         result.push(FeatureCoverage {
             request,
+            unsafe_assumptions,
             target_count: targets.len(),
             targets_sha256: canonical_json_sha256(&targets)?,
             counts,
@@ -442,9 +479,8 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 .zip(&build.delegations)
                 .zip(&build.annotations)
             {
-                let spec = Specification::read(annotation.as_ref());
                 if inventory
-                    .insert(id, (&build.compiler_sha256, links, spec))
+                    .insert(id, (&build.compiler_sha256, links, annotation.as_ref()))
                     .is_some()
                 {
                     return Err(invalid(format!(
@@ -457,14 +493,15 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         let mut counts = Dimensions::default();
         let mut specifications = SpecRichnessSummary::default();
         for verdict in &receipt.verdicts {
-            let (digest, links, spec) = inventory.remove(&verdict.target_id).ok_or_else(|| {
-                invalid(format!(
-                    "unmatched or duplicate target {} in {name}",
-                    verdict.target_id
-                ))
-            })?;
-            let target = RustTarget::read(verdict, digest.clone(), links.clone(), spec)?;
-            spec.record(&mut specifications);
+            let (digest, links, annotation) =
+                inventory.remove(&verdict.target_id).ok_or_else(|| {
+                    invalid(format!(
+                        "unmatched or duplicate target {} in {name}",
+                        verdict.target_id
+                    ))
+                })?;
+            let target = RustTarget::read(verdict, digest.clone(), links.clone(), annotation)?;
+            target.specification.record(&mut specifications);
             counts.record(&target.dimensions);
             if verdict.target_id.trim().is_empty()
                 || targets.insert(verdict.target_id.clone(), target).is_some()

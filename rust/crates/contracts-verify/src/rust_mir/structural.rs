@@ -1386,6 +1386,19 @@ pub(super) fn verify_effects_exits<E: AnTTExecutor>(
 
     // U3: fail closed if a boundary registry is loaded and does not contain `unsafe_boundary.id`.
     if let Some(ub) = u3_spec {
+        if !use_mir_safety
+            || !raw.mir_safety["mir_sha256"].as_str().is_some_and(contracts_schema::is_valid_sha256_hex)
+            || ub.id.trim().is_empty()
+            || ub.safety.trim().is_empty()
+        {
+            return Ok(Some(violated_verdict(
+                batch,
+                raw,
+                target_id,
+                VerificationDomain::Exits,
+                &["unsafe boundary needs a MIR digest, identity and safety assumption".into()],
+            )?));
+        }
         if let Some((reg, _)) = batch.engine.boundaries() {
             if !reg.entries.iter().any(|e| e.id == ub.id) {
                 return Ok(Some(violated_verdict(
@@ -2448,6 +2461,12 @@ mod tests {
             .active_boundaries
             .iter()
             .any(|b| b.boundary_id == "ffi-callback-boundary"));
+
+        u3_fn.mir_safety["mir_sha256"] = Value::Null;
+        let unbound = try_verify_structural_rust_function(&u3_fn, "ms15", &u3_meta, &engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unbound.proof_status, ProofStatus::Violated);
 
         // B-3 (#501) positive & negative mutation tests:
         // 1. Precondition-guarded panic-freedom: `requires(n > 0)` discharges division assert -> Proved

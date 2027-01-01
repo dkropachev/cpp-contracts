@@ -50,3 +50,33 @@ fn feature_targets_stay_in_their_own_build() {
     report.rust_builds[build].delegations.pop();
     reject(&mut report);
 }
+
+#[test]
+#[ignore = "requires CONTRACTS_RUST_FEATURE_REPORT containing an audited unsafe boundary"]
+fn unsafe_exit_cannot_outlive_its_assumption() {
+    let path = std::env::var_os("CONTRACTS_RUST_FEATURE_REPORT").unwrap();
+    let mut report: VerificationReceipt =
+        serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let cells = feature_coverage(&report).unwrap();
+    let (target, boundary) = cells
+        .iter()
+        .flat_map(|cell| &cell.unsafe_assumptions)
+        .next()
+        .expect("the input shard must contain an unsafe boundary");
+    let row = report
+        .verdicts
+        .iter_mut()
+        .find(|v| v.target_id == *target)
+        .unwrap();
+    assert_eq!(row.proof_status, contracts_schema::ProofStatus::Conditional);
+    let premise = row
+        .active_boundaries
+        .iter_mut()
+        .find(|b| b.boundary_id == *boundary && b.reason == "audited-unsafe-boundary")
+        .unwrap();
+    premise.assumption_text.push_str(" (changed)");
+    report.receipt_sha256 = report.compute_sha256().unwrap();
+    report.verify_integrity().unwrap();
+    let error = feature_coverage(&report).unwrap_err();
+    assert!(error.to_string().contains("unsafe premise"));
+}
