@@ -321,6 +321,7 @@ name = "contracts-gate"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "contracts-antt",
  "contracts-boundaries",
  "contracts-frontend-rust",
  "contracts-incremental",

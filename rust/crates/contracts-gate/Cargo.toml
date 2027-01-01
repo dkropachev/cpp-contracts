@@ -20,4 +20,5 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+contracts-antt.workspace = true
 tempfile = { workspace = true }

@@ -254,129 +254,99 @@ fn scan_progress_discharged_by_safety(v: &Value, axioms_or_holes: &mut bool) -> 
 }
 
 fn parse_vc_benchmark_summary(vc_benchmark: &Value) -> Result<VcRefutationSummary, GateError> {
-    if !vc_benchmark.is_object() {
-        return Err(GateError::InvalidInput(
-            "vc-benchmark report must be a JSON object".into(),
-        ));
-    }
-    let mut axioms_or_holes = false;
-    if scan_progress_discharged_by_safety(vc_benchmark, &mut axioms_or_holes) {
-        return Err(GateError::Integrity(
-            "scorecard rejected: vc-benchmark report violated progress_discharged_by_safety == false"
-                .into(),
-        ));
-    }
-    if axioms_or_holes {
-        return Err(GateError::Integrity(
-            "scorecard rejected: vc-benchmark report used axioms or holes (must be 0/0)".into(),
-        ));
-    }
+    use contracts_schema::{is_valid_sha256_hex, ProofStatus, TheoremStrength};
+    use contracts_verify::vc::{
+        VcBenchmarkEngine, VcBenchmarkReport, VcBenchmarkSuite, VC_BENCHMARK_KIND,
+        VC_BENCHMARK_SCHEMA_VERSION,
+    };
 
-    let total = usize_at(vc_benchmark, &["total"]).ok_or_else(|| {
-        GateError::InvalidInput("vc-benchmark report missing integer `total`".into())
-    })?;
-    if total == 0 {
-        return Err(GateError::Integrity(
-            "scorecard rejected: vc-benchmark report `total` must be >= 1".into(),
-        ));
-    }
-    let buggy_refuted = usize_at(vc_benchmark, &["buggy_refuted"]).ok_or_else(|| {
-        GateError::InvalidInput("vc-benchmark report missing integer `buggy_refuted`".into())
-    })?;
-    let fixed_verified = usize_at(vc_benchmark, &["fixed_verified"]).ok_or_else(|| {
-        GateError::InvalidInput("vc-benchmark report missing integer `fixed_verified`".into())
-    })?;
-    if buggy_refuted > total || fixed_verified > total {
-        return Err(GateError::Integrity(format!(
-            "scorecard rejected: vc-benchmark counts out of bounds (buggy_refuted={buggy_refuted}, fixed_verified={fixed_verified}, total={total})"
-        )));
-    }
-
-    if let Some(cases) = vc_benchmark.get("cases").and_then(Value::as_array) {
-        if cases.len() != total {
-            return Err(GateError::Integrity(format!(
-                "scorecard rejected: vc-benchmark cases.len() ({}) != total ({total})",
-                cases.len()
-            )));
-        }
-        let actual_refuted = cases
-            .iter()
-            .filter(|c| c.get("buggy_refuted").and_then(Value::as_bool) == Some(true))
-            .count();
-        let actual_fixed = cases
-            .iter()
-            .filter(|c| c.get("fixed_verified").and_then(Value::as_bool) == Some(true))
-            .count();
-        if actual_refuted != buggy_refuted {
-            return Err(GateError::Integrity(format!(
-                "scorecard rejected: vc-benchmark buggy_refuted ({buggy_refuted}) disagrees with cases count ({actual_refuted})"
-            )));
-        }
-        if actual_fixed != fixed_verified {
-            return Err(GateError::Integrity(format!(
-                "scorecard rejected: vc-benchmark fixed_verified ({fixed_verified}) disagrees with cases count ({actual_fixed})"
-            )));
-        }
-        // Every claimed refuted case in a full report must have a verified concrete model!
-        for c in cases {
-            if c.get("buggy_refuted").and_then(Value::as_bool) == Some(true)
-                && c.get("buggy_model_verified").and_then(Value::as_bool) == Some(false)
-            {
-                return Err(GateError::Integrity(
-                    "scorecard rejected: vc-benchmark case claims buggy_refuted=true without buggy_model_verified=true".into(),
-                ));
-            }
-        }
-    }
-
-    let expected_refute_rate = buggy_refuted as f64 / total as f64;
-    let expected_fixed_rate = fixed_verified as f64 / total as f64;
-    if let Some(claimed) = vc_benchmark
-        .get("vc_bug_refutation_rate")
-        .and_then(Value::as_f64)
+    let mut report: VcBenchmarkReport = serde_json::from_value(vc_benchmark.clone())
+        .map_err(|e| GateError::InvalidInput(format!("invalid VC benchmark report: {e}")))?;
+    let invalid = |reason: &str| GateError::Integrity(format!("VC benchmark rejected: {reason}"));
+    let fingerprint = std::mem::take(&mut report.fingerprint);
+    if report.schema_version != VC_BENCHMARK_SCHEMA_VERSION
+        || report.kind != VC_BENCHMARK_KIND
+        || canonical_json_sha256(&report)? != fingerprint
+        || report.allow_axioms_used
+        || report.allow_holes_used
+        || report.progress_discharged_by_safety
     {
-        if !claimed.is_finite()
-            || !(0.0..=1.0).contains(&claimed)
-            || (claimed - expected_refute_rate).abs() > 1e-6
-        {
-            return Err(GateError::Integrity(format!(
-                "scorecard rejected: forged vc_bug_refutation_rate ({claimed}) disagrees with buggy_refuted/total ({expected_refute_rate})"
-            )));
-        }
-    }
-    if let Some(claimed) = vc_benchmark.get("fixed_pass_rate").and_then(Value::as_f64) {
-        if !claimed.is_finite()
-            || !(0.0..=1.0).contains(&claimed)
-            || (claimed - expected_fixed_rate).abs() > 1e-6
-        {
-            return Err(GateError::Integrity(format!(
-                "scorecard rejected: forged fixed_pass_rate ({claimed}) disagrees with fixed_verified/total ({expected_fixed_rate})"
-            )));
-        }
+        return Err(invalid("invalid schema, fingerprint or proof policy"));
     }
 
-    let suite_name = vc_benchmark
-        .get("suite_name")
-        .and_then(Value::as_str)
-        .unwrap_or("vc-refutation-benchmark")
-        .to_string();
-    let dual_kernel_verified_cases =
-        usize_at(vc_benchmark, &["dual_kernel_verified_cases"]).unwrap_or(0);
-    let report_fingerprint = vc_benchmark
-        .get("fingerprint")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
+    // Axis 5 compares the same complete suite across revisions. Reject a
+    // truncated or duplicated suite even if its summary was recomputed.
+    let suite = VcBenchmarkSuite::standard_systems_cpp_suite();
+    let total = suite.cases.len();
+    if report.suite_name != suite.name || report.total != total || report.cases.len() != total {
+        return Err(invalid("unexpected suite or case count"));
+    }
+    let mut buggy_refuted = 0;
+    let mut fixed_verified = 0;
+    let mut dual_kernel_verified_cases = 0;
+    for (case, expected) in report.cases.iter().zip(suite.cases) {
+        let liveness = case.engine == VcBenchmarkEngine::Vc8ConcurrencyLiveness;
+        if case.id != expected.id
+            || case.family != expected.family
+            || case.engine != expected.engine
+            || case.spec_provenance != expected.spec_provenance
+            || case.buggy_symbol != expected.buggy_symbol
+            || case.fixed_symbol != expected.fixed_symbol
+            || case.fixed_progress_discharged_by_safety == Some(true)
+        {
+            return Err(invalid("unexpected case identity or progress policy"));
+        }
+        if case.buggy_refuted {
+            if case.buggy_status != ProofStatus::Violated
+                || !case.buggy_model_verified
+                || case.buggy_counterexamples.is_empty()
+                || case.buggy_counterexamples.iter().any(|c| c.cfg_path.is_empty())
+                || (liveness && !case.buggy_lasso_present)
+            {
+                return Err(invalid("missing counterexample evidence"));
+            }
+            buggy_refuted += 1;
+        }
+        if case.fixed_antt_dual_kernel_passed {
+            if case.fixed_antt_theorem_count == 0
+                || case.fixed_antt_axioms_none_count != case.fixed_antt_theorem_count
+                || !case.fixed_antt_receipt_sha256.as_deref().is_some_and(is_valid_sha256_hex)
+            {
+                return Err(invalid("missing dual-kernel evidence"));
+            }
+            dual_kernel_verified_cases += 1;
+        }
+        if case.fixed_verified {
+            let status = if liveness { ProofStatus::Conditional } else { ProofStatus::Proved };
+            if !case.fixed_antt_dual_kernel_passed
+                || case.fixed_theorem_strength != Some(TheoremStrength::SemanticVcProved)
+                || case.fixed_status != status
+                || (liveness && case.fixed_progress_discharged_by_safety != Some(false))
+            {
+                return Err(invalid("fixed case lacks the required proof"));
+            }
+            fixed_verified += 1;
+        }
+    }
+    let refute_rate = buggy_refuted as f64 / total as f64;
+    let fixed_rate = fixed_verified as f64 / total as f64;
+    if report.buggy_refuted != buggy_refuted
+        || report.fixed_verified != fixed_verified
+        || report.dual_kernel_verified_cases != dual_kernel_verified_cases
+        || report.vc_bug_refutation_rate != refute_rate
+        || report.fixed_pass_rate != fixed_rate
+    {
+        return Err(invalid("summary disagrees with case evidence"));
+    }
     Ok(VcRefutationSummary {
-        suite_name,
+        suite_name: report.suite_name,
         total,
         buggy_refuted,
         fixed_verified,
-        vc_bug_refutation_rate: (expected_refute_rate * 10_000.0).round() / 10_000.0,
-        fixed_pass_rate: (expected_fixed_rate * 10_000.0).round() / 10_000.0,
+        vc_bug_refutation_rate: (refute_rate * 10_000.0).round() / 10_000.0,
+        fixed_pass_rate: (fixed_rate * 10_000.0).round() / 10_000.0,
         dual_kernel_verified_cases,
-        report_fingerprint,
+        report_fingerprint: Some(fingerprint),
     })
 }
 
@@ -3493,21 +3463,39 @@ mod tests {
     #[test]
     fn scorecard_tracks_vc_bug_refutation_rate_gates_regressions_and_fails_closed() {
         let verify = sample_verify_json();
-        let vc_bench = json!({
-            "schema_version": 1,
-            "kind": "vc-refutation-benchmark-report",
-            "suite_name": "systems-cpp-paired-vc-refutation",
-            "total": 16,
-            "buggy_refuted": 16,
-            "fixed_verified": 16,
-            "vc_bug_refutation_rate": 1.0,
-            "fixed_pass_rate": 1.0,
-            "dual_kernel_verified_cases": 16,
-            "allow_axioms_used": false,
-            "allow_holes_used": false,
-            "progress_discharged_by_safety": false,
-            "fingerprint": "a".repeat(64)
-        });
+        assert!(parse_vc_benchmark_summary(&json!({"total":16,"buggy_refuted":16,"fixed_verified":16})).is_err());
+        fn reseal(v: &mut Value) {
+            v["fingerprint"] = json!("");
+            v["fingerprint"] = json!(canonical_json_sha256(v).unwrap());
+        }
+        use contracts_verify::vc::{discover_clang_driver, VcBenchmarkSuite};
+        let Ok(runner) = contracts_antt::AnTTRunner::discover() else {
+            assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+            return;
+        };
+        let report = VcBenchmarkSuite::standard_systems_cpp_suite()
+            .run(&discover_clang_driver().unwrap(), Some(&runner))
+            .unwrap();
+        let vc_bench = serde_json::to_value(report).unwrap();
+        for (field, value) in [
+            ("buggy_model_verified", json!(false)),
+            ("buggy_counterexamples", json!([])),
+            ("fixed_antt_receipt_sha256", json!("")),
+            ("fixed_antt_axioms_none_count", json!(0)),
+            ("fixed_progress_discharged_by_safety", json!(true)),
+        ] {
+            let mut altered = vc_bench.clone();
+            altered["cases"][0][field] = value;
+            reseal(&mut altered);
+            assert!(parse_vc_benchmark_summary(&altered).is_err(), "{field}");
+        }
+        let mut duplicate = vc_bench.clone();
+        duplicate["cases"][0] = vc_bench["cases"][1].clone();
+        reseal(&mut duplicate);
+        assert!(parse_vc_benchmark_summary(&duplicate).is_err());
+        let mut stale = vc_bench.clone();
+        stale["cases"][0]["diagnostic"] = json!("changed");
+        assert!(parse_vc_benchmark_summary(&stale).is_err());
 
         let card =
             build_scorecard_from_reports(&verify, None, Some(&vc_bench), None, None, None).unwrap();
@@ -3532,6 +3520,8 @@ mod tests {
         let mut dropped_bench = vc_bench.clone();
         dropped_bench["buggy_refuted"] = json!(15);
         dropped_bench["vc_bug_refutation_rate"] = json!(15.0 / 16.0);
+        dropped_bench["cases"][0]["buggy_refuted"] = json!(false);
+        reseal(&mut dropped_bench);
         let regressed = build_scorecard_from_reports(
             &verify,
             None,
@@ -3565,6 +3555,7 @@ mod tests {
         let mut forged_rate = vc_bench.clone();
         forged_rate["buggy_refuted"] = json!(8);
         forged_rate["vc_bug_refutation_rate"] = json!(1.0);
+        reseal(&mut forged_rate);
         assert!(
             build_scorecard_from_reports(&verify, None, Some(&forged_rate), None, None, None)
                 .is_err()

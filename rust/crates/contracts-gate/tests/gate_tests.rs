@@ -245,34 +245,50 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
         .is_file());
 
     let mut req = CoverageGateRequest::for_repo(seastar_root.clone());
-    req.declared_profiles = contracts_schema::load_config(&seastar_root.join("contracts.toml"))
-        .unwrap()
-        .profiles;
-    let toml_reg = seastar_root.join("contracts/boundaries.toml");
-    let json_reg = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
-    req.boundary_registry_path = Some(if toml_reg.symlink_metadata().is_ok() {
-        toml_reg
-    } else {
-        json_reg
-    });
+    let cfg = contracts_schema::load_config(&seastar_root.join("contracts.toml")).unwrap();
+    req.declared_profiles = cfg.profiles;
+    req.boundary_registry_path = Some(
+        contracts_schema::strict_contained_path(&seastar_root, &cfg.boundaries.registry).unwrap(),
+    );
     req.validate_boundary_paths = true;
 
     let report = evaluate_coverage_gate(&req).expect("live Seastar gate evaluation should succeed");
 
-    // Exact live Seastar counts: 323 sidecars, 9,069 ready / 0 pending -> 53,736 6-profile entries, 0 duplicates!
+    // The target owns the reviewed counts. Compare them with an independent
+    // live scan. The baseline supplies no evidence to the coverage gate.
+    let baseline_path =
+        contracts_schema::strict_contained_path(&seastar_root, "contracts/ci/scorecard-baseline.json")
+            .unwrap();
+    let mut baseline: Value = serde_json::from_slice(&fs::read(baseline_path).unwrap()).unwrap();
+    assert_eq!(baseline["kind"], "verification-coverage-scorecard");
+    let fingerprint = std::mem::replace(&mut baseline["fingerprint"], json!(""));
+    assert_eq!(fingerprint, canonical_json_sha256(&baseline).unwrap());
+    assert_eq!(
+        baseline["breadth"]["examined_profiles"],
+        req.declared_profiles.len()
+    );
     assert_eq!(report.annotation_readiness.sidecar_files, 323);
-    assert_eq!(report.annotation_readiness.ready, 9_069);
+    assert_eq!(
+        baseline["depth"]["l2_spec_richness"]["total_targets"],
+        report.annotation_readiness.ready
+    );
     assert_eq!(report.annotation_readiness.pending, 0);
     assert_eq!(report.annotation_readiness.proved, 0);
     assert_eq!(report.annotation_readiness.proof_status, ProofStatus::Unproved);
     assert_eq!(
-        report.annotation_readiness.expanded_profile_target_entries,
-        53_736
+        baseline["breadth"]["total_targets"],
+        report.annotation_readiness.expanded_profile_target_entries
     );
     assert_eq!(report.annotation_readiness.duplicate_entries, 0);
 
-    // Live 25-entry #219 boundary registry validated!
-    assert_eq!(report.boundary_audit.entry_count, 25);
+    assert_eq!(
+        baseline["trust"]["boundary_entry_count"],
+        report.boundary_audit.entry_count
+    );
+    assert_eq!(
+        report.boundary_audit.unverified_tcb_boundaries + report.boundary_audit.specification_premises,
+        report.boundary_audit.entry_count
+    );
     assert!(
         report.boundary_audit.passed,
         "boundary violations: {:?}",

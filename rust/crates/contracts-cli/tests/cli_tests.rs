@@ -2222,6 +2222,11 @@ fn replay_requires_the_same_profile_scope_and_complete_inventory() {
     fs::write(&receipt, &report).unwrap();
     let replay = ["--all-profiles", "--replay", receipt.to_str().unwrap()];
     assert_eq!(check(&replay).0, ExitCode::Pass);
+    let mut table_replay = replay.to_vec();
+    table_replay.extend(["--format", "table"]);
+    let (code, table, err) = check(&table_replay);
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    assert!(table.contains("retain    cpp23-dev"));
     assert_eq!(check(&replay[1..]).0, ExitCode::ToolOrIntegrityError);
     fs::write(&receipt, report.replacen('{', r#"{"stage":"Validate","#, 1)).unwrap();
     assert_eq!(check(&replay).0, ExitCode::ToolOrIntegrityError);
@@ -2234,4 +2239,131 @@ fn replay_requires_the_same_profile_scope_and_complete_inventory() {
     assert_eq!(code, ExitCode::GateFailed);
     assert!(table.contains("no expectations cover profile extra"));
     assert_eq!(check(&replay).0, ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
+fn receiver_campaign_reextracts_shifted_siblings_and_replays_checked_observations() {
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let name = root.to_str().unwrap();
+    assert_eq!(
+        run_args(&[
+            "contracts",
+            "--root",
+            name,
+            "init",
+            "--lang",
+            "cpp",
+            "--build",
+            "cmake",
+            "--name",
+            "bit"
+        ])
+        .0,
+        ExitCode::Pass
+    );
+    let source = "struct Bit {\n  bool on = false;\n  bool set() noexcept { on=!on; return on; }\n  bool get() const noexcept { return on; }\n};\n";
+    fs::write(root.join("bit.cc"), source).unwrap();
+    fs::write(root.join("bit.cc.contracts.hpp"),r#"
+//@ target Bit::set()
+//@ bind {"canonical_signature":"bool () noexcept","id":"clang:set","owner":{"column":8,"file":"bit.cc","line":3,"offset":39},"ownership":"definition","profiles":{"cpp23-dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ invariant true
+//@ ensures (next_on == !on) && (returned == next_on)
+//@ throws false
+//@ modifies on
+bool c_set() noexcept;
+
+//@ target Bit::get()
+//@ bind {"canonical_signature":"bool () const noexcept","id":"clang:get","owner":{"column":8,"file":"bit.cc","line":4,"offset":84},"ownership":"definition","profiles":{"cpp23-dev":{}},"qualifiers":{"const":true,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ invariant true
+//@ ensures returned == on
+//@ throws false
+//@ modifies nothing
+bool c_get() noexcept;
+"#).unwrap();
+    fs::write(
+        root.join("spec.md"),
+        "Both operations must report the resulting value.",
+    )
+    .unwrap();
+    let mut inventory = json!({"repository":"demo/project","expectations":[{
+        "id":"report","behavior":"Report the resulting value","profiles":["cpp23-dev"],
+        "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"true",
+        "property":"returned == next_on","require_executable":false,
+        "binding":{"kind":"transition","variables":{"on":"bool","next_on":"bool","returned":"bool"},
+            "operations":["toggle","read"],"fairness":[],
+            "implementation":{"record":"Bit","source":"bit.cc","sidecar":"bit.cc.contracts.hpp","methods":{
+                "toggle":{"target_id":"clang:set","signature":"bool () noexcept","symbol":"_ZN3Bit3setEv"},
+                "read":{"target_id":"clang:get","signature":"bool () const noexcept","symbol":"_ZNK3Bit3getEv"}
+            }}}
+    }]});
+    let manifest = root.join("contracts/expectations.json");
+    fs::write(&manifest, inventory.to_string()).unwrap();
+    let receipt = root.join("run.json");
+    let run = |replay| {
+        let mut args = vec![
+            "contracts",
+            "--root",
+            name,
+            "--container",
+            "never",
+            "expectations",
+            "mutate",
+            "--all-profiles",
+        ];
+        if replay {
+            args.extend(["--replay", receipt.to_str().unwrap()]);
+        }
+        run_args(&args)
+    };
+    let (code, output, error) = run(false);
+    assert_eq!(code, ExitCode::GateFailed, "{error}");
+    let mut report: Value = serde_json::from_str(&output).unwrap();
+    let check = &mut report["assessment"];
+    assert_eq!(check["adequacy"]["source_proved"], 1, "{}", check["gaps"]);
+    assert_eq!(check["adequacy"]["implication_proved"], 1);
+    assert_eq!(check["adequacy"]["required_mutations"], 3);
+    assert_eq!(check["adequacy"]["detected_mutations"], 2);
+    let proof = &mut check["results"][0]["profiles"]["cpp23-dev"];
+    assert_eq!(proof["safety"]["steps"].as_array().unwrap().len(), 4);
+    let edits = proof["mutations"].as_array_mut().unwrap();
+    let removed = edits
+        .iter()
+        .find(|m| m["operator"] == "delete-assignment")
+        .unwrap();
+    assert_eq!(removed["outcome"], "survived");
+    assert!(removed["evidence"]["peers"]["_ZNK3Bit3getEv"].is_object());
+    let changed = edits
+        .iter_mut()
+        .find(|m| m["outcome"] == "detected")
+        .unwrap();
+    let result = &mut changed["evidence"]["result"];
+    assert_eq!(result["kernel"]["dual_kernel"]["terminal_passed"], true);
+    assert!(result["violation"].is_number());
+    result["violation"] = json!(999);
+    fs::write(&receipt, report.to_string()).unwrap();
+    assert_eq!(run(true).0, ExitCode::ToolOrIntegrityError);
+    assert_eq!(fs::read_to_string(root.join("bit.cc")).unwrap(), source);
+
+    // A missing method must block closure even if the remaining method is correct.
+    let binding = &mut inventory["expectations"][0]["binding"];
+    binding["operations"] = json!(["read"]);
+    binding["implementation"]["methods"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toggle");
+    fs::write(&manifest, inventory.to_string()).unwrap();
+    let (code, output, _) = run(false);
+    assert_eq!(code, ExitCode::GateFailed);
+    let assessment = &serde_json::from_str::<Value>(&output).unwrap()["assessment"];
+    assert_eq!(assessment["adequacy"]["source_proved"], 0);
+    assert_eq!(assessment["adequacy"]["detected_mutations"], 0);
 }

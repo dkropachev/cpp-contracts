@@ -1,14 +1,16 @@
-# Bug-Slip Limits: What Symbolic VC Verification Catches Automatically vs. What Requires an Independent Specification
+# What a verification condition can establish
 
-`cpp-contracts` verifies C++ and Rust implementations against formal contracts and automatic language-, taint-, and concurrency-safety verification conditions (VCs) discharged via dual-kernel constructive AnTT (`antt` + `antt-core --kernel both`, `0/0` axioms and holes).
+A verification condition (VC) asks whether a particular set of premises implies a goal on a path through a function. The paired benchmark checks the C++ CFG pipeline on a finite set of examples. Its rates apply only to those cases. For a production target, check that the run extracted the intended definition from the current translation unit, lowered the actual clauses and body, and checked the resulting theorems. A passing inventory, exit audit or test suite alone cannot establish a functional postcondition. The C++ structural audit can identify contradictions and report unsupported clauses even when the semantic engine has no translation of the body.
 
-Formal verification is only as strong as the specification and proof obligations it checks. This document states clearly **what the VC engine catches automatically with zero custom per-bug annotations**, **what bugs can still slip past automatic checks unless encoded in an independent specification**, **the closed-loop bug-regression workflow**, and **the hard fail-closed integrity invariants** enforced across the verifier and `contracts scorecard`.
+## How to read the proof
 
----
+The solver proposes a result for each VC. For a refutation, replay the model against the original premises and goal. For a proof, the emitter translates the VC into a universally quantified integer theorem checked by both AnTT kernels. A strategy label, path or digest cannot discharge a goal.
 
-## 1. What the VC Engine Catches Automatically (Zero Custom Per-Bug Specs)
+For supported machine expressions the emitter uses integer arithmetic, including division and remainder lemmas for contiguous low-bit masks and bounds for guarded unsigned products. It may omit an unsupported array-copy premise to prove a stronger theorem. The translation is part of the trusted base. Both kernels must check the translated theorem. Unsupported conclusions and rejected proofs receive no semantic proof credit.
 
-Even before an engineer writes a domain-specific postcondition, the VC pipeline (`clang++` -> VC-3 `CfgFunction` -> VC-4/VC-5/VC-7/VC-8 symbolic VC engines) automatically emits and checks semantic VCs across three major families. Every violation produces a **concretely verified counterexample** (`eval_vc_under_model == ModelEvalOutcome::ViolatesGoal` with exact parameter values, pre-state object field values, and failing CFG basic-block path).
+## 1. Checks available on supported C++ CFGs
+
+The following checks depend on the lowering, enabled engines, supplied contracts and available alias, lifetime and range facts. A category in this list does not imply that every instance of that bug can be detected.
 
 ### 1.1 Implicit C++ Language-Safety & Async-Lifecycle VCs (VC-5)
 
@@ -79,7 +81,7 @@ An inferred spec is useful for regression-pinning existing behavior and bootstra
 
 ## 3. Closed-Loop Bug-Refutation Workflow
 
-To guarantee that every discovered bug or RFC requirement is permanently sealed against recurrence — and that the contract itself is non-vacuous — follow the closed-loop workflow:
+Use the same independent specification on both revisions. Check that its premises hold for the failing example and remain reachable on the fix.
 
 ```text
 bug-scan / RFC / incident report
@@ -112,18 +114,18 @@ bug-scan / RFC / incident report
 
 1. **Red first (refutation before fix)**: Never merge a new `//@ provenance bug-regression` or `//@ provenance rfc` contract without observing it **refute** the unfixed implementation with a concrete counterexample. A contract that passes on both the buggy and fixed code is too weak to guard the bug.
 2. **Green second (constructive discharge)**: Apply the fix and verify that the exact same contract discharges with `TheoremStrength::SemanticVcProved` and a sealed `0/0` dual-kernel AnTT receipt (`antt` + `antt-core`).
-3. **Continuous Axis 5 gating**: Run the paired `(buggy, fixed)` refutation benchmark (`VcBenchmarkSuite`) and feed its sealed `vc-refutation-benchmark-report` JSON into `contracts scorecard --vc-benchmark <path> --baseline <prev.json> --fail-on-regression`. Any drop in `vc_bug_refutation_rate` or `fixed_pass_rate` fails the scorecard gate immediately.
+3. **Continuous Axis 5 gating**: Run `contracts --container never cpp vc-benchmark > benchmark.json` with the pinned tools and feed its sealed `vc-refutation-benchmark-report` JSON into `contracts scorecard --vc-benchmark <path> --baseline <prev.json> --fail-on-regression`. Any drop in `vc_bug_refutation_rate` or `fixed_pass_rate` fails the scorecard gate immediately.
 
 ---
 
-## 4. Hard Fail-Closed Soundness Guarantees
+## 4. Evidence required for a passing result
 
-Every stage of the VC engine, benchmark runner, and scorecard enforces the following non-negotiable fail-closed invariants:
+Check each of the following before treating a result as a verified production property.
 
 1. **Zero silent clause drops (`unlowered_clause_count`)**: If any `requires`, `ensures`, `ensures_on_throw`, or `invariant` clause cannot be lowered into symbolic VCs, `unlowered_clause_count > 0` blocks L3 discharge and fails scorecard integrity checks if paired with a `proved` or `conditional` verdict.
 2. **Fail-closed unsupported IR (`UnsupportedIrConstruct`)**: Encountering an unsupported C++/MIR construct emits `ProofStatus::Unsupported` (`VcOutcome::Unsupported`) instead of silently skipping the statement or fabricating a passing check.
 3. **Explicit proof strength (`TheoremStrength`)**: `contracts verify` and `contracts scorecard` strictly separate `TheoremStrength::StructuralAstAudit` (shallow structural checks) from `TheoremStrength::SemanticVcProved` (full symbolic VC discharge backed by a verified `0/0` dual-kernel AnTT receipt). Structural audits are never disguised as semantic VC proofs.
-4. **Zero-false-positive concrete counterexamples**: Before emitting `VcOutcome::Refuted(cex)`, the solver evaluates `eval_vc_under_model(&vc.premises, &vc.goal, &vc.free_vars, &model)` against the original, unsimplified VC and requires `ModelEvalOutcome::ViolatesGoal`. The benchmark runner and scorecard reject any case claiming `buggy_refuted == true` without `buggy_model_verified == true`.
+4. **Concrete model replay**: Before emitting `VcOutcome::Refuted(cex)`, the solver evaluates `eval_vc_under_model(&vc.premises, &vc.goal, &vc.free_vars, &model)` against the original, unsimplified VC and requires `ModelEvalOutcome::ViolatesGoal`. The benchmark runner and scorecard reject any case claiming `buggy_refuted == true` without `buggy_model_verified == true`.
 5. **Safety never discharges progress (`progress.discharged_by_safety == false`)**: All liveness checks (Tier 0/1/2 and VC-8 cancellation/throttle/close-queue liveness) discharge through `Temporal.antt` with explicit fairness premises and omission-refutation lassos, capping fair liveness verdicts at `ProofStatus::Conditional`.
 6. **Honest TCB accounting (`unconditional_proved == false`)**: Whenever any active `unverified-tcb` boundary, `assumed-boundary` target, residual dependency boundary, or external assumption exists, whole-repo `unconditional_proved` MUST remain `false`.
 7. **Zero axioms, zero holes (`0/0`)**: Both `antt` and `antt-core --kernel both` must agree with `allow_axioms_used == false`, `allow_holes_used == false`, and `axioms_none_count == shown_theorems.len()`.

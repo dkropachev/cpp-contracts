@@ -90,3 +90,26 @@ pub fn check_model_controls(spec: &Protocol) -> Result<ModelControls> {
         omissions,
     })
 }
+
+impl ModelControls {
+    /// Do not combine missing premises from different responses or accept
+    /// a control for an unrelated service as evidence for this expectation.
+    pub fn challenges_fairness(&self, fairness: &[String]) -> bool {
+        let required: BTreeSet<_> = fairness.iter().cloned().collect();
+        self.baseline.passed
+            && !required.is_empty()
+            && self.baseline.claims.iter().any(|(name, finding)| {
+                finding.assumptions == required
+                    && required.iter().all(|premise| {
+                        self.omissions.iter().any(|o| {
+                            o.response == *name
+                                && o.omitted_service == *premise
+                                && o.outcome == "model-counterexample"
+                                && o.retained_services.len() + 1 == required.len()
+                                && o.retained_services.is_subset(&required)
+                                && !o.retained_services.contains(premise)
+                        })
+                    })
+            })
+    }
+}

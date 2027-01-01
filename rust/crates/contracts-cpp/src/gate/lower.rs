@@ -312,13 +312,19 @@ fn translate_other(shape: &str) -> Result<String> {
     Ok(code)
 }
 
+pub(super) struct Lowered {
+    pub programs: BTreeMap<String, String>,
+    pub effects: super::owner::Effects,
+    pub callbacks: Vec<super::owner::Callback>,
+}
+
 pub(super) fn lower(
     policy_json: &str,
     cfg: &GateMethodsCheckConfig,
     pilot: &PilotSpec,
     ast: &[u8],
     header: &Path,
-) -> Result<(BTreeMap<String, String>, super::owner::Effects)> {
+) -> Result<Lowered> {
     let mut record = None;
     let mut providers = None;
     let mut templates = Vec::new();
@@ -437,10 +443,15 @@ pub(super) fn lower(
             .ok_or_else(|| fail("empty gate method"))?;
         terms.insert(anchor.name.clone(), term);
     }
-    let effects = super::owner::lower(policy_json, &gate, &templates, header, &roles, &mut terms)?;
+    let (effects, callbacks) =
+        super::owner::lower(policy_json, &gate, &templates, header, &roles, &mut terms)?;
     #[cfg(test)]
     check_integrity(policy_json, &gate, &templates, header, &roles, &effects);
-    Ok((terms, effects))
+    Ok(Lowered {
+        programs: terms,
+        effects,
+        callbacks,
+    })
 }
 
 // Negative checks on the actual extracted inputs. Only the unmodified

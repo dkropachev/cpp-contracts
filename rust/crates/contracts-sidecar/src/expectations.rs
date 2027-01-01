@@ -327,6 +327,7 @@ pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
     if let Some(i) = implementation {
         if i.source.trim().is_empty()
             || i.sidecar.trim().is_empty()
+            || i.resource_model.as_ref().is_some_and(|path| !e.evidence.contains(path))
             || i.record.split("::").any(|part| {
                 part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             })

@@ -24,6 +24,7 @@ pub mod members;
 pub mod native_replay;
 pub mod probe;
 pub mod session;
+pub mod transitions;
 
 pub use compile_commands::{
     compute_unobserved_source_files, is_c_dialect, is_cpp_only_flag, is_gcc_only_kernel_flag,

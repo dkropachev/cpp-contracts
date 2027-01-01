@@ -397,6 +397,23 @@ Validates `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-
 
 ---
 
+### `cpp vc-benchmark`
+
+Run the generic C++ benchmark with Clang, AnTT and both kernels available.
+The command emits a JSON report and returns success only when all original
+cases have verified counterexamples and all fixes pass both kernels.
+
+```bash
+contracts --container never cpp vc-benchmark > benchmark.json
+contracts scorecard --verify verify-summary.json --vc-benchmark benchmark.json
+```
+
+The importer verifies the report fingerprint, identities of all standard
+cases, counterexample records, fixed-case receipt metadata and totals.
+The fingerprint detects stale data. It cannot authenticate a producer.
+Generate the report in the trusted CI job that consumes it. These rates
+measure the generic test suite and confer no production proof credit.
+
 ### `expectations`
 
 ```sh

@@ -1,0 +1,67 @@
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌, sym, subst
+from std.Logic use ⊎_elim
+from native.Nat use lt_irrefl, add-zero, add-suc, le_refl, le_step, le-add_right, le_trans, eq-zero-or-pos, le_of_suc-le-suc
+
+-- Time starts at the closed observation. Steps can include idle time.
+abbrev Finite : (ℕ → Type 0) → Type 0
+Finite copy = (cut : ℕ) × ((t : ℕ) → cut ≤ t → ¬ (copy t))
+
+abbrev Service : (ℕ → ℕ) → (ℕ → Type 0) → Type 0
+Service count release = (t : ℕ) → 0 < count t → (d : ℕ) × release (t + d)
+
+abbrev Quiet : (ℕ → ℕ) → ℕ → Type 0
+Quiet count cut = (t : ℕ) → cut ≤ t → count (suc t) ≤ count t
+
+abbrev Consumes : (ℕ → ℕ) → (ℕ → Type 0) → Type 0
+Consumes count release = (t : ℕ) → release t → suc (count (suc t)) ≤ count t
+
+abbrev Completion : (ℕ → ℕ) → (ℕ → Type 0) → Type 0
+Completion count ready = (t : ℕ) → count t ≡ 0 → ready t
+
+abbrev Eventually : (ℕ → Type 0) → Type 0
+Eventually ready = (t : ℕ) × ready t
+
+pub segment : (count : ℕ → ℕ) (cut t d : ℕ) → Quiet count cut → cut ≤ t →
+    count (t + d) ≤ count t
+segment count cut t zero quiet late =
+    subst (λ i. count i ≤ count t) (sym (add-zero t)) (le_refl (count t))
+segment count cut t (suc d) quiet late =
+    subst (λ i. count i ≤ count t) (sym (add-suc t d))
+      (le_trans (quiet (t + d) (le_trans late (le-add_right t d)))
+                (segment count cut t d quiet late))
+
+abbrev Within : (ℕ → ℕ) → (ℕ → Type 0) → ℕ → ℕ → Type 0
+Within count ready cut n = (t : ℕ) → cut ≤ t → count t ≤ n → Eventually ready
+
+pub bound : (count : ℕ → ℕ) (release ready : ℕ → Type 0) (cut : ℕ) →
+    Quiet count cut → Consumes count release → Completion count ready → Service count release →
+    (n : ℕ) → Within count ready cut n
+bound count release ready cut quiet dec done fair zero t late small =
+    (t, done t omega)
+bound count release ready cut quiet dec done fair (suc n) t late small =
+    let ih = bound count release ready cut quiet dec done fair n in
+    let next : 0 < count t → Eventually ready = λ pos.
+        let event = fair t pos in
+        let i = t + event.0 in
+        let step = dec i event.1 in
+        let before = segment count cut t event.0 quiet late in
+        ih (suc i) (le_step (le_trans late (le-add_right t event.0)))
+           (le_of_suc-le-suc (le_trans step (le_trans before small))) in
+    ⊎_elim (λ eq. (t, done t eq)) next (eq-zero-or-pos (count t))
+
+pub response : (count : ℕ → ℕ) (copy release ready : ℕ → Type 0) →
+    ((t : ℕ) → ¬ (copy t) → count (suc t) ≤ count t) →
+    Consumes count release → Completion count ready →
+    Finite copy → Service count release → Eventually ready
+response count copy release ready stable dec done finite fair =
+    let cut = finite.0 in
+    let quiet : Quiet count cut = λ t late. stable t (finite.1 t late) in
+    bound count release ready cut quiet dec done fair (count cut) cut (le_refl cut) (le_refl (count cut))
+
+-- A closed, empty state which is still pending admits a fair idle suffix.
+-- No registration survives into that suffix. Its release service therefore
+-- has no remaining work. A nonempty rank could not justify the same trace.
+pub stalled : (completion : Type 0) → ¬ completion →
+    Finite (λ t. 0 < 0) × Service (λ t. 0) (λ t. 0 < 0) × ¬ (Eventually (λ t. completion))
+stalled completion absent = ((0, λ t late. lt_irrefl 0), (λ t positive. (0, positive)), λ witness. absent witness.1)

@@ -1,7 +1,11 @@
-//! Live expectation verification for total scalar functions.
+//! Live expectation verification for total scalar functions and finite receivers.
+mod machine;
 pub mod mutations;
+mod receiver_campaign;
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
+pub use machine::resource::validate_resource_campaign;
+pub use receiver_campaign::{ReceiverAssessment, ReceiverCampaign};
 pub mod sources;
 use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};
 use contracts_ir::{CfgFunction, CfgStmt, CfgTerminator};
@@ -718,63 +722,66 @@ pub struct TransitionWitnesses {
     pub non_vacuity: Option<BTreeMap<String, ConcreteValue>>,
 }
 
+fn lower_transition(expr: &contracts_ir::SharedExpr) -> Result<VcExpr, String> {
+    use contracts_ir::{OverflowMode, SharedExpr};
+    Ok(match expr {
+        SharedExpr::Literal { value, ty } => vcgen::lower_literal(value, ty),
+        SharedExpr::Parameter { name, ty } => VcExpr::var(name, VcType::from_shared(ty)),
+        SharedExpr::Unary {
+            operator, operand, ..
+        } if operator == "!" => VcExpr::not(lower_transition(operand)?),
+        SharedExpr::Binary {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            let (l, r) = (lower_transition(left)?, lower_transition(right)?);
+            match operator.as_str() {
+                "&&" => VcExpr::and(vec![l, r]),
+                "||" => VcExpr::or(vec![l, r]),
+                "==" => VcExpr::cmp(CmpOp::Eq, l, r),
+                "!=" => VcExpr::cmp(CmpOp::Ne, l, r),
+                "<" => VcExpr::cmp(CmpOp::Lt, l, r),
+                "<=" => VcExpr::cmp(CmpOp::Le, l, r),
+                ">" => VcExpr::cmp(CmpOp::Gt, l, r),
+                ">=" => VcExpr::cmp(CmpOp::Ge, l, r),
+                "+" | "-" => VcExpr::Arith {
+                    op: if operator == "+" {
+                        ArithOp::Add
+                    } else {
+                        ArithOp::Sub
+                    },
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    bits: None,
+                    signed: true,
+                    overflow: OverflowMode::NotApplicable,
+                },
+                _ => return Err(format!("unsupported transition operator {operator}")),
+            }
+        }
+        SharedExpr::Convert {
+            operand,
+            ty: contracts_ir::SharedType::MathematicalInteger,
+            ..
+        } => lower_transition(operand)?,
+        _ => return Err("unsupported transition expression".into()),
+    })
+}
+
 /// Search for models of the specification alone. These witnesses cannot
 /// establish reachability in any particular program or temporal progress.
 pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, String> {
-    use contracts_ir::{OverflowMode, SharedExpr};
     use contracts_sidecar::{parse_contract_expr, ClausePhase};
-    fn lower(expr: &SharedExpr) -> Result<VcExpr, String> {
-        Ok(match expr {
-            SharedExpr::Literal { value, ty } => vcgen::lower_literal(value, ty),
-            SharedExpr::Parameter { name, ty } => VcExpr::var(name, VcType::from_shared(ty)),
-            SharedExpr::Unary {
-                operator, operand, ..
-            } if operator == "!" => VcExpr::not(lower(operand)?),
-            SharedExpr::Binary {
-                operator,
-                left,
-                right,
-                ..
-            } => {
-                let (l, r) = (lower(left)?, lower(right)?);
-                match operator.as_str() {
-                    "&&" => VcExpr::and(vec![l, r]),
-                    "||" => VcExpr::or(vec![l, r]),
-                    "==" => VcExpr::cmp(CmpOp::Eq, l, r),
-                    "!=" => VcExpr::cmp(CmpOp::Ne, l, r),
-                    "<" => VcExpr::cmp(CmpOp::Lt, l, r),
-                    "<=" => VcExpr::cmp(CmpOp::Le, l, r),
-                    ">" => VcExpr::cmp(CmpOp::Gt, l, r),
-                    ">=" => VcExpr::cmp(CmpOp::Ge, l, r),
-                    "+" | "-" => VcExpr::Arith {
-                        op: if operator == "+" {
-                            ArithOp::Add
-                        } else {
-                            ArithOp::Sub
-                        },
-                        lhs: Box::new(l),
-                        rhs: Box::new(r),
-                        bits: None,
-                        signed: true,
-                        overflow: OverflowMode::NotApplicable,
-                    },
-                    _ => return Err(format!("unsupported transition operator {operator}")),
-                }
-            }
-            SharedExpr::Convert {
-                operand,
-                ty: contracts_ir::SharedType::MathematicalInteger,
-                ..
-            } => lower(operand)?,
-            _ => return Err("unsupported transition expression".into()),
-        })
-    }
     let env = contracts_sidecar::expectations::transition_env(e)?;
     let Binding::Transition { fairness, .. } = &e.binding else {
         return Err("expected a transition".into());
     };
     let parse = |p: &String| {
-        lower(&parse_contract_expr(p, ClausePhase::Ensures, &env).map_err(|err| err.to_string())?)
+        lower_transition(
+            &parse_contract_expr(p, ClausePhase::Ensures, &env).map_err(|err| err.to_string())?,
+        )
     };
     let premises = e
         .assumptions
@@ -800,7 +807,7 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
         n.saturating_mul(if t.is_bool() { 2 } else { samples.len() })
     });
     exhaustive &= size <= 65536;
-    let (trigger,assumptions) = premises.split_last().ok_or("missing trigger")?;
+    let (trigger, assumptions) = premises.split_last().ok_or("missing trigger")?;
     for index in 0..size.min(65536) {
         let mut i = index;
         let mut model = ConcreteModel::new();
