@@ -6022,7 +6022,10 @@ fn extract_mir_safety<'tcx>(
                             tcx, typing_env, *callee_id, callee_args_ref,
                         ).ok()??;
                         let ty::InstanceKind::Item(item) = inst.def else { return None };
-                        (item.is_local() && tcx.generics_of(item).count() == 0)
+                        // Region substitution cannot change the callee's control
+                        // flow. Keep excluding type and const parameters on the
+                        // method and its enclosing impl, including inherited ones.
+                        (item.is_local() && !has_type_or_const_generics(tcx, item))
                             .then_some((next, item))
                     });
                     if let Some((next, item)) = direct {
