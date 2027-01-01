@@ -1135,13 +1135,22 @@ pub(crate) fn verify_rust_manifest(
                     request: cell.request,
                 });
                 let check = move || -> Result<_, String> {
-                    let pkg_verdicts = verify_rust_extraction_verdicts(
+                    let pkg_verdicts = if contracts_verify::rust_mir::source::matches_build(
                         &extraction,
-                        engine,
                         args.target.as_deref(),
-                        cache,
                     )
-                    .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
+                    .map_err(|e| e.to_string())?
+                    {
+                        verify_rust_extraction_verdicts(
+                            &extraction,
+                            engine,
+                            args.target.as_deref(),
+                            cache,
+                        )
+                        .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?
+                    } else {
+                        Vec::new()
+                    };
                     let build = rust_build_evidence(
                         &extraction, pinned, &dcfg, pkg, prof_label, selection,
                     )?;
@@ -1179,6 +1188,14 @@ pub(crate) fn verify_rust_manifest(
                             cargo_profile,
                         )
                         .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
+                        if !contracts_verify::rust_mir::source::matches_build(
+                            &dep_report,
+                            args.target.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())?
+                        {
+                            continue;
+                        }
                         let dep_verdicts = verify_dep_extraction_verdicts(
                             &dep_report,
                             engine,
@@ -1215,6 +1232,13 @@ pub(crate) fn verify_rust_manifest(
         all_verdicts.extend(cell_verdicts);
     }
 
+    if let Some(filter) = &args.target {
+        if all_verdicts.is_empty() {
+            return Err(format!(
+                "no extracted Rust definitions matched target filter `{filter}`"
+            ));
+        }
+    }
     let mut suite_label = if args.feature_plan {
         if let Some(ref shard) = args.shard {
             format!(

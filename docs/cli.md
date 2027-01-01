@@ -305,7 +305,7 @@ forms of reuse.
 | `--spec <PATH>` | none | Custom JSON verification target specification. |
 | `--boundaries <PATH>` | config | `#219` `boundaries.toml` registry to enforce. |
 | `--profile <ID>` | `default` | Profile label recorded in sealed receipts (`rust-dev`/`dev` -> Cargo `dev`, `rust-release`/`release` -> Cargo `release`). |
-| `--target <FILTER>` | none | Filter targets by ID or substring. |
+| `--target <FILTER>` | none | Filter targets by ID or substring. Rust checks the selector across all selected Cargo targets, keeps the complete build inventories and fails on no match. A filtered result cannot establish workspace coverage. |
 | `--manifest-path <PATH>` | none | Cargo manifest path for real source-linked Rust MIR extraction and verification. |
 | `--package <NAME>` | all lib pkgs | Cargo package selector when `--manifest-path` is given. |
 | `--cargo-check` | `false` | Use Cargo check for source MIR extraction. Requires `--manifest-path` and conflicts with `--spec`. |
