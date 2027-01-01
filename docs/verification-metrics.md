@@ -42,6 +42,42 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 | **Tier 2 — Protocol & Concurrent-Sync Fair Progress** | `protocol_progress.protocol_count` + `progress_summary.tier2_count` | Stateful concurrency/retry/pool/networking protocols proved via fair Büchi leads-to (`G(trigger -> F target)`) AND per-function C-3 `//@ progress assumes(...) eventually(...)` concurrent-sync protocols (e.g. `peer_eventually_signals_or_drops` for `std::thread::join` / `std::barrier::arrive_and_wait`) backed by dual-kernel `Temporal.antt::compose`/`cases` + omission refutation `Temporal.antt::propagate`. |
 | **Omission-Refutation Rate** | `verified_omission_lassos / required_fairness_premises` (`protocol_progress.omission_counterexample_total`) | Must be **100%**: omitting *each* required fairness premise must yield a concrete fair Büchi lasso counterexample, proving every fairness assumption is genuinely needed and non-vacuous. |
 
+### Rust call and drop proofs
+
+The driver visits every reachable MIR successor, including cleanup blocks.
+For a closure call it records the nested definition or the instantiated
+`FnOnce` adapter. For a nontrivial drop it follows the compiler's instantiated
+drop glue to its field drops and `Drop::drop` implementation. Two invocations
+of the same shim retain distinct incoming sites. A virtual method call stays
+open even when the trait provides a panic-free default implementation.
+Unknown dispatch, unresolved glue and unsupported shim effects block an
+unconditional result.
+
+Each build links direct calls and destructors by rustc definition and provider
+hash. A provider valid only within a single compiler invocation cannot supply a
+proof to another crate. A supporting library lemma alone cannot discharge a
+callee's guarantee. For a nontrivial `requires` clause, the caller needs a
+`mir_call_preconditions` receipt from both kernels. The verifier constructs
+this check from the site's argument intervals, difference constraints and
+domain facts. It cannot use a normal-path argument fact for a cleanup call.
+A public function with a nontrivial precondition stays conditional, including
+when both kernels prove its scalar contract. The scorecard can count an
+internal invocation as proved when its caller proves the actual arguments
+and the callee's only premise concerns external callers.
+
+The verifier processes strongly connected components after their callees.
+For recursive calls it replays the simultaneous `mir_cfg_returns` induction
+against the current bodies and matches every internal call site. Each member
+also needs its own exit and contract proofs. A cycle supported only by its
+members' summaries retains the delegated boundary. The verifier rebuilds
+these relationships after every cache lookup, separately for each build
+cell. Safety closure never grants a progress result.
+
+The `--require-closed-calls` gate fails when a delegated obligation remains.
+An external declaration cannot discharge a workspace obligation. The gate
+does not supply human approval for specifications or prove that compilation
+preserved a body. The scorecard keeps those dimensions separate.
+
 ### Rust termination evidence
 
 Use `contracts verify --manifest-path Cargo.toml --require-progress` to

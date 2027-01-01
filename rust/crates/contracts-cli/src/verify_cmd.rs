@@ -310,6 +310,9 @@ pub fn build_delegated_verify_args(
     if args.cargo_check {
         sub.push("--cargo-check".to_string());
     }
+    if args.require_closed_calls {
+        sub.push("--require-closed-calls".to_string());
+    }
     if args.include_proc_macros {
         sub.push("--include-proc-macros".to_string());
     }
@@ -1338,7 +1341,9 @@ pub(crate) fn verify_rust_manifest(
             }
         }
         if cell_extractions.len() > 1 && args.target.is_none() {
-            check_workspace_edges(&cell_extractions, &mut cell_verdicts, &cell_dep_ids);
+            contracts_verify::rust_mir::source::check_workspace_edges(
+                &cell_extractions, &mut cell_verdicts, &cell_dep_ids, engine,
+            ).map_err(|e| e.to_string())?;
         }
         all_verdicts.extend(cell_verdicts);
     }
@@ -1452,14 +1457,6 @@ fn write_budget_report(
         )
     })?;
     Ok(evaluation.violations)
-}
-
-fn check_workspace_edges(
-    extractions: &[contracts_frontend_rust::RustExtractionReport],
-    verdicts: &mut [contracts_verify::TargetVerdict],
-    dependencies: &BTreeSet<String>,
-) {
-    contracts_verify::rust_mir::source::check_workspace_edges(extractions, verdicts, dependencies);
 }
 
 fn persist_output<T: serde::Serialize>(
@@ -1741,9 +1738,15 @@ pub fn run<W1: Write, W2: Write>(
                 v.progress.outcome == ProofStatus::Violated
                     || (args.require_progress && !v.progress.outcome.is_discharged())
             }));
+    let calls_open = args.require_closed_calls
+        && (receipt.verdicts.is_empty() || receipt.verdicts.iter().any(|v| {
+            v.active_boundaries.iter().any(|b| {
+                b.boundary_id == contracts_verify::rust_mir::closure::DELEGATED_BOUNDARY_ID
+            })
+        }));
     let exit_code = match receipt.overall_status {
         ProofStatus::ToolError => ExitCode::ToolOrIntegrityError,
-        _ if budget_failed || progress_failed => ExitCode::GateFailed,
+        _ if budget_failed || progress_failed || calls_open => ExitCode::GateFailed,
         ProofStatus::Proved
         | ProofStatus::Conditional
         | ProofStatus::NonCallable
@@ -1753,7 +1756,6 @@ pub fn run<W1: Write, W2: Write>(
             ExitCode::GateFailed
         }
     };
-
     if let Some(ref out_path) = cli.output {
         if let Err(msg) = persist_output(
             out_path,
@@ -1974,6 +1976,7 @@ required-features = ["extra"]
             "--examples",
             "--benches",
             "--all-targets",
+            "--require-closed-calls",
             "--cfg",
             "custom_unstable,extra_flag",
         ])
@@ -1986,6 +1989,7 @@ required-features = ["extra"]
         assert!(mapped.contains(&"--examples".to_string()));
         assert!(mapped.contains(&"--benches".to_string()));
         assert!(mapped.contains(&"--all-targets".to_string()));
+        assert!(mapped.contains(&"--require-closed-calls".to_string()));
         assert!(mapped.contains(&"--cfg".to_string()));
         assert!(mapped.contains(&"custom_unstable,extra_flag".to_string()));
     }

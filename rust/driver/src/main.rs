@@ -18,6 +18,7 @@ mod suspension;
 mod frame;
 mod guarded_call;
 mod cleanup;
+mod edges;
 mod sync;
 mod take;
 mod reader;
@@ -5935,10 +5936,8 @@ fn extract_mir_safety<'tcx>(
     let mut undeclared_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut may_panic_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
-    let mut local_drop_callees = Vec::new();
-    let mut delegated_providers = BTreeMap::new();
-    let mut open_dispatch = false;
-    let mut has_external_drop = false;
+    let mut checked_calls = HashSet::new();
+    let mut call_boundaries = HashMap::new();
     let mut inline_asm_blocks = Vec::new();
     let mut other_terminators = Vec::new();
     let (coroutine_bodies, closures): (Vec<_>, Vec<_>) = nested
@@ -6095,6 +6094,7 @@ fn extract_mir_safety<'tcx>(
                     }
                     if safety_analysis::is_uninhabited_err_unwrap(tcx, *callee_id, callee_args_ref) {
                         verified_uninhabited_unwraps.insert(display_path);
+                        checked_calls.insert(bb);
                     } else {
                         let (resolved, qname) = safety_analysis::resolve_callee(
                             tcx,
@@ -6106,10 +6106,7 @@ fn extract_mir_safety<'tcx>(
                         // and pairwise relational bounds for non-sysroot callees so the
                         // inter-procedural verifier can check callee `requires(...)`.
                         let callee_krate = tcx.crate_name(callee_id.krate);
-                        if !matches!(
-                            callee_krate.as_str(),
-                            "core" | "alloc" | "std" | "proc_macro"
-                        ) {
+                        if !edges::sysroot(tcx, resolved) {
                             let st_opt = exit_states.get(&bb);
                             let mut arg_entries = Vec::with_capacity(args.len());
                             let mut arg_places: Vec<Option<IntervalPlace>> =
@@ -6362,6 +6359,7 @@ fn extract_mir_safety<'tcx>(
                             false
                         });
                         if discharged_sysroot_op {
+                            checked_calls.insert(bb);
                             verified_sysroot_callees.insert(display_path.clone());
                             verified_sysroot_callees.insert(qname.clone());
                         } else {
@@ -6406,20 +6404,6 @@ fn extract_mir_safety<'tcx>(
                             } else {
                                 class
                             };
-                            // A display path can denote multiple implementations or
-                            // crate versions. Only a concrete item can close an edge.
-                            if class != safety_analysis::SysrootCalleeClass::PanicFree
-                                || pin_calls.contains_key(&bb)
-                            {
-                                if let Some(item) = resolved_item {
-                                    delegated_providers.insert(
-                                        tcx.def_path_hash(item).0.to_string(),
-                                        origins::safety_provider(tcx, item),
-                                    );
-                                } else {
-                                    open_dispatch = true;
-                                }
-                            }
                             match class {
                                 // Keep the sysroot safety assumption visible to call-graph closure.
                                 safety_analysis::SysrootCalleeClass::PanicFree
@@ -6428,6 +6412,7 @@ fn extract_mir_safety<'tcx>(
                                         delegated_pin_names.insert(qname);
                                     }
                                 safety_analysis::SysrootCalleeClass::PanicFree => {
+                                    checked_calls.insert(bb);
                                     verified_sysroot_callees.insert(display_path);
                                     verified_sysroot_callees.insert(qname);
                                 }
@@ -6442,6 +6427,7 @@ fn extract_mir_safety<'tcx>(
                                             if let Some(eb) =
                                                 extern_contracts.match_callee(ks, &qname)
                                             {
+                                                call_boundaries.insert(bb, eb.id.clone());
                                                 matched_extern_boundaries
                                                     .insert(eb.id.clone(), eb.safety.clone());
                                                 if eb.matches_may_panic(&display_path, &qname) {
@@ -6459,22 +6445,12 @@ fn extract_mir_safety<'tcx>(
                 } else {
                     callees.insert("<indirect-call>".into());
                     callee_qualified_names.insert("<indirect-call>".into());
-                    open_dispatch = true;
                 }
             }
             TerminatorKind::Drop { place, target, .. } => {
                 let drop_ty = place.ty(body, tcx).ty;
                 if drop_ty.needs_drop(tcx, typing_env) {
                     normal_drops.insert(drop_ty.to_string());
-                    let mut visited = HashSet::new();
-                    safety_analysis::collect_drop_glue_info(
-                        tcx,
-                        typing_env,
-                        drop_ty,
-                        &mut local_drop_callees,
-                        &mut has_external_drop,
-                        &mut visited,
-                    );
                 } else {
                     termination_cfg.push(Json::Arr(vec![
                         Json::Uint(bb.index() as u128),
@@ -6641,7 +6617,12 @@ fn extract_mir_safety<'tcx>(
         Vec::new()
     };
 
+    let edges::Inventory {
+        sites, calls: delegated_providers, drops: local_drop_callees,
+        open: open_dispatch, unknown_drop: has_external_drop,
+    } = edges::collect(tcx, typing_env, body, &checked_calls, &call_boundaries);
     Json::obj(vec![
+        ("interaction_sites", Json::Arr(sites)),
         ("has_unsafe_syntax", Json::Bool(has_unsafe_block)),
         (
             "has_unsafe_block",

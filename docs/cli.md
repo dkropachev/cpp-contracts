@@ -242,7 +242,7 @@ Combines `contracts-sidecar` linting, transitive `#include` closure resolution, 
 
 ```bash
 contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
-  [--profile <ID>] [--target <FILTER>] \
+  [--profile <ID>] [--target <FILTER>] [--require-closed-calls] [--require-progress] \
   [--manifest-path <PATH>] [--cargo-check] [--package <NAME>] [--driver-bin <PATH>] \
   [--include-proc-macros] [--bins] [--examples] [--benches] [--all-targets] \
   [--cfg <LIST>] [--features <LIST>] [--no-default-features] \
@@ -264,6 +264,21 @@ Build scripts and required proc macros still compile. The sealed suite name ends
 in `:cargo-check`. Compiler-derived target IDs can change between modes.
 Leave the flag off when build success is part of the check. Inventory, workspace
 coverage and executable verification continue to use full builds.
+
+To check call and destruction obligations across workspace crates, run a
+full build without a target filter.
+
+```sh
+contracts verify --manifest-path Cargo.toml --all-targets --require-closed-calls \
+  --output build/calls.json --json
+```
+
+This gate fails if any selected body still delegates a call, closure or drop
+to an unresolved dependency. Inspect `rust_builds[].delegations[].sites`
+for each compiler edge and `verdicts[].active_boundaries` for outstanding
+obligations. Explicit external boundaries remain conditional. Use
+`--require-progress` as well to check the separate progress obligations.
+See [Rust call and drop proofs](verification-metrics.md#rust-call-and-drop-proofs).
 
 Rust MIR verification caches only annotated definitions. It derives each unannotated
 verdict directly from the fresh extraction and counts it as a cache miss in
@@ -370,6 +385,7 @@ the run. Use `--no-cache` to bypass both disk caches and in-run deduplication.
 | `--target <FILTER>` | none | Filter targets by ID or substring. |
 | `--manifest-path <PATH>` | none | Cargo manifest path for real source-linked Rust MIR extraction and verification. |
 | `--package <NAME>` | all lib pkgs | Cargo package selector when `--manifest-path` is given. |
+| `--require-closed-calls` | `false` | Fail on open call or destruction obligations. Requires a Cargo manifest and excludes `--target`, `--spec` and `--cargo-check`. |
 | `--cargo-check` | `false` | Use Cargo check for source MIR extraction. Requires `--manifest-path` and conflicts with `--spec`. |
 | `--driver-bin <PATH>` | env/PATH | Explicit path to pinned `cpp-contracts-rustc-driver` binary (overrides `CPP_CONTRACTS_DRIVER_BIN` / `PATH`). |
 | `--include-proc-macros` | `false` | Include `proc-macro` crates when verifying all library packages in a Cargo workspace. |

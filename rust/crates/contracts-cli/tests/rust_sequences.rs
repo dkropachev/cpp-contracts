@@ -21,6 +21,8 @@ use cpp_contracts_macros::contract;
 pub struct Pair { pub left: u16, pub right: u16 }
 #[contract(ensures(result == copy_of(arg0)))]
 pub fn project(p: &Pair) -> Pair { Pair { left: p.left, right: p.right } }
+#[contract(ensures(true))]
+pub fn forward(p: &Pair) -> Pair { project(p) }
 #[contract(modifies(it), ensures(result == old(it.get(0)) && it == old(it.tail())))]
 pub fn advance<'a>(it: &mut std::slice::Iter<'a, u8>) -> Option<&'a u8> { it.next() }
 #[contract(requires(buf.len >= 3), modifies(buf), ensures(result == old(buf[1]) && replaced(buf[1], x)))]
@@ -191,8 +193,16 @@ cpp-contracts-macros = {{ path = {macros:?} }}
                         expected.checked_domain(&d.id, &stale, &v.active_boundaries, check),
                         None
                     );
-                    if !v.active_boundaries.is_empty() {
-                        assert_eq!(expected.checked_domain(&d.id, meta, &[], check), None);
+                    // Public preconditions and delegated calls are checked
+                    // separately from this plan's sysroot assumptions.
+                    let retained: Vec<_> = v
+                        .active_boundaries
+                        .iter()
+                        .filter(|b| b.category != "external")
+                        .cloned()
+                        .collect();
+                    if retained.len() < v.active_boundaries.len() {
+                        assert_eq!(expected.checked_domain(&d.id, meta, &retained, check), None);
                     }
                 }
             }
@@ -213,7 +223,7 @@ cpp-contracts-macros = {{ path = {macros:?} }}
             }
         }
         assert_eq!(report.extraction.functions.len(), receipt.target_count);
-        assert_eq!(receipt.target_count, 13);
+        assert_eq!(receipt.target_count, 14);
         (receipt, report)
     };
     check_scorecard(root, &bin);
@@ -225,16 +235,30 @@ cpp-contracts-macros = {{ path = {macros:?} }}
             v.qualified_name.as_str(),
             "sequence_test::vector" | "sequence_test::advance"
         );
+        let caller_premise = matches!(
+            v.qualified_name.as_str(),
+            "sequence_test::vector" | "sequence_test::read" | "sequence_test::replace"
+        );
+        assert_eq!(
+            v.active_boundaries
+                .iter()
+                .any(contracts_verify::rust_mir::closure::is_caller_premise),
+            caller_premise
+        );
+        assert_eq!(
+            v.active_boundaries.iter().any(|b| b.category == "external"),
+            external
+        );
         assert_eq!(
             v.proof_status,
-            if external {
+            if external || caller_premise {
                 ProofStatus::Conditional
             } else {
                 ProofStatus::Proved
             },
             "{v:?}"
         );
-        assert_eq!(v.active_boundaries.is_empty(), !external);
+        assert_eq!(v.active_boundaries.is_empty(), !external && !caller_premise);
         assert!(!v.progress.discharged_by_safety);
         for proof in v.antt_receipt.iter().chain(&v.conjunct_receipts) {
             proof.verify_integrity().unwrap();
@@ -327,6 +351,28 @@ cpp-contracts-macros = {{ path = {macros:?} }}
         eprintln!("mutate {name}: {from} -> {to}");
         let (receipt, current) = check(3 + n, &source, Some(&cache));
         reject_hit(&current, original(name));
+        if name == "project" {
+            // The fresh body and a replay of the previous, valid proof must
+            // both withhold the callee guarantee after the source edit.
+            let mut stale = baseline.verdicts.clone();
+            contracts_verify::rust_mir::source::check_workspace_edges(
+                std::slice::from_ref(&current),
+                &mut stale,
+                &Default::default(),
+                &engine,
+            )
+            .unwrap();
+            for all in [&receipt.verdicts, &stale] {
+                let caller = all
+                    .iter()
+                    .find(|v| v.qualified_name == "sequence_test::forward")
+                    .unwrap();
+                assert_eq!(caller.proof_status, ProofStatus::Conditional);
+                assert!(caller.active_boundaries.iter().any(|b| b
+                    .assumption_text
+                    .contains("missing guarantee for sequence_test::project")));
+            }
+        }
         assert_eq!(receipt.violated_count, 1);
         let failure = receipt
             .verdicts
@@ -437,8 +483,8 @@ fn check_scorecard(root: &Path, driver: &str) {
     let profile = &card.rust_profiles["rust-dev"];
     assert!(!card.trust.whole_project_complete);
     assert_eq!(profile.target_count, report.target_count);
-    assert_eq!(profile.counts.functional.proved, 11);
-    assert_eq!(profile.counts.functional.conditional, 2);
+    assert_eq!(profile.counts.functional.proved, 9);
+    assert_eq!(profile.counts.functional.conditional, 4);
     assert_eq!(
         profile.counts.specification_adequacy.outstanding,
         report.target_count

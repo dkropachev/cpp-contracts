@@ -7,7 +7,9 @@ pub use baseline::{compact_baseline, validate_baseline};
 use super::*;
 use contracts_frontend_rust::ContractMetadata;
 use contracts_schema::{is_valid_sha256_hex, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES};
-use contracts_verify::rust_mir::delegations::Delegations;
+pub(super) use contracts_verify::rust_mir::closure::{proves_exits, supporting_lemma};
+use contracts_verify::rust_mir::closure::{is_caller_premise, PRECONDITIONS};
+use contracts_verify::rust_mir::delegations::{Delegations, Kind};
 use contracts_verify::rust_mir::functional::StructuredObligation;
 use contracts_verify::rust_mir::progress::CFG_RETURNS;
 use contracts_verify::{ActiveBoundary, TargetVerdict, VerificationDomain, VerificationReceipt};
@@ -197,40 +199,6 @@ const POLL: [&str; 3] = [
     "obligations.missing_poll_refutes_progress",
 ];
 
-/// These lowerings only establish a library property, or assume the
-/// generic law to specialize. They do not relate the extracted body's
-/// result or state change to its declared postcondition.
-pub(super) fn supporting_lemma(name: &str) -> Option<VerificationDomain> {
-    use VerificationDomain::*;
-    Some(match name {
-        "obligations.stateful_delta_err_rollback_ok"
-        | "obligations.stateful_delta_ok_exhausted_ok"
-        | "obligations.stateful_delta_err_preserves_field_ok"
-        | "obligations.stateful_delta_backoff_growth_ok" => Structured,
-        "obligations.specialization_ok" => Specialization,
-        "obligations.codec_roundtrip_ok" | "obligations.codec_tagged_roundtrip_ok" => Scalar,
-        "obligations.collection_buffer_window_ok"
-        | "obligations.map_merge_ok"
-        | "obligations.map_put_frame_ok"
-        | "obligations.set_union_ok"
-        | "obligations.set_insert_frame_ok" => Collections,
-        _ => return None,
-    })
-}
-
-pub(super) fn proves_exits(name: &str) -> bool {
-    matches!(
-        name,
-        "obligations.source_contract"
-            | "obligations.exits_panic_free_ok"
-            | "obligations.exits_unwind_safe_ok"
-            | "obligations.mem_forget_replacement_cleanup_ok"
-            | "obligations.u3_unsafe_boundary_ok"
-            | "obligations.u2_covariant_erasure_ok"
-            | "obligations.u2_hrtb_mut_reborrow_ok"
-    )
-}
-
 /// Match a complete kernel check to the domain of the corresponding MIR
 /// lowering. A field transfer batch proves each indexed projection in order.
 fn source_domain(theorems: &[String]) -> Option<VerificationDomain> {
@@ -356,6 +324,18 @@ impl RustTarget {
                     auxiliary = true;
                     continue;
                 }
+            }
+            if names == &[PRECONDITIONS] {
+                if index == 0 {
+                    return Err(error("a call precondition cannot prove the body"));
+                }
+                if checked_exits {
+                    dimensions
+                        .safety
+                        .proofs
+                        .insert(check.receipt_sha256.clone(), names.clone());
+                }
+                continue;
             }
             // Freshly reconstructed structured obligations include the exact
             // AnTT input digest. Never identify them from a theorem prefix.
@@ -514,12 +494,27 @@ impl RustTarget {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DependencyCounts {
+    pub sites: usize,
+    pub cleanup_sites: usize,
+    pub closure_sites: usize,
+    pub shim_sites: usize,
     pub workspace_proved: usize,
     pub workspace_outstanding: usize,
     pub provider_mismatch: usize,
     pub unclassified: usize,
     pub open_dispatch_targets: usize,
     pub unresolved_drop_targets: usize,
+}
+
+// Public API callers outside this build are a separate obligation. Count
+// this particular invocation only if its caller proved the actual arguments.
+fn proved_call(caller: &Obligation, callee: &Obligation, arguments: bool) -> bool {
+    caller.status == ProofStatus::Proved
+        && (callee.status == ProofStatus::Proved
+            || (callee.status == ProofStatus::Conditional
+                && matches!(callee.assumptions.as_slice(), [Assumption::Boundary(b)] if is_caller_premise(b))
+                && arguments
+                && caller.proofs.values().any(|names| names == &[PRECONDITIONS])))
 }
 
 fn dependencies(targets: &BTreeMap<String, RustTarget>) -> Result<DependencyCounts, GateError> {
@@ -541,7 +536,17 @@ fn dependencies(targets: &BTreeMap<String, RustTarget>) -> Result<DependencyCoun
         let d = &target.delegations;
         counts.open_dispatch_targets += usize::from(d.open_dispatch);
         counts.unresolved_drop_targets += usize::from(d.unresolved_drop);
-        for (id, provider) in d.edges() {
+        for site in &d.sites {
+            counts.sites += 1;
+            counts.cleanup_sites += usize::from(site.cleanup);
+            counts.closure_sites += usize::from(site.kind == Kind::Closure);
+            counts.shim_sites += usize::from(matches!(site.kind, Kind::Glue | Kind::Once));
+            if !matches!(site.kind, Kind::Call | Kind::Destructor) {
+                continue;
+            }
+            let (Some(id), Some(provider)) = (&site.callee, &site.provider) else {
+                return Err(invalid("missing dependency identity"));
+            };
             if id.is_empty() || provider.is_empty() {
                 return Err(invalid("missing dependency identity"));
             }
@@ -554,7 +559,11 @@ fn dependencies(targets: &BTreeMap<String, RustTarget>) -> Result<DependencyCoun
                 {
                     counts.provider_mismatch += 1
                 }
-                Some(dep) if dep.dimensions.safety.status == ProofStatus::Proved => {
+                Some(dep) if proved_call(
+                    &target.dimensions.safety,
+                    &dep.dimensions.safety,
+                    site.arguments_sha256.as_deref().is_some_and(is_valid_sha256_hex),
+                ) => {
                     counts.workspace_proved += 1
                 }
                 Some(_) => counts.workspace_outstanding += 1,
@@ -914,6 +923,9 @@ pub(super) fn render(card: &VerificationScorecard) -> String {
         );
         render_counts(&mut out, &profile.counts);
         let deps = &profile.dependencies;
+        let _ = writeln!(out,
+            "\nThe compiler recorded {} call and drop sites, including {} cleanup sites, {} closure invocations and {} shim invocations.",
+            deps.sites, deps.cleanup_sites, deps.closure_sites, deps.shim_sites);
         let _ = writeln!(out,
             "\nWorkspace calls and drops have {} unconditional safety proofs, {} outstanding obligations and {} provider mismatches. {} edges have no matching workspace definition. {} targets have unresolved dispatch and {} have unresolved drop glue.",
             deps.workspace_proved, deps.workspace_outstanding, deps.provider_mismatch, deps.unclassified,
