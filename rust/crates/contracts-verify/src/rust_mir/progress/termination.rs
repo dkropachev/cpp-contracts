@@ -2,7 +2,7 @@
 //! of the discriminant. Sharing a successor does not duplicate its proof.
 use super::*;
 use contracts_frontend_rust::RustExtractionReport;
-use contracts_schema::{is_valid_sha256_hex, sha256_bytes};
+use contracts_schema::is_valid_sha256_hex;
 use serde::Deserialize;
 use std::fmt::Write;
 
@@ -305,34 +305,24 @@ pub(crate) fn calls(raw: &RawRustFunction, report: &RustExtractionReport) -> Opt
     source(raw, Some(report))
 }
 
+pub(super) fn project(raw: &RawRustFunction, calls: Option<String>) -> Option<AnTTProjectInput> {
+    let text = calls.or_else(|| source(raw, None)).or_else(|| super::ranked::loops(raw))?;
+    let mut project = AnTTProjectInput::new("obligations");
+    project.add_file("src/Lib.antt", text);
+    project.show_theorem(THEOREM);
+    Some(project)
+}
+
 pub(crate) fn check<E: AnTTExecutor>(
     raw: &RawRustFunction,
     calls: Option<String>,
     engine: &VerificationEngine<E>,
 ) -> Result<CheckedProgress, VerifyError> {
-    let Some(text) = calls
-        .or_else(|| source(raw, None))
-        .or_else(|| super::ranked::loops(raw))
-    else {
+    let Some(project) = project(raw, calls) else {
         return without_kernel(ProofStatus::Unproved, Vec::new());
     };
-    let digest = sha256_bytes(text.as_bytes());
-    let mut project = AnTTProjectInput::new("obligations");
-    project.add_file("src/Lib.antt", text);
-    project.show_theorem(THEOREM);
     let receipt = engine.executor().execute(&project)?;
-    receipt.verify_integrity()?;
-    if receipt.verdict != DualKernelVerdict::Passed
-        || !receipt.dual_kernel.terminal_passed
-        || receipt.allow_axioms_used
-        || receipt.allow_holes_used
-        || receipt.dual_kernel.shown_theorems != project.shown_theorems
-        || receipt.input_digests.get("src/Lib.antt") != Some(&digest)
-    {
-        return Err(VerifyError::IntegrityViolation(
-            "invalid MIR termination proof".into(),
-        ));
-    }
+    super::check_project(&receipt, &project)?;
     Ok((
         build_progress_record(ProofStatus::Proved, Vec::new())?,
         Some(receipt),

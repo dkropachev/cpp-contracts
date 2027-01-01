@@ -6647,6 +6647,7 @@ fn extract_mir_safety<'tcx>(
             Json::Null
         }),
         ("has_normal_return", Json::Bool(has_normal_return)),
+        ("returns_never", Json::Bool(body.return_ty().is_never())),
         ("asserts", Json::Arr(asserts)),
         ("discharged_asserts", Json::Uint(discharged_asserts as u128)),
         (

@@ -20,6 +20,18 @@ use crate::model::TargetVerdict;
 const DELEGATED_BOUNDARY_ID: &str = "mir-exits-delegated-callees";
 const UNWIND_BOUNDARY_ID: &str = "mir-exits-unwind-cleanup-only";
 
+// Interprocedural checks can invalidate a previously accepted local proof.
+// Removing all its receipts also removes the independent progress witness.
+fn invalidate(v: &mut TargetVerdict) {
+    v.proof_status = ProofStatus::Violated;
+    v.theorem_names.clear();
+    v.antt_receipt = None;
+    v.conjunct_receipts.clear();
+    v.progress.outcome = ProofStatus::Unproved;
+    v.progress.premises.clear();
+    v.async_progress = None;
+}
+
 #[derive(Debug, Default)]
 struct FunctionClosureInfo<'a> {
     is_acyclic: bool,
@@ -275,10 +287,7 @@ pub fn propagate_unwind_exits(
                         ),
                     });
                 } else {
-                    v.proof_status = ProofStatus::Violated;
-                    v.theorem_names.clear();
-                    v.antt_receipt = None;
-                    v.conjunct_receipts.clear();
+                    invalidate(v);
                     let msg = format!(
                         "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`"
                     );
@@ -797,10 +806,7 @@ pub fn verify_call_site_preconditions(
                         {
                             continue;
                         }
-                        v.proof_status = ProofStatus::Violated;
-                        v.theorem_names.clear();
-                        v.antt_receipt = None;
-                        v.conjunct_receipts.clear();
+                        invalidate(v);
                         match v.diagnostic {
                             Some(ref mut d) if !d.is_empty() => {
                                 d.push_str("; ");
@@ -924,10 +930,7 @@ pub fn verify_iterator_error_progress(
                         {
                             continue;
                         }
-                        v.proof_status = ProofStatus::Violated;
-                        v.theorem_names.clear();
-                        v.antt_receipt = None;
-                        v.conjunct_receipts.clear();
+                        invalidate(v);
                         match v.diagnostic {
                             Some(ref mut d) if !d.is_empty() => {
                                 d.push_str("; ");

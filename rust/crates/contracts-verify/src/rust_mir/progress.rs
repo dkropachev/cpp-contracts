@@ -177,25 +177,130 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
         return without_kernel(ProofStatus::Unproved, premises.to_vec());
     };
     let receipt = engine.executor().execute(&project)?;
+    check_project(&receipt, &project)?;
+    Ok((
+        build_progress_record(ProofStatus::Conditional, premises.to_vec())?,
+        Some(receipt),
+    ))
+}
+
+fn check_project(
+    receipt: &contracts_antt::AnTTReceipt,
+    project: &AnTTProjectInput,
+) -> Result<(), VerifyError> {
     receipt.verify_integrity()?;
     if receipt.verdict != DualKernelVerdict::Passed
         || !receipt.dual_kernel.terminal_passed
         || receipt.allow_axioms_used
         || receipt.allow_holes_used
+        || receipt.project_name != project.project_name
+        || receipt.native_extensions != project.native_extensions
         || receipt.dual_kernel.shown_theorems != project.shown_theorems
+        || receipt.dual_kernel.axioms_none_count != project.shown_theorems.len()
+        || receipt.input_digests.len() != project.files.len() + 1
+        || !receipt.input_digests.contains_key("antt-project.json")
         || project.files.iter().any(|(name, contents)| {
             receipt.input_digests.get(name)
                 != Some(&contracts_schema::sha256_bytes(contents.as_bytes()))
         })
     {
         return Err(VerifyError::IntegrityViolation(
-            "invalid coroutine polling proof".into(),
+            "progress receipt does not prove the current MIR project".into(),
         ));
     }
-    Ok((
-        build_progress_record(ProofStatus::Conditional, premises.to_vec())?,
-        Some(receipt),
-    ))
+    Ok(())
+}
+
+/// The record seal cannot establish which program was proved. Recover the
+/// obligation from the fresh extraction before crediting a cache hit.
+pub(super) fn replay(
+    raw: &RawRustFunction,
+    meta: &ContractMetadata,
+    calls: Option<String>,
+    verdict: &crate::model::TargetVerdict,
+) -> Result<(), VerifyError> {
+    let bad = || VerifyError::IntegrityViolation(format!(
+        "cached progress is inconsistent with MIR for {}", verdict.target_id
+    ));
+    let is_progress = |s: &str| matches!(s,
+        CFG_RETURNS | "obligations.progress_leads_ok" |
+        "obligations.omission_refutes_progress" | poll::MISSING_POLL);
+    let mut receipts = verdict.conjunct_receipts.iter().filter(|r|
+        r.dual_kernel.shown_theorems.iter().any(|s| is_progress(s)));
+    let mut names = verdict.theorem_names.iter().filter(|s| is_progress(s));
+    if !verdict.progress.outcome.is_discharged() {
+        return if receipts.next().is_none() && names.next().is_none() {
+            Ok(())
+        } else { Err(bad()) };
+    }
+    if !verdict.proof_status.is_discharged() || meta.exits.as_deref() == Some("unwind") {
+        return Err(bad());
+    }
+    let project = match verdict.progress.outcome {
+        ProofStatus::Proved if meta.progress.is_none()
+            && meta.decreases.as_deref().is_none_or(|rank|
+                ranked::matches_rank(raw,rank) || (raw.mir_safety["is_acyclic"] == true && calls.is_none())) =>
+                termination::project(raw, calls),
+        ProofStatus::Conditional if meta.decreases.is_none()
+            && verdict.progress.premises.iter().map(String::as_str).eq(TIER1_ASYNC_DEFAULT_PREMISES.iter().copied())
+            && meta.progress.as_ref().is_none_or(|goal| goal.eventually == "Polled" && goal.assumes == verdict.progress.premises)
+            && coroutine_graph_reaches_goal(raw) => poll::project(raw),
+        _ => None,
+    }.ok_or_else(bad)?;
+    let receipt = receipts.next().ok_or_else(bad)?;
+    if receipts.next().is_some() || !names.eq(&project.shown_theorems) {
+        return Err(bad());
+    }
+    check_project(receipt, &project)
+}
+
+/// Keep failed cycle obligations visible even when the safety check passed.
+/// A never-returning signature with a loop is a separate class of work,
+/// not evidence that any particular event or termination is guaranteed.
+pub(super) fn explain(
+    raw: &RawRustFunction,
+    meta: Option<&ContractMetadata>,
+    verdict: &mut crate::model::TargetVerdict,
+) {
+    let mir = &raw.mir_safety;
+    if raw.is_async || !raw.coroutines.is_empty() || !mir.is_object() {
+        return;
+    }
+    let facts = &mir["loop_progress"];
+    let mut evidence = Vec::new();
+    if facts["backedges"].as_array().is_some_and(|edges| !edges.is_empty()) {
+        if mir["returns_never"] == true && mir["has_normal_return"] == false {
+            evidence.push("declared non-returning loop (!)".to_string());
+        }
+        evidence.push(format!("backedges {}", facts["backedges"]));
+    }
+    if let Some(expr) = meta.and_then(|m| m.decreases.as_ref()) {
+        evidence.push(format!("declared rank {expr}"));
+    }
+    if let Some(ranked) = facts["ranked"].as_object() {
+        evidence.push(format!("natural predecessor with lower bound 0, loops {}, call {}",
+            ranked.get("loops").unwrap_or(&Value::Null),ranked.get("recursive_call").unwrap_or(&Value::Null)));
+    } else if !verdict.progress.outcome.is_discharged() {
+        if let Some(calls) = mir["call_sites"].as_array() {
+            for call in calls {
+                if let (Some(block), Some(id)) = (call["block"].as_u64(),call["callee_def_hash"].as_str()) {
+                    if call["callee_provider"] == mir["provider_hash"] {
+                        evidence.push(format!("local call bb{block} to {id}"));
+                    }
+                }
+            }
+        }
+    }
+    if !facts["counterexample"].is_null() {
+        evidence.push(format!("failed step {}",facts["counterexample"]));
+    }
+    if !evidence.is_empty() {
+        let diagnostic = verdict.diagnostic.get_or_insert_with(String::new);
+        if !diagnostic.is_empty() {
+            diagnostic.push_str(". ");
+        }
+        diagnostic.push_str(&format!("MIR progress {} ({})",verdict.progress.outcome,evidence.join(", ")));
+    }
 }
 
 /// Evaluate the three-tier C-3 progress record for a Rust function.

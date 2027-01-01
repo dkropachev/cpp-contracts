@@ -821,6 +821,10 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub check_error_sources: bool,
 
+    /// Fail unless each selected Rust target has an independent progress proof
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["spec", "library_inventory"])]
+    pub require_progress: bool,
+
     /// Fail closed on MIR anti-masking warnings in `Result`-returning functions (WS-6)
     #[arg(long)]
     pub deny_anti_masking: bool,

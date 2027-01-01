@@ -312,6 +312,11 @@ fn verify_one_with_cache<E: AnTTExecutor>(
         let key = store.compute_key_with_cfgs(def, report, extra_cfgs, calls.as_deref())?;
         if let Some(mut cached) = store.lookup(&key)? {
             cached.target_id = def.id.clone();
+            let raw = &report.extraction.functions[def.function_index];
+            let meta = def.annotation.as_ref().ok_or_else(|| {
+                VerifyError::IntegrityViolation("cached target has no annotation".into())
+            })?;
+            super::progress::replay(raw, meta, calls, &cached)?;
             store.record_hit();
             return Ok(cached);
         }
@@ -633,6 +638,11 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                     verdict.domain = VerificationDomain::Exits;
                 }
             }
+            super::progress::explain(
+                &report.extraction.functions[def.function_index],
+                def.annotation.as_ref(),
+                &mut verdict,
+            );
             Ok(verdict)
         }
     };

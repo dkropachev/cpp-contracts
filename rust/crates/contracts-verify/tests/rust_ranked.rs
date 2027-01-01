@@ -32,6 +32,12 @@ pub fn nested(mut outer: u32, width: u32) -> u32 {
 pub fn even(n:u32)->bool { if n == 0 {true} else { odd(n-1) } }
 #[contract(ensures(true))]
 pub fn odd(n:u32)->bool { if n == 0 {false} else { even(n-1) } }
+#[contract(requires(x > 0), ensures(true))]
+pub fn positive(x: u32) -> u32 { x }
+#[contract(ensures(true))]
+pub fn bad_call() -> u32 { positive(0) }
+#[contract(ensures(true))]
+pub fn continual() -> ! { loop {} }
 "#;
 
 #[test]
@@ -75,6 +81,7 @@ cpp-contracts-macros = {{ path = {macros:?} }}
         engine.boundary_registry_sha256().unwrap(),
     )
     .unwrap();
+    let mut initial = None;
     for (i, (from, to, blocked)) in [
         ("s=tail;", "s=tail;", &[][..]),
         ("decreases(outer)", "decreases(width)", &["nested"]),
@@ -117,10 +124,47 @@ cpp-contracts-macros = {{ path = {macros:?} }}
                 .unwrap()
         };
         let actual = run(Some(&cache));
-        assert_eq!(actual.target_count, 4);
+        assert_eq!(actual.target_count, 7);
         for v in &actual.verdicts {
             let name = v.qualified_name.strip_prefix("descent::").unwrap();
+            if name == "bad_call" {
+                assert_eq!(v.proof_status, ProofStatus::Violated, "{v:?}");
+                assert_eq!(v.progress.outcome, ProofStatus::Unproved);
+                assert!(v.conjunct_receipts.is_empty());
+                let filtered = verify_rust_extraction_report_with_cache(
+                    &report,
+                    &engine,
+                    "rust-dev",
+                    Some(&v.target_id),
+                    Some(&cache),
+                )
+                .unwrap();
+                assert_eq!(filtered.verdicts.len(), 1);
+                assert_eq!(filtered.verdicts[0].progress.outcome, ProofStatus::Unproved);
+                assert_eq!(filtered.verdicts[0].proof_status, ProofStatus::Violated);
+                continue;
+            }
+            if name == "continual" {
+                assert_eq!(v.progress.outcome, ProofStatus::Unproved);
+                assert!(
+                    v.diagnostic
+                        .as_deref()
+                        .unwrap()
+                        .contains("declared non-returning loop"),
+                    "{v:?}"
+                );
+                continue;
+            }
             let proved = !blocked.contains(&name);
+            if !proved {
+                let reason = v.diagnostic.as_deref().unwrap_or_default();
+                assert!(
+                    reason.contains("backedges")
+                        || reason.contains("local call")
+                        || reason.contains("natural predecessor"),
+                    "{reason}"
+                );
+            }
             assert_eq!(
                 v.progress.outcome == ProofStatus::Proved,
                 proved,
@@ -150,5 +194,41 @@ cpp-contracts-macros = {{ path = {macros:?} }}
         }
         assert_eq!(run(None).receipt_sha256, actual.receipt_sha256);
         assert_eq!(run(Some(&cache)).receipt_sha256, actual.receipt_sha256);
+        let unit = report
+            .units
+            .iter()
+            .find(|u| {
+                report.extraction.functions[u.function_index].qualified_name == "descent::even"
+            })
+            .unwrap();
+        let key = cache.compute_key(unit, &report).unwrap();
+        let original = cache.lookup(&key).unwrap().unwrap();
+        if i == 0 {
+            initial = Some(original.clone());
+            let mut omitted = original.clone();
+            omitted
+                .conjunct_receipts
+                .retain(|r| r.dual_kernel.shown_theorems != [CFG_RETURNS]);
+            omitted.theorem_names.retain(|n| n != CFG_RETURNS);
+            cache.store(&key, &omitted).unwrap();
+        } else if blocked.contains(&"even") {
+            // A real, sealed proof of the original caller no longer covers
+            // the changed recursive callee, even under a fresh cache key.
+            let mut substituted = initial.clone().unwrap();
+            substituted.target_id = unit.id.clone();
+            cache.store(&key, &substituted).unwrap();
+        } else {
+            continue;
+        }
+        let error = verify_rust_extraction_report_with_cache(
+            &report,
+            &engine,
+            "rust-dev",
+            Some(&unit.id),
+            Some(&cache),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("progress"), "{error}");
+        cache.store(&key, &original).unwrap();
     }
 }

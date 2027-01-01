@@ -44,6 +44,13 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 
 ### Rust termination evidence
 
+Use `contracts verify --manifest-path Cargo.toml --require-progress` to
+require a separate progress proof for every selected Rust target. Explicit
+violations fail even when the option is absent. A computed source verdict
+stays separate from the gate result. The report preserves the affected
+edges, rank and progress outcome. A declared `!` loop with no normal MIR
+return is identified as non-returning and gets no termination credit.
+
 The compiler records reachable MIR blocks and loop edges in the safety report.
 A `mir_cfg_returns` receipt proves normal return for the covered control flow.
 Direct calls require the resolved definition and provider from the same
