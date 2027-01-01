@@ -256,14 +256,24 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         read_regular_to_string(&strict_contained_path(root, &gate_cfg.owner_shapes)?)?;
     let owner_policy_sha256 = sha256_bytes(owner_policy.as_bytes());
     let (ast, dependency_sha256) = capture(root, gate_cfg, &compiler, &args, &probe)?;
-    let (mut programs, effects) = lower::lower(&owner_policy, gate_cfg, pilot, &ast, &header)?;
+    let mut lowered = lower::lower(&owner_policy, gate_cfg, pilot, &ast, &header)?;
     drop(ast);
-    let ownership = owner::targets(&sidecar, profile, &effects)?;
+    let ownership = owner::targets(&sidecar, profile, &lowered.effects)?;
     if probe_inputs.dependencies_sha256 != dependency_sha256 {
         return Err(fail("gate probe dependencies changed during extraction"));
     }
-    let finalizer =
-        finalizer::verify(root, gate_cfg, profile, &compiler, &args, &sidecar, &mut programs)?;
+    let finalizer = finalizer::verify(
+        root,
+        gate_cfg,
+        profile,
+        &compiler,
+        &args,
+        &sidecar,
+        &mut lowered,
+    )?;
+    let lower::Lowered {
+        programs, effects, ..
+    } = lowered;
     if anchors.header_sha256 != gate_cfg.header_sha256 {
         return Err(fail(
             "gate header changed since the reviewed sidecar bindings",
