@@ -534,6 +534,38 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
     Ok(verdict)
 }
 
+fn matches_filter(def: &RustDefinition, raw: &RawRustFunction, filter: &str) -> bool {
+    def.id.contains(filter) || raw.qualified_name.contains(filter)
+}
+
+/// A workspace selector can match the library without matching any of the
+/// package's example or benchmark crates. Always use the complete extraction
+/// for selection and retain every build in the receipt.
+pub fn matches_build(
+    report: &RustExtractionReport,
+    filter: Option<&str>,
+) -> Result<bool, VerifyError> {
+    let Some(filter) = filter else {
+        return Ok(true);
+    };
+    if filter.trim().is_empty() {
+        return Err(VerifyError::RustMir("empty Rust target filter".into()));
+    }
+    if report.units.len() != report.extraction.functions.len() {
+        return Err(VerifyError::RustMir("incomplete compiler inventory".into()));
+    }
+    let mut matched = false;
+    for (i, def) in report.units.iter().enumerate() {
+        if def.function_index != i {
+            return Err(VerifyError::RustMir(
+                "invalid compiler inventory order".into(),
+            ));
+        }
+        matched |= matches_filter(def, &report.extraction.functions[i], filter);
+    }
+    Ok(matched)
+}
+
 fn verify_definitions<E: AnTTExecutor + Sync>(
     report: &RustExtractionReport,
     engine: &VerificationEngine<E>,
@@ -557,10 +589,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
             None => true,
             Some(filter) => {
                 let raw = &report.extraction.functions[def.function_index];
-                def.id == filter
-                    || raw.qualified_name == filter
-                    || def.id.contains(filter)
-                    || raw.qualified_name.contains(filter)
+                matches_filter(def, raw, filter)
             }
         })
         .collect();
@@ -687,17 +716,12 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 
     // WS-2: Fail-closed inter-procedural exits(unwind) propagation before closure promotion.
     if target_filter.is_none() {
-        let dep_names: std::collections::BTreeSet<String> = if is_dep_crate {
-            report
-                .extraction
-                .functions
-                .iter()
-                .map(|f| f.qualified_name.clone())
-                .collect()
+        let dep_ids: std::collections::BTreeSet<String> = if is_dep_crate {
+            report.units.iter().map(|unit| unit.id.clone()).collect()
         } else {
             std::collections::BTreeSet::new()
         };
-        crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_names);
+        crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_ids);
         crate::rust_mir::closure::verify_iterator_error_progress(&mut verdicts, &[report]);
         // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
         // (promotes pure acyclic caller chains from Conditional to Proved).
@@ -1217,6 +1241,8 @@ mod tests {
             events: Value::Null,
             proc_macros: Vec::new(),
             mir_inventory: serde_json::Value::Null,
+            resolved_providers: Vec::new(),
+            instance_ids: None,
             compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
@@ -1610,6 +1636,8 @@ mod tests {
                 events: Value::Null,
                 proc_macros: Vec::new(),
                 mir_inventory: serde_json::Value::Null,
+                resolved_providers: Vec::new(),
+                instance_ids: None,
                 compiler_items: Vec::new(),
                 missing_error_sources: Vec::new(),
             };
@@ -1784,6 +1812,8 @@ mod tests {
             events: Value::Null,
             proc_macros: Vec::new(),
             mir_inventory: serde_json::Value::Null,
+            resolved_providers: Vec::new(),
+            instance_ids: None,
             compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
@@ -1854,6 +1884,8 @@ mod tests {
             events: Value::Null,
             proc_macros: Vec::new(),
             mir_inventory: serde_json::Value::Null,
+            resolved_providers: Vec::new(),
+            instance_ids: None,
             compiler_items: Vec::new(),
             missing_error_sources: vec![json!({
                 "type_path": "err_demo::WrapperError",

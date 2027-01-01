@@ -43,6 +43,12 @@ pub struct RawDriverExtraction {
     pub missing_error_sources: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compiler_items: Vec<CompilerItem>,
+    /// Crate names and rustc hashes loaded while checking dependency imports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_providers: Vec<(String, String)>,
+    /// Symbol and DefPathHash pairs observed in this rustc session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_ids: Option<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,6 +259,13 @@ fn check_envelope(raw: &RawDriverExtraction, nonce: &str, profile: &str) -> Resu
         return Err(Error::Driver(
             "unknown rustc driver schema, version or MIR stage".into(),
         ));
+    }
+    if let Some(instances) = &raw.instance_ids {
+        if instances.iter().any(|(symbol, def)| !valid_name(symbol) || !valid_hash(def))
+            || !instances.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        {
+            return Err(Error::Driver("invalid or duplicate rustc instance identity".into()));
+        }
     }
     let args = &raw.rustc_args;
     let mut names = args.iter().enumerate().filter_map(|(i, s)| {

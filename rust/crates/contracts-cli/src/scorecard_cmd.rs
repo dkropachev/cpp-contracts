@@ -1,6 +1,8 @@
 //! Live CLI handler for `contracts scorecard` (6-axis verification coverage
 //! scorecard, `docs/verification-metrics.md`).
 
+mod replay;
+
 use contracts_boundaries::load_registry;
 use contracts_gate::{
     build_scorecard_from_reports, compare_scorecards, render_scorecard_json,
@@ -15,7 +17,6 @@ use contracts_sidecar::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -40,100 +41,6 @@ fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsCo
     }
 }
 
-fn scan_rust_contract_attributes_in_file(text: &str, out: &mut SpecRichnessSummary) {
-    let bytes = text.as_bytes();
-    let needle = b"#[cpp_contracts_macros::contract(";
-    let mut i = 0usize;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let start = i + needle.len();
-            let mut depth = 1usize;
-            let mut j = start;
-            while j < bytes.len() && depth > 0 {
-                match bytes[j] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                let body: String = text[start..j - 1]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                out.total_targets += 1;
-                if body == "ensures(true)" {
-                    out.opaque_placeholder += 1;
-                } else if body == "exits(unwind)" {
-                    out.throws_or_decl_only += 1;
-                } else {
-                    out.concrete_functional += 1;
-                }
-                if body.contains("provenance(inferred)") {
-                    out.provenance.inferred += 1;
-                } else if body.contains("provenance(independent)") {
-                    out.provenance.independent += 1;
-                } else if body.contains("provenance(rfc)") {
-                    out.provenance.rfc += 1;
-                } else if body.contains("provenance(bug-regression)")
-                    || body.contains("provenance(bug_regression)")
-                {
-                    out.provenance.bug_regression += 1;
-                } else {
-                    out.provenance.unspecified += 1;
-                }
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-fn walk_rust_sources_for_richness(
-    root: &Path,
-    dir: &Path,
-    exclude_prefixes: &[String],
-    out: &mut SpecRichnessSummary,
-) -> Result<(), String> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| format!("failed to stat `{}`: {e}", dir.display()))?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.is_file() {
-        if dir.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let text = read_regular_to_string(dir)
-                .map_err(|e| format!("failed to read `{}`: {e}", dir.display()))?;
-            scan_rust_contract_attributes_in_file(&text, out);
-        }
-        return Ok(());
-    }
-    if !meta.is_dir() {
-        return Ok(());
-    }
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read dir `{}`: {e}", dir.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for entry in entries {
-        if let Ok(rel) = entry.strip_prefix(root) {
-            let rel_posix = rel.to_string_lossy().replace('\\', "/");
-            if exclude_prefixes
-                .iter()
-                .any(|p| rel_posix == *p || rel_posix.starts_with(&format!("{p}/")))
-            {
-                continue;
-            }
-        }
-        walk_rust_sources_for_richness(root, &entry, exclude_prefixes, out)?;
-    }
-    Ok(())
-}
-
 fn scan_repo_spec_richness(
     root: &Path,
     contracts_dir: Option<&Path>,
@@ -143,27 +50,8 @@ fn scan_repo_spec_richness(
         return Ok(None);
     };
     if c.project.language == ProjectLanguage::Rust {
-        let mut summary = SpecRichnessSummary::default();
-        let roots = if c.project.source_roots.is_empty() {
-            vec![".".to_string()]
-        } else {
-            c.project.source_roots.clone()
-        };
-        for sr in &roots {
-            let target = root.join(sr);
-            if target.exists() {
-                walk_rust_sources_for_richness(
-                    root,
-                    &target,
-                    &c.project.exclude_prefixes,
-                    &mut summary,
-                )?;
-            }
-        }
-        if summary.total_targets == 0 {
-            return Ok(None);
-        }
-        return Ok(Some(summary));
+        // Rust specifications come from the checked compiler inventory.
+        return Ok(None);
     }
     let sidecars = scan_files(
         root,
@@ -245,13 +133,12 @@ pub fn run<W1: Write, W2: Write>(
             return ExitCode::ToolOrIntegrityError;
         }
     };
-    let dep_verify_vals = match read_json_vec(&args.dep_verify, "dep-verify report") {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = writeln!(err, "contracts scorecard: {e}");
-            return ExitCode::ToolOrIntegrityError;
-        }
-    };
+    if verify_vals.iter().any(|report| {
+        report["kind"] == "rust-verification-bundle" && report.get("dep_reports").is_some()
+    }) {
+        let _ = writeln!(err, "contracts scorecard: supply Rust dependency reports separately with --dep-verify for compiler replay");
+        return ExitCode::ToolOrIntegrityError;
+    }
     let budget_vals = match read_json_vec(&args.budget, "budget report") {
         Ok(v) => v,
         Err(e) => {
@@ -340,10 +227,12 @@ pub fn run<W1: Write, W2: Write>(
     let mut language = args.lang.clone();
     let mut spec_richness = None;
     let mut boundary_classes = BTreeMap::new();
+    let mut rust_project = false;
 
     if let Ok(root) = resolve_root(cli) {
         match try_load_optional_config(cli, &root) {
             Ok(Some(cfg)) => {
+                rust_project = cfg.project.language == ProjectLanguage::Rust;
                 boundary_classes =
                     load_boundary_classes(&root, cli.contracts_dir.as_deref(), Some(&cfg));
                 if !args.no_sidecar_scan {
@@ -375,30 +264,44 @@ pub fn run<W1: Write, W2: Write>(
     let is_rust_reports = verify_vals
         .iter()
         .all(|v| v.get("kind").and_then(Value::as_str) == Some("contracts-verification-report"));
-    let verify_val: Value = if is_rust_reports
-        && (verify_vals.len() > 1
-            || !dep_verify_vals.is_empty()
-            || !budget_vals.is_empty()
-            || !boundary_classes.is_empty())
-    {
-        json!({
+    let mut verify_val: Value = if is_rust_reports {
+        // Only the CLI assembles a bundle. Never consume embedded dependency
+        // or budget rows from a source file that bypasses replay.
+        let mut bundle = json!({
             "kind": "rust-verification-bundle",
-            "reports": verify_vals,
-            "dep_reports": dep_verify_vals,
-            "budgets": budget_vals,
             "boundary_classes": boundary_classes,
-        })
-    } else if verify_vals.len() == 1 {
+        });
+        bundle["reports"] = Value::Array(verify_vals);
+        bundle["budgets"] = Value::Array(budget_vals);
+        bundle
+    } else if verify_vals.len() == 1
+        && verify_vals[0]["kind"] != "rust-verification-bundle"
+    {
         verify_vals.into_iter().next().unwrap()
     } else {
-        let _ = writeln!(
-            err,
-            "contracts scorecard: multiple --verify reports are only supported for Rust `contracts-verification-report` inputs"
-        );
+        let _ = writeln!(err, "contracts scorecard: supply one native --verify report per profile");
         return ExitCode::ToolOrIntegrityError;
     };
 
-    let card = match build_scorecard_from_reports(
+    if is_rust_reports
+        || rust_project
+        || !args.dep_verify.is_empty()
+        || args.compact_rust_baseline
+        || args.rust_target_dir.is_some()
+    {
+        match replay::check(
+            cli, &mut verify_val, &args.dep_verify, args.rust_target_dir.as_deref(), args.rust_cache_report.as_deref(),
+        ) {
+            Ok(budgets) if args.rust_cache_report.is_some() => verify_val["budgets"] = Value::Array(budgets),
+            Ok(_) => (),
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: Rust replay failed: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    }
+
+    let mut card = match build_scorecard_from_reports(
         &verify_val,
         matrix_val.as_ref(),
         vc_benchmark_val.as_ref(),
@@ -413,6 +316,18 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
+    if args.rust_cache_report.is_some() {
+        card.integrity.replay_equivalent = Some(true);
+        card.fingerprint.clear();
+        card.fingerprint = match contracts_schema::canonical_json_sha256(&card) {
+            Ok(digest) => digest,
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+    }
+
     let comparison = match &args.baseline {
         Some(path) => {
             let raw = match read_regular_to_string(path) {
@@ -426,7 +341,7 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            let base: VerificationScorecard = match serde_json::from_str::<Value>(&raw) {
+            let mut base: VerificationScorecard = match serde_json::from_str::<Value>(&raw) {
                 Ok(mut val) => {
                     let inner = val.get_mut("scorecard").map(Value::take).unwrap_or(val);
                     match serde_json::from_value(inner) {
@@ -445,12 +360,33 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
+            if !card.rust_profiles.is_empty() {
+                if let Err(e) = contracts_gate::scorecard::rust::validate_baseline(&mut base) {
+                    let _ = writeln!(err, "contracts scorecard: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
             Some(compare_scorecards(&card, &base))
         }
         None => None,
     };
 
     let fmt = args.format.unwrap_or(cli.format);
+    let card = if args.compact_rust_baseline {
+        if !matches!(fmt, OutputFormat::Json) {
+            let _ = writeln!(err, "contracts scorecard: --compact-rust-baseline requires JSON");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        match contracts_gate::scorecard::rust::compact_baseline(card) {
+            Ok(card) => card,
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        card
+    };
     let rendered = match fmt {
         OutputFormat::Json => match render_scorecard_json(&card, comparison.as_ref()) {
             Ok(s) => s,
@@ -507,32 +443,7 @@ pub fn run<W1: Write, W2: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rust_attribute_scanner_classifies_functional_exit_only_and_unwind() {
-        let src = r#"
-#[cpp_contracts_macros::contract(ensures(result >= 0))]
-fn f1() -> i32 { 1 }
-
-#[cpp_contracts_macros::contract(ensures(true))]
-fn f2() {}
-
-#[cpp_contracts_macros::contract(exits(unwind))]
-fn f3() { panic!(); }
-
-#[cpp_contracts_macros::contract(
-    requires(n > 0),
-    decreases(n)
-)]
-fn f4(n: usize) -> usize { n }
-"#;
-        let mut summary = SpecRichnessSummary::default();
-        scan_rust_contract_attributes_in_file(src, &mut summary);
-        assert_eq!(summary.total_targets, 4);
-        assert_eq!(summary.concrete_functional, 2);
-        assert_eq!(summary.opaque_placeholder, 1);
-        assert_eq!(summary.throws_or_decl_only, 1);
-    }
+    use std::fs;
 
     #[test]
     fn scorecard_cli_ingests_vc_benchmark_and_gates_refutation_rate_regression() {

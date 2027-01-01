@@ -9,10 +9,92 @@ pub(super) struct Cell {
     pub builds: Vec<(usize, Vec<String>)>,
 }
 
+/// Indirectly enabled targets can be selected by Cargo default features,
+/// dependency unification, or transitive feature forwarding. Keep request
+/// flags intact so their compiler inputs remain independently replayable.
+pub(super) fn enabled_targets(
+    manifest: &std::path::Path,
+    cargo_profile: &str,
+    requests: &[(Vec<String>, bool)],
+    targets: &[(String, RustTargetKind, Vec<String>)],
+) -> Result<BTreeSet<(usize, usize)>, String> {
+    let mut enabled = BTreeSet::new();
+    let mut resolved = BTreeMap::new();
+    for (index, (pkg, kind, required)) in targets.iter().enumerate() {
+        if required.is_empty() {
+            continue;
+        }
+        for (request, (features, no_default)) in requests.iter().enumerate() {
+            let flags = package_flags(features, pkg);
+            if required.iter().all(|f| flags.contains(f)) {
+                continue;
+            }
+            let selected = match resolved.entry((index, flags, *no_default)) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let selected = contracts_frontend_rust::features::target_enabled(
+                        manifest,
+                        cargo_profile,
+                        pkg,
+                        kind,
+                        &entry.key().1,
+                        !no_default,
+                    )
+                    .map_err(|e| {
+                        format!("cannot resolve required features of {pkg} {kind:?}: {e}")
+                    })?;
+                    *entry.insert(selected)
+                }
+            };
+            if selected {
+                enabled.insert((request, index));
+            }
+        }
+    }
+    Ok(enabled)
+}
+
+/// Return the effective package flags and whether required features were added.
+/// A disabled target has no build unless explicitly supplemented.
+pub(super) fn project(
+    features: &[String],
+    package: &str,
+    required: &[String],
+    supplement: bool,
+    enabled_by_cargo: bool,
+) -> Option<(Vec<String>, bool)> {
+    let mut flags = package_flags(features, package);
+    let missing = !enabled_by_cargo && required.iter().any(|flag| !flags.contains(flag));
+    if missing {
+        if !supplement {
+            return None;
+        }
+        flags.extend_from_slice(required);
+        flags.sort();
+        flags.dedup();
+    }
+    Some((flags, missing))
+}
+
+fn package_flags(features: &[String], package: &str) -> Vec<String> {
+    let mut flags: Vec<_> = features
+        .iter()
+        .filter_map(|feature| match feature.split_once('/') {
+            Some((pkg, flag)) if pkg == package => Some(flag.to_owned()),
+            Some(_) => None,
+            None => Some(feature.clone()),
+        })
+        .collect();
+    flags.sort();
+    flags.dedup();
+    flags
+}
+
 pub(super) fn plan(
     profiles: &[(String, String)],
     requests: &[(Vec<String>, bool)],
     targets: &[(String, RustTargetKind, Vec<String>)],
+    enabled: &BTreeSet<(usize, usize)>,
     config: Option<&ContractsConfig>,
     shard: Option<&str>,
 ) -> Result<Vec<Cell>, String> {
@@ -33,21 +115,15 @@ pub(super) fn plan(
             let supplement = profile + 1 == profiles.len() && request >= requests.len() - n;
             let mut builds = Vec::new();
             for (target, (pkg, kind, required)) in targets.iter().enumerate() {
-                let mut projected: Vec<String> = features
-                    .iter()
-                    .filter_map(|f| match f.split_once('/') {
-                        Some((p, feat)) if p == pkg => Some(feat.to_string()),
-                        Some(_) => None,
-                        None => Some(f.clone()),
-                    })
-                    .collect();
-                if supplement {
-                    projected.extend(required.iter().cloned());
-                } else if !required.iter().all(|f| projected.contains(f)) {
+                let Some((projected, _)) = project(
+                    features,
+                    pkg,
+                    required,
+                    supplement,
+                    enabled.contains(&(request, target)),
+                ) else {
                     continue;
-                }
-                projected.sort();
-                projected.dedup();
+                };
                 // The target index identifies the package, kind and target name.
                 // CLI cfgs apply equally to every profile in this invocation.
                 // Library extractions also supply callee proofs for other
@@ -134,7 +210,17 @@ mod tests {
             (vec!["b/y".into()], true),
             (vec!["a/x".into(), "b/y".into()], true),
         ];
-        let run = |shard| plan(&profiles, &requests, &targets, None, shard).unwrap();
+        let run = |shard| {
+            plan(
+                &profiles,
+                &requests,
+                &targets,
+                &BTreeSet::new(),
+                None,
+                shard,
+            )
+            .unwrap()
+        };
         let full = run(None);
         assert_eq!(full.len(), 8);
         assert_eq!(full[2].builds, [(0, vec!["x".to_string()])]);
@@ -168,7 +254,17 @@ mod tests {
         ];
         let mut cells: Vec<_> = ["1/2", "2/2"]
             .into_iter()
-            .flat_map(|spec| plan(&profiles, &requests, &targets, None, Some(spec)).unwrap())
+            .flat_map(|spec| {
+                plan(
+                    &profiles,
+                    &requests,
+                    &targets,
+                    &BTreeSet::new(),
+                    None,
+                    Some(spec),
+                )
+                .unwrap()
+            })
             .collect();
         cells.sort_by_key(|c| c.request);
         assert_eq!(cells.len(), 3);
@@ -191,7 +287,15 @@ mod tests {
         let requests = ["a", "z", "b", "c"].map(|f| (vec![f.into()], true));
         let mut variants = Vec::new();
         for spec in ["1/2", "2/2"] {
-            let cells = plan(&profiles, &requests, &targets, None, Some(spec)).unwrap();
+            let cells = plan(
+                &profiles,
+                &requests,
+                &targets,
+                &BTreeSet::new(),
+                None,
+                Some(spec),
+            )
+            .unwrap();
             for cell in cells {
                 for (target, features) in cell.builds {
                     if target == 1 {
@@ -210,7 +314,35 @@ mod tests {
         let targets = [("p".into(), RustTargetKind::Bin("app".into()), vec![])];
         let requests = [(vec![], true), (vec!["other/x".into()], true)];
         for spec in ["1/2", "2/2", "1/3"] {
-            assert!(plan(&profiles, &requests, &targets, None, Some(spec)).is_err());
+            assert!(plan(
+                &profiles,
+                &requests,
+                &targets,
+                &BTreeSet::new(),
+                None,
+                Some(spec)
+            )
+            .is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::project;
+
+    #[test]
+    fn distinguish_missing_required_flags_from_requested_flags() {
+        let flags = ["a/x", "a/x", "b/y", "z"].map(String::from);
+        let required = ["y".to_owned()];
+        assert_eq!(project(&flags, "a", &required, false, false), None);
+        assert_eq!(
+            project(&flags, "a", &required, true, false),
+            Some((vec!["x".into(), "y".into(), "z".into()], true))
+        );
+        assert_eq!(
+            project(&flags, "b", &required, true, false),
+            Some((vec!["y".into(), "z".into()], false))
+        );
     }
 }

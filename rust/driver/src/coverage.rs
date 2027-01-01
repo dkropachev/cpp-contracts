@@ -366,6 +366,23 @@ fn definition(
     Json::obj(fields)
 }
 
+/// Retain rustc's code generation identities from this invocation separately
+/// from source proofs. The same generic definition can have several symbols.
+pub(super) fn instance_ids(tcx: TyCtxt<'_>) -> Json {
+    let mut items = HashSet::new();
+    for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
+        items.extend(unit.items().keys().copied());
+    }
+    let mut rows = BTreeMap::new();
+    for item in items {
+        let symbol = item.symbol_name(tcx).to_string();
+        assert!(rows.insert(symbol, id(tcx, item.def_id())).is_none());
+    }
+    Json::Arr(rows.into_iter().map(|(symbol, definition)| {
+        Json::Arr(vec![Json::Str(symbol), Json::Str(definition)])
+    }).collect())
+}
+
 fn instances(tcx: TyCtxt<'_>) -> Json {
     let mut items = HashSet::new();
     for unit in tcx.collect_and_partition_mono_items(()).codegen_units {

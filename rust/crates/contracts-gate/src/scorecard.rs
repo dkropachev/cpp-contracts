@@ -1513,60 +1513,6 @@ fn inspect_single_rust_report(
     })
 }
 
-fn parse_rust_dep_reports(
-    dep_reports: &[Value],
-) -> Result<(usize, Vec<String>), GateError> {
-    let mut crate_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // crate -> (verified, unverified_or_unsup)
-    for rpt in dep_reports {
-        if rpt.get("kind").and_then(Value::as_str) != Some("contracts-verification-report") {
-            return Err(GateError::InvalidInput(
-                "dep-verify report must have kind `contracts-verification-report`".into(),
-            ));
-        }
-        let violated = usize_at(rpt, &["violated_count"]).unwrap_or(0);
-        let unproved = usize_at(rpt, &["unproved_count"]).unwrap_or(0);
-        let tool_err = usize_at(rpt, &["tool_error_count"]).unwrap_or(0);
-        if violated > 0 || unproved > 0 || tool_err > 0 {
-            return Err(GateError::Integrity(format!(
-                "scorecard rejected: --dep-verify report has violated={violated}, unproved={unproved}, tool_error={tool_err}"
-            )));
-        }
-        let suite = rpt.get("suite").and_then(Value::as_str).unwrap_or("");
-        let primary_crate = suite
-            .strip_prefix("rust-source:")
-            .and_then(|s| s.split(':').next())
-            .map(|s| s.replace('-', "_"));
-        if let Some(verdicts) = rpt.get("verdicts").and_then(Value::as_array) {
-            for v in verdicts {
-                let qn = v.get("qualified_name").and_then(Value::as_str).unwrap_or("");
-                let Some(krate) = qn.split("::").next().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if primary_crate.as_deref() == Some(krate) {
-                    continue;
-                }
-                let status = v.get("proof_status").and_then(Value::as_str).unwrap_or("");
-                let entry = crate_stats.entry(krate.to_string()).or_insert((0, 0));
-                if matches!(status, "proved" | "conditional") {
-                    entry.0 += 1;
-                } else {
-                    entry.1 += 1;
-                }
-            }
-        }
-    }
-    let mut imported_verified = 0usize;
-    let mut residual = Vec::new();
-    for (krate, (verified, unverified)) in crate_stats {
-        if verified > 0 && unverified == 0 {
-            imported_verified += 1;
-        } else if unverified > 0 {
-            residual.push(format!("{krate} ({unverified} unsupported)"));
-        }
-    }
-    Ok((imported_verified, residual))
-}
-
 fn parse_rust_budget_reports(budgets: &[Value]) -> IntegrityMetrics {
     let mut hit_rate_sum = 0.0f64;
     let mut hit_rate_cnt = 0usize;
@@ -1744,7 +1690,7 @@ fn aggregate_rust_metrics(
         };
 
     let (imported_verified_dependencies, residual_dependency_boundaries) =
-        parse_rust_dep_reports(dep_reports)?;
+        rust::imported_dependencies(dep_reports)?;
     let mut integrity = parse_rust_budget_reports(budgets);
     attach_vc_refutation_summary(&mut integrity, vc_refutation_summary);
 
@@ -1946,6 +1892,15 @@ pub fn compare_scorecards(
     };
 
     let mut regressions = Vec::new();
+    if !baseline.rust_profiles.is_empty()
+        && current.trust.imported_verified_dependencies < baseline.trust.imported_verified_dependencies
+    {
+        regressions.push(format!(
+            "verified Rust dependencies decreased from {} to {}",
+            baseline.trust.imported_verified_dependencies,
+            current.trust.imported_verified_dependencies,
+        ));
+    }
     rust::compare(current, baseline, &mut regressions);
     if checked_targets_delta < 0 {
         regressions.push(format!(
@@ -3296,7 +3251,7 @@ mod tests {
         let bundle = json!({
             "kind": "rust-verification-bundle",
             "reports": [mk_report("rust-dev:cargo-check"), mk_report("rust-release:cargo-check")],
-            "dep_reports": [dep_report],
+            "dep_reports": [],
             "budgets": [budget],
             "boundary_classes": {
                 "progress/request": "specification-premise",
@@ -3317,7 +3272,8 @@ mod tests {
         assert_eq!(card.trust.boundary_entry_count, 2);
         assert_eq!(card.trust.specification_premises, 1);
         assert_eq!(card.trust.unverified_tcb_boundaries, 1);
-        assert_eq!(card.trust.imported_verified_dependencies, 1);
+        assert_eq!(card.trust.imported_verified_dependencies, 0);
+        assert!(rust::imported_dependencies(&[dep_report]).is_err());
         assert_eq!(card.progress.tier2_protocols, 2);
         assert_eq!(card.progress.tier2_omission_lassos, 2);
         assert_eq!(card.progress.tier2_antt_theorems, 4);

@@ -51,7 +51,14 @@ pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateErr
         }
         let mut sums = [(0u128, 0u128, 0u128); 5];
         for (digest, build) in &profile.builds {
-            if !is_valid_sha256_hex(digest) || build.target_count == 0 {
+            if !is_valid_sha256_hex(digest)
+                || build.target_count == 0
+                || build.instance_count.is_some() != build.instances_sha256.is_some()
+                || build
+                    .instances_sha256
+                    .as_ref()
+                    .is_some_and(|v| !is_valid_sha256_hex(v))
+            {
                 return Err(fail());
             }
             for (total, (_, c)) in sums.iter_mut().zip(build.counts.entries()) {
@@ -103,7 +110,8 @@ pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateErr
                     .record(&target.dimensions);
                 target.specification.record(&mut specs);
             }
-            if specs != *s
+            if dependencies(&profile.targets)? != profile.dependencies
+                || specs != *s
                 || profile
                     .builds
                     .iter()
