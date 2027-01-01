@@ -54,6 +54,16 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         }
     }
 
+    /// Reuse the active policy while changing only how a proof is checked.
+    pub(crate) fn with_executor<T: AnTTExecutor>(&self, executor: T) -> VerificationEngine<T> {
+        VerificationEngine {
+            executor,
+            boundaries: self.boundaries.clone(),
+            check_error_sources: self.check_error_sources,
+            deny_anti_masking: self.deny_anti_masking,
+        }
+    }
+
     pub fn with_boundaries(mut self, registry: BoundaryRegistry, repo_root: PathBuf) -> Self {
         self.boundaries = Some((registry, repo_root));
         self

@@ -85,12 +85,14 @@ cpp-contracts-macros = {{ path = {macros:?} }}
     let cache = RustMirProofCache::open(
         root.join("cache"),
         contracts_schema::sha256_file(Path::new(&bin)).unwrap(),
-        engine.boundary_registry_sha256().unwrap(),
+        &engine,
     )
     .unwrap();
     let mut initial = None;
+    let mut walk_key = None;
     for (i, (from, to, blocked)) in [
         ("s=tail;", "s=tail;", &[][..]),
+        ("ready(7)", "ready(8)", &[]),
         ("decreases(outer)", "decreases(width)", &["nested"]),
         ("s=tail;", "let _ = tail; continue;", &["walk"]),
         ("inner -= 1;", "inner = inner.wrapping_add(1);", &["nested"]),
@@ -130,6 +132,24 @@ cpp-contracts-macros = {{ path = {macros:?} }}
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, cache)
                 .unwrap()
         };
+        if i <= 1 {
+            let walk = report
+                .units
+                .iter()
+                .find(|u| {
+                    report.extraction.functions[u.function_index].qualified_name == "descent::walk"
+                })
+                .unwrap();
+            let key = cache.compute_key(walk, &report).unwrap();
+            if i == 0 {
+                walk_key = Some(key);
+            } else {
+                // The loop body is unchanged, but the provider named in its
+                // ranked induction project changed with the sibling's source.
+                assert_ne!(walk_key.as_ref(), Some(&key));
+                assert!(cache.lookup(&key).unwrap().is_none());
+            }
+        }
         let actual = run(Some(&cache));
         assert_eq!(actual.target_count, 10);
         for v in &actual.verdicts {

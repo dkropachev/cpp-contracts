@@ -166,6 +166,7 @@ pub(crate) fn run(
         has("bin"),
         has("example"),
         has("bench"),
+        None,
     )?;
     let space = crate::features_cmd::live_build_plan(cli, root, cargo)?;
     let plan = crate::features_cmd::verification_requests(&space, &p.features)?;

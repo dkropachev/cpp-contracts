@@ -10,6 +10,7 @@
 //!   `#219` boundary enforcement, and `progress.discharged_by_safety == false`).
 
 pub(super) mod nested;
+mod replay;
 pub use nested::NestedBody;
 
 use contracts_boundaries::BoundaryMatcher;
@@ -21,7 +22,7 @@ use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::cache::{non_feature_cfgs, RustMirProofCache};
+use super::cache::{CacheInputs, RustMirProofCache};
 use crate::classify::{
     build_progress_record, match_active_boundaries, validate_target_verdict,
     validate_verdict_structure,
@@ -31,11 +32,15 @@ use crate::error::VerifyError;
 use crate::evidence::VerificationReceipt;
 use crate::model::{ActiveBoundary, DomainFamily, TargetVerdict, VerificationDomain};
 
+type PreparedBoundaries<'a> =
+    dyn Fn(&RawRustFunction, &str, Vec<ActiveBoundary>) -> Vec<ActiveBoundary> + Sync + 'a;
+
 /// Share registry preparation across the workers of one extraction. Cache hits
-/// and definitions which need no boundary matching leave the matcher unbuilt.
+/// reuse that matcher when reconstructing boundary classifications.
 pub(super) struct MirBatch<'a, E: AnTTExecutor> {
     pub(super) engine: &'a VerificationEngine<E>,
     matcher: OnceLock<BoundaryMatcher<'a>>,
+    prepared: Option<&'a PreparedBoundaries<'a>>,
     pub(super) nested: Option<&'a Mutex<nested::NestedProofs>>,
 }
 
@@ -44,6 +49,7 @@ impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
         Self {
             engine,
             matcher: OnceLock::new(),
+            prepared: None,
             nested: None,
         }
     }
@@ -54,6 +60,9 @@ impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
         target_id: &str,
         existing: Vec<ActiveBoundary>,
     ) -> Vec<ActiveBoundary> {
+        if let Some(resolve) = self.prepared {
+            return resolve(raw, target_id, existing);
+        }
         let Some((registry, root)) = self.engine.boundaries() else {
             return existing;
         };
@@ -292,36 +301,48 @@ fn verify_one_fresh<E: AnTTExecutor>(
     Ok(verdict)
 }
 
-fn verify_one_with_cache<E: AnTTExecutor>(
+fn verify_one_with_cache<E: AnTTExecutor + Sync>(
     def: &RustDefinition,
     report: &RustExtractionReport,
     batch: &MirBatch<'_, E>,
-    cache: Option<&RustMirProofCache>,
-    extra_cfgs: &[(&str, Option<&str>)],
+    cache: Option<(&RustMirProofCache, &CacheInputs<'_>)>,
 ) -> Result<TargetVerdict, VerifyError> {
     let calls = report.extraction.functions.get(def.function_index)
         .and_then(|raw| super::progress::termination::calls(raw, report));
-    if let Some(store) = cache {
+    if let Some((store, inputs)) = cache {
         // Pending definitions always produce a fresh Unproved verdict. Invalid
         // indices still go through compute_key's checked error path.
         if def.annotation.is_none() && def.function_index < report.extraction.functions.len() {
             let verdict = verify_one_fresh(def, report, batch, calls)?;
-            store.record_miss();
+            store.record(&verdict, None, false);
             return Ok(verdict);
         }
-        let key = store.compute_key_with_cfgs(def, report, extra_cfgs, calls.as_deref())?;
-        if let Some(mut cached) = store.lookup(&key)? {
-            cached.target_id = def.id.clone();
-            let raw = &report.extraction.functions[def.function_index];
+        let key = store.compute_key_with_inputs(def, report, inputs, calls.as_deref())?;
+        let raw = &report.extraction.functions[def.function_index];
+        if let Some(cached) = store.lookup(&key).map_err(|err| {
+            VerifyError::IntegrityViolation(format!("{} ({}): {err}", def.id, raw.qualified_name))
+        })? {
+            if cached.target_id != def.id
+                || cached.qualified_name != raw.qualified_name
+                || cached.source_file != raw.source.begin.file
+            {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "cached verdict does not identify {} ({})",
+                    def.id, raw.qualified_name
+                )));
+            }
             let meta = def.annotation.as_ref().ok_or_else(|| {
                 VerifyError::IntegrityViolation("cached target has no annotation".into())
             })?;
-            super::progress::replay(raw, meta, calls, &cached)?;
-            store.record_hit();
+            replay::check(def, report, batch, calls.clone(), &cached, store)?;
+            super::progress::replay(raw, meta, calls, &cached).map_err(|err| {
+                VerifyError::IntegrityViolation(format!("stale progress for {}: {err}", def.id))
+            })?;
+            store.record(&cached, Some(&key), true);
             return Ok(cached);
         }
         let verdict = verify_one_fresh(def, report, batch, calls)?;
-        store.record_miss();
+        store.record(&verdict, Some(&key), false);
         store.store(&key, &verdict)?;
         return Ok(verdict);
     }
@@ -622,12 +643,17 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         max_workers.min(selected.len())
     };
 
-    let extra_cfgs = if cache.is_some() && !is_dep_crate && annotated_count > 0 {
-        non_feature_cfgs(report)
+    let inputs = if let Some(store) = cache.filter(|_| !is_dep_crate) {
+        store.check_policy(engine)?;
+        Some(CacheInputs::new(report))
     } else {
-        Vec::new()
+        None
     };
-    let mut batch = MirBatch::new(engine);
+    let checked = engine.with_executor(super::cache::projects::Executor {
+        backend: engine.executor(),
+        store: cache.filter(|_| !is_dep_crate),
+    });
+    let mut batch = MirBatch::new(&checked);
     // A standalone verify has the same obligations as a library replay.
     // Only the latter publishes its nested certificates in the gate report.
     let scratch = Mutex::new(nested::NestedProofs::default());
@@ -636,9 +662,13 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     }
     let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
         if is_dep_crate {
-            verify_one_dep_definition(def, report, &batch)
+            let verdict = verify_one_dep_definition(def, report, &batch)?;
+            if let Some(store) = cache {
+                store.record(&verdict, None, false);
+            }
+            Ok(verdict)
         } else {
-            let mut verdict = verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)?;
+            let mut verdict = verify_one_with_cache(def, report, &batch, cache.zip(inputs.as_ref()))?;
             if verdict.proof_status.is_discharged() {
                 let raw = &report.extraction.functions[def.function_index];
                 let unwind =
@@ -769,6 +799,9 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                 )),
             };
             validate_target_verdict(&verdict)?;
+            if let Some(store) = cache {
+                store.record(&verdict, None, false);
+            }
             verdicts.push(verdict);
         }
     }
@@ -942,7 +975,10 @@ mod tests {
     struct StubPassingExecutor;
     impl AnTTExecutor for StubPassingExecutor {
         fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
-            let mut input_digests = BTreeMap::new();
+            let mut input_digests = BTreeMap::from([(
+                "antt-project.json".into(),
+                sha256_bytes(project.project_name.as_bytes()),
+            )]);
             for (k, v) in &project.files {
                 audit_antt_source(v).map_err(|diagnostics| AnTTError::ConstructiveAuditFailed {
                     summary: "audit failed".to_string(),
@@ -1459,7 +1495,7 @@ mod tests {
         let cache = RustMirProofCache::open(
             tmp.path(),
             sha256_bytes(b"driver+antt+antt-core"),
-            engine.boundary_registry_sha256().unwrap(),
+            &engine,
         )
         .unwrap();
         report.units[0].function_index = 11;
@@ -1477,7 +1513,7 @@ mod tests {
         let cache = RustMirProofCache::open(
             tmp.path(),
             sha256_bytes(b"driver+antt+antt-core"),
-            engine.boundary_registry_sha256().unwrap(),
+            &engine,
         )
         .unwrap();
 
@@ -1491,11 +1527,11 @@ mod tests {
         assert_eq!(cache.stats(0).cache_misses, 1);
         assert_eq!(std::fs::read_dir(cache.store_dir()).unwrap().count(), 0);
 
-        // Only the unsupported annotated definition can hit across nonces.
-        // Shared units include the fresh driver receipt in their translation.
+        // The nonce changes the envelope, but all three annotated definitions
+        // have unchanged proof inputs. The unannotated one still misses.
         let fresh = mixed_report("1234567890abcdef");
         assert_ne!(report.receipt_sha256, fresh.receipt_sha256);
-        for (extraction, expected_hits) in [(&report, 0), (&report, 3), (&fresh, 1)] {
+        for (extraction, expected_hits) in [(&report, 0), (&report, 3), (&fresh, 3)] {
             let sealed = verify_rust_extraction_report(extraction, &engine, "dev", None).unwrap();
             cache.reset_stats();
             let verdicts =
@@ -1515,21 +1551,21 @@ mod tests {
             .unwrap()
             .clone();
         def.function_index = report.extraction.functions.len();
-        let err = verify_one_with_cache(&def, &report, &MirBatch::new(&engine), Some(&cache), &[])
+        let err = verify_one_with_cache(&def, &report, &MirBatch::new(&engine), Some((&cache, &CacheInputs::new(&report))))
             .unwrap_err();
         assert!(matches!(err, VerifyError::RustMir(msg) if msg.contains("out-of-bounds")));
         assert_eq!(cache.stats(0).total_targets, 0);
     }
 
     #[test]
-    fn batch_cache_keys_track_non_feature_cfgs_per_report() {
+    fn batch_cache_keys_track_features_and_cfgs_per_report() {
         let mut report = mixed_report("a1b2c3d4e5f60708");
         let engine = VerificationEngine::new(StubPassingExecutor);
         let tmp = tempfile::tempdir().unwrap();
         let cache = RustMirProofCache::open(
             tmp.path(),
             sha256_bytes(b"driver+antt+antt-core"),
-            engine.boundary_registry_sha256().unwrap(),
+            &engine,
         )
         .unwrap();
 
@@ -1548,6 +1584,9 @@ mod tests {
             .extraction
             .cfg
             .push(("feature".into(), Some("extra".into())));
+        check_batch(&report, 0);
+        report.extraction.features.push("extra".into());
+        check_batch(&report, 0);
         check_batch(&report, 3);
         report.extraction.cfg.push(("custom".into(), None));
         check_batch(&report, 0);
@@ -1566,7 +1605,7 @@ mod tests {
         let cache = RustMirProofCache::open(
             tmp.path(),
             sha256_bytes(b"driver+antt+antt-core"),
-            engine.boundary_registry_sha256().unwrap(),
+            &engine,
         )
         .unwrap();
         let key = cache.compute_key(&report.units[0], &report).unwrap();
@@ -1650,7 +1689,7 @@ mod tests {
         let cache = RustMirProofCache::open(
             tmp.path(),
             sha256_bytes(b"driver+antt+antt-core"),
-            engine.boundary_registry_sha256().unwrap(),
+            &engine,
         )
         .unwrap();
 

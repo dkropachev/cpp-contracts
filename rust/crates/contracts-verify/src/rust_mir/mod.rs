@@ -6,6 +6,9 @@
 //! - `concurrency`: synchronization lock ordering, atomic orderings, stream/slot interference,
 //!   callback dispatch, trait/generic specialization, and external-call discharge.
 
+use crate::error::VerifyError;
+use contracts_antt::{AnTTProjectInput, DualKernelVerdict};
+
 pub mod async_mir;
 pub mod cache;
 pub mod closure;
@@ -57,3 +60,32 @@ pub use functional::{
     GenericSpecializationSpec, MapOperationSpec, PreconditionGuardedSpec, SetOperationSpec,
     StructOpaqueFieldSpec, TaggedCtorKind,
 };
+
+/// Compare a kernel receipt with the complete project regenerated from MIR.
+fn check_project(
+    receipt: &contracts_antt::AnTTReceipt,
+    project: &AnTTProjectInput,
+) -> Result<(), VerifyError> {
+    receipt.verify_integrity()?;
+    if receipt.verdict != DualKernelVerdict::Passed
+        || !receipt.dual_kernel.terminal_passed
+        || receipt.allow_axioms_used
+        || receipt.allow_holes_used
+        || !project.extra_mounts.is_empty()
+        || receipt.project_name != project.project_name
+        || receipt.native_extensions != project.native_extensions
+        || receipt.dual_kernel.shown_theorems != project.shown_theorems
+        || receipt.dual_kernel.axioms_none_count != project.shown_theorems.len()
+        || receipt.input_digests.len() != project.files.len() + 1
+        || !receipt.input_digests.contains_key("antt-project.json")
+        || project.files.iter().any(|(name, contents)| {
+            receipt.input_digests.get(name)
+                != Some(&contracts_schema::sha256_bytes(contents.as_bytes()))
+        })
+    {
+        return Err(VerifyError::IntegrityViolation(
+            "receipt does not prove the current MIR project".into(),
+        ));
+    }
+    Ok(())
+}
