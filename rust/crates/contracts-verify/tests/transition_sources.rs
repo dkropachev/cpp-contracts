@@ -264,3 +264,64 @@ fn proof_cannot_relabel_an_extraction_or_use_an_overlay_as_the_baseline() {
         .unwrap();
     assert!(overlay.receiver_proof(&requirement(&binding)).is_err());
 }
+
+#[test]
+fn equivalence_checks_every_reachable_output_even_outside_the_trigger() {
+    use contracts_verify::expectations::ReceiverCampaign;
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (source, binding, _) = bit(root);
+    let source = source.replace("on=true;", "on=on; on=true;");
+    fs::write(root.join("bit.cc"), &source).unwrap();
+    let mut inputs = CompilationInputs::default();
+    let mut record = inputs
+        .record_methods(root, &binding, "dev", &[], None)
+        .unwrap();
+    let mut e = requirement(&binding);
+    e.trigger = "!on".into();
+    e.property = "returned".into();
+    let checked = record
+        .assess_receiver(
+            &mut inputs,
+            root,
+            &e,
+            "dev",
+            &[],
+            Some(ReceiverCampaign::Diagnostics),
+        )
+        .unwrap();
+    assert!(checked.passed);
+    let edits = checked.receipt["mutations"].as_array().unwrap();
+    assert_eq!(edits.len(), 7);
+    assert_eq!(checked.required, 6);
+    assert_eq!(checked.detected, 3);
+    let edit = |before| {
+        edits
+            .iter()
+            .find(|m| m["before"].as_str() == Some(before))
+            .unwrap()
+    };
+    let redundant = edit("on=on");
+    assert_eq!(redundant["outcome"], "equivalent");
+    let proof = &redundant["evidence"]["result"]["comparison"];
+    assert_eq!(proof["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(proof["kernel"]["dual_kernel"]["axioms_none_count"], 2);
+    // Returning a different result only on the second call still matters.
+    let second = edit("false");
+    assert_eq!(second["outcome"], "survived");
+    let difference = &second["evidence"]["result"]["comparison"];
+    assert_eq!(difference["difference"], 1);
+    assert_eq!(difference["steps"][1]["predecessor"], 0);
+    // Same immediate result, different receiver state.
+    let lost = edit("on=true");
+    assert_eq!(lost["outcome"], "survived");
+    let step = &lost["evidence"]["result"]["comparison"]["steps"][0];
+    assert_eq!(step["original"]["returned"], step["edited"]["returned"]);
+    assert_ne!(step["original"]["post"], step["edited"]["post"]);
+    assert_eq!(fs::read_to_string(root.join("bit.cc")).unwrap(), source);
+    inputs.verify_live().unwrap();
+}

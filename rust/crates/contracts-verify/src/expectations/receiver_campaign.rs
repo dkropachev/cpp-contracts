@@ -79,12 +79,12 @@ impl Record {
                     self.evaluate_edit(e, method, &edit, compile, passed, &mut observation)?;
                 observation["outcome"] = json!(outcome);
                 observation["reason"] = json!(reason);
+                assessment.required += usize::from(outcome != Outcome::Equivalent);
                 assessment.detected += usize::from(outcome == Outcome::Detected);
                 observations.push(observation);
             }
         }
-        assessment.required = observations.len();
-        assessment.skipped = !skipped.is_empty();
+        assessment.skipped = observations.is_empty() || !skipped.is_empty();
         assessment.receipt["operator_version"] = json!(OPERATOR_VERSION);
         assessment.receipt["mutations"] = json!(observations);
         assessment.receipt["skipped"] = json!(skipped);
@@ -130,10 +130,12 @@ impl Record {
         match self.receiver_mutant(e, method, edit) {
             Ok((outcome, evidence)) => {
                 observation["evidence"]["result"] = evidence;
-                let reason = if outcome == Outcome::Detected {
-                    "checked reachable transition violation"
-                } else {
-                    "all reachable observations satisfied"
+                let reason = match outcome {
+                    Outcome::Detected => "checked reachable transition violation",
+                    Outcome::Equivalent => {
+                        "checked equal returns and state across reachable operations"
+                    }
+                    _ => "property satisfied despite a changed reachable observation",
                 };
                 Ok((outcome, reason.into()))
             }
