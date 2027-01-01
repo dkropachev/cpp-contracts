@@ -181,6 +181,7 @@ fn address_setup(code: &[u8]) -> bool {
 
 pub(super) struct Machine<'a> {
     pub symbol: &'a ElfFunctionSymbol,
+    pub frame_name: &'a str,
     pub original: &'a Instructions,
     pub image: &'a Instructions,
     pub bytes: &'a [u8],
@@ -275,7 +276,8 @@ impl Machine<'_> {
                     .ok_or("missing guard location")?;
                 if hex(&row["Address"]) != Some(p)
                     || row["ModuleName"] != json!(self.annotated)
-                    || caller["FunctionName"] != self.symbol.name
+                    || (caller["FunctionName"] != self.symbol.name
+                        && caller["FunctionName"] != self.frame_name)
                     || hex(&caller["StartAddress"]) != Some(start)
                     || caller["FileName"] != json!(read.unit)
                 {

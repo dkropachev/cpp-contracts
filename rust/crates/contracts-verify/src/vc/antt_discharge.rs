@@ -39,6 +39,27 @@ pub fn build_vc_antt_project(
     build_project(project_name, None, &[(cfg, results)])
 }
 
+/// Emit the same kernel obligations for a source adapter that supplies its own
+/// source and extraction digest. This checks the given VCs only. It does not
+/// establish that they cover the entire function.
+pub fn build_obligation_project(
+    project_name: &str,
+    symbol: &str,
+    input_sha256: &str,
+    results: &[VcResult],
+) -> Result<VcAnTTProject, VerifyError> {
+    if results.is_empty()
+        || symbol.trim().is_empty()
+        || !contracts_schema::is_valid_sha256_hex(input_sha256)
+    {
+        return Err(VerifyError::IntegrityViolation(
+            "missing obligations or invalid source binding".into(),
+        ));
+    }
+    let fingerprint = canonical_json_sha256(&(symbol, input_sha256))?;
+    emit_project(project_name, None, &[(fingerprint, results)])
+}
+
 pub fn build_batched_vc_antt_project(
     project_name: &str,
     evidence_digest: &str,
