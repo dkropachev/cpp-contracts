@@ -1419,8 +1419,13 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
     }
 }
 
-/// Dispatch compiler-extracted `mir_safety.functional_facts` (#528 G-2) directly
-/// to the 7 constructive `rust_mir::functional` dual-kernel provers.
+mod payload;
+mod sequence;
+mod structured;
+pub use structured::{structured_obligation, StructuredObligation};
+
+/// Dispatch complete compiler observations. Standalone buffer windows,
+/// codec and map/set lemmas cannot establish the effects of a source body.
 ///
 /// Returns `Ok(None)` for plain structural `ensures(true)` / `exits(unwind)` contracts
 /// (leaving them for `structural.rs`) or when no functional family matches.
@@ -1456,6 +1461,10 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         .iter()
         .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect())
         .collect();
+
+    if let Some(verdict) = structured::prove(raw, target_id, meta, batch)? {
+        return Ok(Some(verdict));
+    }
 
     // 1. Family 7: Async protocol state-machine refinement when explicit `progress(...)` + extracted coroutine graph exist.
     if let Some(ref prog) = meta.progress {
@@ -1660,80 +1669,6 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         }
     }
 
-    // 4. Family 1: Collections & byte buffers (`buffer_window(pos, len, init, cap)` or `result == self.len()` / `is_empty()`).
-    if let Some(cb) = facts.get("collection_buffer").and_then(Value::as_object) {
-        let kind = cb
-            .get("collection_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("slice");
-        let has_len = cb.get("has_len_op").and_then(Value::as_bool).unwrap_or(false);
-        let has_empty = cb
-            .get("has_is_empty_op")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        for ens in &compact_ensures {
-            if let Some(nums) = parse_u64_list_inside(ens, "buffer_window(") {
-                if nums.len() == 4 {
-                    let fv = verify_collection_buffer_spec(
-                        &CollectionBufferSpec {
-                            target_id: target_id.to_string(),
-                            collection_kind: kind.to_string(),
-                            window_pos: nums[0],
-                            window_len: nums[1],
-                            initialized: nums[2],
-                            capacity: nums[3],
-                            queried_index: None,
-                            expect_empty: None,
-                        },
-                        engine,
-                    )?;
-                    return Ok(Some(functional_verdict_to_target(
-                        fv,
-                        raw,
-                        VerificationDomain::Collections,
-                        batch,
-                    )));
-                }
-            }
-            if ens == "result==self.len()" || ens == "result==self.is_empty()" {
-                let mir_matches = if ens.ends_with(".len()") {
-                    has_len
-                } else {
-                    has_empty || has_len
-                };
-                let fv = if mir_matches {
-                    verify_collection_buffer_spec(
-                        &CollectionBufferSpec {
-                            target_id: target_id.to_string(),
-                            collection_kind: kind.to_string(),
-                            window_pos: 0,
-                            window_len: 1,
-                            initialized: 1,
-                            capacity: 1,
-                            queried_index: None,
-                            expect_empty: None,
-                        },
-                        engine,
-                    )?
-                } else {
-                    violated_functional(
-                        FunctionalFamily::CollectionsAndBuffers,
-                        target_id,
-                        format!(
-                            "contract `{ens}` has no matching MIR length/emptiness operation on `{kind}`"
-                        ),
-                    )?
-                };
-                return Ok(Some(functional_verdict_to_target(
-                    fv,
-                    raw,
-                    VerificationDomain::Collections,
-                    batch,
-                )));
-            }
-        }
-    }
-
     // 5. Family 4: Generic specialization (`ensures(specialized(...))`).
     if let Some(gs) = facts
         .get("generic_specialization")
@@ -1764,200 +1699,6 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                     VerificationDomain::Specialization,
                     batch,
                 )));
-            }
-        }
-    }
-
-    // 6. Family 5: Wire-codec round-trip (`codec_roundtrip_u8()` or `codec_roundtrip_tagged(enc, dec)`).
-    if let Some(cr) = facts.get("codec_roundtrip").and_then(Value::as_object) {
-        let bound = cr
-            .get("payload_domain_bound")
-            .and_then(Value::as_u64)
-            .unwrap_or(256);
-        let preserves = cr
-            .get("preserves_trailing_bytes")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        for ens in &compact_ensures {
-            if ens == "codec_roundtrip_u8()" {
-                let fv = verify_codec_roundtrip_spec(
-                    &CodecRoundTripSpec {
-                        target_id: target_id.to_string(),
-                        kind: CodecRoundTripKind::SingleByteU8,
-                        payload_domain_bound: bound,
-                        preserves_trailing_bytes: preserves,
-                    },
-                    engine,
-                )?;
-                return Ok(Some(functional_verdict_to_target(
-                    fv,
-                    raw,
-                    VerificationDomain::Scalar,
-                    batch,
-                )));
-            }
-            if let Some(nums) = parse_u64_list_inside(ens, "codec_roundtrip_tagged(") {
-                if nums.len() == 2 && nums[0] <= u8::MAX as u64 && nums[1] <= u8::MAX as u64 {
-                    let fv = verify_codec_roundtrip_spec(
-                        &CodecRoundTripSpec {
-                            target_id: target_id.to_string(),
-                            kind: CodecRoundTripKind::TaggedFrame {
-                                encode_tag: nums[0] as u8,
-                                decode_tag: nums[1] as u8,
-                            },
-                            payload_domain_bound: bound,
-                            preserves_trailing_bytes: preserves,
-                        },
-                        engine,
-                    )?;
-                    return Ok(Some(functional_verdict_to_target(
-                        fv,
-                        raw,
-                        VerificationDomain::Scalar,
-                        batch,
-                    )));
-                }
-            }
-        }
-    }
-
-    // 7. Family 6: Mathematical Map / Set semantics (`map_put_frame`, `map_merge`, `set_insert_frame`, `set_union`).
-    if let Some(mo) = facts.get("map_ops").and_then(Value::as_object) {
-        let callees: Vec<&str> = mo
-            .get("callees")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        for ens in &compact_ensures {
-            if let Some(nums) = parse_u64_list_inside(ens, "map_put_frame(") {
-                if nums.len() == 4 {
-                    let fv = if callees.iter().any(|c| c.ends_with("::insert")) {
-                        verify_map_semantics_spec(
-                            &MapOperationSpec {
-                                target_id: target_id.to_string(),
-                                inserted_key: nums[0],
-                                distinct_frame_key: nums[1],
-                                inserted_value: nums[2],
-                                expected_value: nums[3],
-                                is_left_biased_merge: false,
-                            },
-                            engine,
-                        )?
-                    } else {
-                        violated_functional(
-                            FunctionalFamily::MapAndSetSemantics,
-                            target_id,
-                            "contract `map_put_frame` has no extracted Map::insert call in MIR",
-                        )?
-                    };
-                    return Ok(Some(functional_verdict_to_target(
-                        fv,
-                        raw,
-                        VerificationDomain::Collections,
-                        batch,
-                    )));
-                }
-            }
-            if let Some(nums) = parse_u64_list_inside(ens, "map_merge(") {
-                if nums.len() == 4 {
-                    let fv = if callees
-                        .iter()
-                        .any(|c| c.ends_with("::extend") || c.ends_with("::insert"))
-                    {
-                        verify_map_semantics_spec(
-                            &MapOperationSpec {
-                                target_id: target_id.to_string(),
-                                inserted_key: nums[0],
-                                distinct_frame_key: nums[1],
-                                inserted_value: nums[2],
-                                expected_value: nums[3],
-                                is_left_biased_merge: true,
-                            },
-                            engine,
-                        )?
-                    } else {
-                        violated_functional(
-                            FunctionalFamily::MapAndSetSemantics,
-                            target_id,
-                            "contract `map_merge` has no extracted Map::extend/insert call in MIR",
-                        )?
-                    };
-                    return Ok(Some(functional_verdict_to_target(
-                        fv,
-                        raw,
-                        VerificationDomain::Collections,
-                        batch,
-                    )));
-                }
-            }
-        }
-    }
-
-    if let Some(so) = facts.get("set_ops").and_then(Value::as_object) {
-        let callees: Vec<&str> = so
-            .get("callees")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        for ens in &compact_ensures {
-            if let Some(nums) = parse_u64_list_inside(ens, "set_insert_frame(") {
-                if nums.len() == 3 {
-                    let fv = if callees.iter().any(|c| c.ends_with("::insert")) {
-                        verify_set_semantics_spec(
-                            &SetOperationSpec {
-                                target_id: target_id.to_string(),
-                                inserted_elem: nums[0],
-                                distinct_frame_elem: nums[1],
-                                expect_member_after_insert: nums[2] != 0,
-                                is_union: false,
-                            },
-                            engine,
-                        )?
-                    } else {
-                        violated_functional(
-                            FunctionalFamily::MapAndSetSemantics,
-                            target_id,
-                            "contract `set_insert_frame` has no extracted Set::insert call in MIR",
-                        )?
-                    };
-                    return Ok(Some(functional_verdict_to_target(
-                        fv,
-                        raw,
-                        VerificationDomain::Collections,
-                        batch,
-                    )));
-                }
-            }
-            if let Some(nums) = parse_u64_list_inside(ens, "set_union(") {
-                if nums.len() == 3 {
-                    let fv = if callees
-                        .iter()
-                        .any(|c| c.ends_with("::union") || c.ends_with("::insert") || c.ends_with("::extend"))
-                    {
-                        verify_set_semantics_spec(
-                            &SetOperationSpec {
-                                target_id: target_id.to_string(),
-                                inserted_elem: nums[0],
-                                distinct_frame_elem: nums[1],
-                                expect_member_after_insert: nums[2] != 0,
-                                is_union: true,
-                            },
-                            engine,
-                        )?
-                    } else {
-                        violated_functional(
-                            FunctionalFamily::MapAndSetSemantics,
-                            target_id,
-                            "contract `set_union` has no extracted Set::union/insert call in MIR",
-                        )?
-                    };
-                    return Ok(Some(functional_verdict_to_target(
-                        fv,
-                        raw,
-                        VerificationDomain::Collections,
-                        batch,
-                    )));
-                }
             }
         }
     }
@@ -2401,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn mir_dispatch_covers_all_7_functional_families_positive_and_negative() {
+    fn mir_dispatch_requires_semantic_observations() {
         use contracts_frontend_rust::{ProgressClauseSpec, SourceLocation, SourceSpan};
         use serde_json::json;
 
@@ -2470,27 +2211,18 @@ mod tests {
             }
         };
 
-        // Family 1: Collection buffer (valid vs missing len op)
-        let raw_f1 = mk_raw(json!({
-            "functional_facts": {
-                "collection_buffer": { "collection_kind": "slice", "has_len_op": true, "has_is_empty_op": false, "has_index_op": false }
-            }
-        }));
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f1, "f1_ok", &mk_meta(&[], &["result == self.len()"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
-        let raw_f1_bad = mk_raw(json!({
-            "functional_facts": {
-                "collection_buffer": { "collection_kind": "slice", "has_len_op": false, "has_is_empty_op": false, "has_index_op": false }
-            }
-        }));
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f1_bad, "f1_bad", &mk_meta(&[], &["result == self.len()"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Violated
-        );
+        // Operation counts and names cannot establish any result or frame.
+        for (facts, clause) in [
+            (json!({"collection_buffer": {"collection_kind": "slice", "has_len_op": true}}), "result == self.len()"),
+            (json!({"codec_roundtrip":{"byte_op_count":2,"preserves_trailing_bytes":true}}), "codec_roundtrip_u8()"),
+            (json!({"map_ops": {"callees": ["std::collections::BTreeMap::insert"]}}), "map_put_frame(1,2,42,42)"),
+            (json!({"set_ops": {"callees": ["std::collections::BTreeSet::insert"]}}), "set_insert_frame(1,2,1)"),
+        ] {
+            let raw = mk_raw(json!({"functional_facts": facts}));
+            assert!(try_verify_functional_mir_rust_function(
+                &raw, "unsupported", &mk_meta(&[], &[clause], None), &engine,
+            ).unwrap().is_none());
+        }
 
         // Family 2: Tagged constructor (Ok vs Err mismatch)
         let raw_f2 = mk_raw(json!({ "functional_facts": { "tagged_ctor": "ResultOk" } }));
@@ -2535,51 +2267,6 @@ mod tests {
         );
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f4, "f4_bad", &mk_meta(&[], &["specialized(1, 99)"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Violated
-        );
-
-        // Family 5: Codec round-trip (valid u8 vs mismatched tags)
-        let raw_f5 = mk_raw(json!({
-            "functional_facts": {
-                "codec_roundtrip": { "byte_op_count": 2, "payload_domain_bound": 256, "preserves_trailing_bytes": true }
-            }
-        }));
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f5, "f5_ok", &mk_meta(&[], &["codec_roundtrip_u8()"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f5, "f5_bad", &mk_meta(&[], &["codec_roundtrip_tagged(1, 2)"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Violated
-        );
-
-        // Family 6: Map & Set semantics (valid vs wrong expected value)
-        let raw_f6 = mk_raw(json!({
-            "functional_facts": {
-                "map_ops": { "callees": ["std::collections::BTreeMap::insert"] },
-                "set_ops": { "callees": ["std::collections::BTreeSet::insert"] }
-            }
-        }));
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f6, "f6m_ok", &mk_meta(&[], &["map_put_frame(1, 2, 42, 42)"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f6, "f6m_bad", &mk_meta(&[], &["map_put_frame(1, 2, 42, 99)"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Violated
-        );
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f6, "f6s_ok", &mk_meta(&[], &["set_insert_frame(1, 2, 1)"], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f6, "f6s_bad", &mk_meta(&[], &["set_insert_frame(1, 2, 0)"], None), &engine)
                 .unwrap().unwrap().proof_status,
             ProofStatus::Violated
         );

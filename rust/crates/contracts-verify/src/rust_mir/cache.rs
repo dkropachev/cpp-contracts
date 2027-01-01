@@ -299,7 +299,8 @@ impl RustMirProofCache {
         };
         // A change to a transitive callee must invalidate the caller even
         // when its own MIR and direct callee identities are unchanged.
-        let digest = canonical_json_sha256(&(&payload, calls))?;
+        let structured = super::functional::structured_obligation(raw, def)?;
+        let digest = canonical_json_sha256(&(&payload, calls, structured))?;
         Ok(format!("{RUST_MIR_CACHE_KEY_PREFIX}{digest}"))
     }
 

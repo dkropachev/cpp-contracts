@@ -1,8 +1,8 @@
 -- A token stands for a whole, opaque value. No arithmetic or equality test
 -- on a payload is available to a transfer. Locals start at one in MIR.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb
-from std.Bool use cond
+from std.Bool use cond, Bool, true, false
 
 pub data Cells : Type 0 where
   empty : Cells
@@ -24,3 +24,37 @@ build env index tag moves = packed index tag (gather env moves)
 -- No inactive variant supplies a field.
 abbrev pub downcast : ℕ → ℕ → Value → Value
 downcast active required value = cond (eqb active required) value invalid
+
+-- Indices and values are distinct. Reading or writing an absent slot
+-- contributes a failed bounds obligation, even for a discarded read.
+abbrev pub within : Cells → ℕ → Bool
+within empty i = false
+within (push x xs) zero = true
+within (push x xs) (suc i) = within xs i
+
+abbrev pub read_cell : Cells → ℕ → ℕ
+read_cell empty i = zero
+read_cell (push x xs) zero = x
+read_cell (push x xs) (suc i) = read_cell xs i
+
+abbrev pub write_cell : Cells → ℕ → ℕ → Cells
+write_cell empty i v = empty
+write_cell (push x xs) zero v = push v xs
+write_cell (push x xs) (suc i) v = push x (write_cell xs i v)
+
+abbrev pub first_cell : Cells → Value
+first_cell empty = absent
+first_cell (push x xs) = some x
+
+abbrev pub remaining : Cells → Cells
+remaining empty = empty
+remaining (push x xs) = xs
+
+-- Bounds, return value, complete final cells and ordered write footprint.
+pub data Observation : Type 0 where
+  observed : Bool → Value → Cells → Cells → Observation
+
+-- The expected result is given by cases, independent of the MIR step count.
+abbrev pub next_spec : Cells → Observation
+next_spec empty = observed true absent empty empty
+next_spec (push x xs) = observed true (some x) xs empty

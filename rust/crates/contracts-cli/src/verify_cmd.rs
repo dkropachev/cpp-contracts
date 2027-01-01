@@ -846,6 +846,16 @@ fn rust_build_evidence(
         no_default_features: dcfg.no_default_features,
         compiler_sha256,
         target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
+        structured: extraction
+            .units
+            .iter()
+            .map(|u| {
+                contracts_verify::rust_mir::functional::structured_obligation(
+                    &raw.functions[u.function_index], u,
+                )
+                .map_err(|e| format!("failed to reconstruct obligation for {}: {e}", u.id))
+            })
+            .collect::<Result<_, _>>()?,
         annotations: extraction
             .units
             .iter()

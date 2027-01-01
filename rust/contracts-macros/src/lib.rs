@@ -493,6 +493,7 @@ impl<'a> ExprParser<'a> {
                 "cast_unsigned"
                     | "len"
                     | "is_empty"
+                    | "tail"
                     | "is_some"
                     | "is_none"
                     | "is_ok"
@@ -528,7 +529,7 @@ impl<'a> ExprParser<'a> {
                 return Err(Error::new(
                     method_sp,
                     format!(
-                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, is_some, is_none, is_ok, is_err, as_nanos, as_micros, as_millis, as_secs, is_finite, is_nan, contains, contains_key, get, has, wrapping_add, wrapping_sub, wrapping_mul)"
+                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, tail, is_some, is_none, is_ok, is_err, as_nanos, as_micros, as_millis, as_secs, is_finite, is_nan, contains, contains_key, get, has, wrapping_add, wrapping_sub, wrapping_mul)"
                     ),
                 ));
             }
@@ -566,6 +567,89 @@ impl<'a> ExprParser<'a> {
         args: &[Tok],
         arg_span: Span,
     ) -> Result<String, Error> {
+        if name == "replaced" {
+            if let [Tok {
+                kind: TokKind::Ident(root),
+                ..
+            }, Tok {
+                kind: TokKind::Index(index),
+                ..
+            }, Tok {
+                kind: TokKind::Comma,
+                ..
+            }, Tok {
+                kind: TokKind::Ident(input),
+                ..
+            }] = args
+            {
+                if self.phase == "ensures" && !self.in_old && root != "result" && input != "result" {
+                    return Ok(format!("replaced({root}[{index}], {input})"));
+                }
+            }
+            return Err(Error::new(
+                arg_span,
+                "expected replaced(collection[index], input) in a postcondition",
+            ));
+        }
+        if name == "same_ref" {
+            if let [Tok {
+                kind: TokKind::Ident(result),
+                ..
+            }, Tok {
+                kind: TokKind::Dot, ..
+            }, Tok {
+                kind: TokKind::Ident(field),
+                ..
+            }, Tok {
+                kind: TokKind::Comma,
+                ..
+            }, Tok {
+                kind: TokKind::Ident(arg),
+                ..
+            }] = args
+            {
+                if self.phase == "ensures" && !self.in_old && result == "result" && arg == "arg0" {
+                    return Ok(format!("same_ref(result.{field}, arg0)"));
+                }
+            }
+            return Err(Error::new(
+                arg_span,
+                "expected same_ref(result.field, arg0) in a postcondition",
+            ));
+        }
+        if name == "copy_of" {
+            if self.phase == "ensures"
+                && !self.in_old
+                && matches!(args, [Tok { kind: TokKind::Ident(arg), .. }] if arg == "arg0")
+            {
+                return Ok("copy_of(arg0)".to_owned());
+            }
+            return Err(Error::new(
+                arg_span,
+                "expected copy_of(arg0) in a postcondition",
+            ));
+        }
+        if name == "variant" {
+            if let [Tok {
+                kind: TokKind::Ident(variant),
+                ..
+            }, Tok {
+                kind: TokKind::Comma,
+                ..
+            }, Tok {
+                kind: TokKind::Ident(arg),
+                ..
+            }] = args
+            {
+                if self.phase == "ensures" && !self.in_old && arg == "arg0" {
+                    return Ok(format!("variant({variant}, arg0)"));
+                }
+            }
+            return Err(Error::new(
+                arg_span,
+                "expected variant(Name, arg0) in a postcondition",
+            ));
+        }
         if name == "none" {
             if !args.is_empty() {
                 return Err(Error::new(arg_span, "`none()` takes no arguments"));
@@ -578,7 +662,7 @@ impl<'a> ExprParser<'a> {
         ) {
             return Err(Error::new(
                 name_span,
-                format!("unsupported call `{name}(...)` in contract expression (supported: old, math, machine, serialize, deserialize, ok, err, some, none)"),
+                format!("unsupported call `{name}(...)` in contract expression (supported: old, math, machine, serialize, deserialize, ok, err, some, none, variant, copy_of, same_ref, replaced)"),
             ));
         }
         if name == "old" && (self.phase != "ensures" || self.in_old) {
@@ -1619,6 +1703,82 @@ pub fn contract_derives(attr: TokenStream, item: TokenStream) -> TokenStream {
     let metadata =
         encode_metadata(&clauses).replacen("cpp-contracts:", "cpp-contracts-derives:", 1);
     let mut output = build_doc_attr(&metadata);
+    output.extend(item);
+    output
+}
+
+/// Specify the required method of a standard trait derived on this type.
+/// This overrides the type's general derive contract for that method only.
+/// Example: `#[contract_derive_method(Clone, ensures(result == self.tag))]`.
+#[proc_macro_attribute]
+pub fn contract_derive_method(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut input = attr.into_iter();
+    let selector =
+        match (input.next(), input.next()) {
+            (Some(TokenTree::Ident(id)), Some(TokenTree::Punct(comma)))
+                if comma.as_char() == ','
+                    && matches!(id.to_string().as_str(), "Clone" | "PartialEq" | "Default") =>
+            {
+                id
+            }
+            _ => return Error::new(
+                Span::call_site(),
+                "expected Clone, PartialEq, or Default followed by a comma and contract clauses",
+            )
+            .into_compile_error(),
+        };
+    let clauses = match parse_clauses(input.collect()) {
+        Ok(c) => c,
+        Err(err) => return err.into_compile_error(),
+    };
+    if let Err(err) = validate_derive_target_item(&item) {
+        return err.into_compile_error();
+    }
+    let metadata = encode_metadata(&clauses);
+    let mut output = build_doc_attr(&format!(
+        "cpp-contracts-derive-method:v1:{selector}:{metadata}"
+    ));
+    output.extend(item);
+    output
+}
+
+/// For each listed one-field enum variant, specify that the derived
+/// From implementation wraps its complete argument in that variant.
+#[proc_macro_attribute]
+pub fn contract_derive_from(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if let Err(err) = validate_derive_target_item(&item) {
+        return err.into_compile_error();
+    }
+    let invalid =
+        || Error::new(Span::call_site(), "expected a list of enum variants").into_compile_error();
+    let mut input = attr.into_iter().peekable();
+    let mut output = TokenStream::new();
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let Some(TokenTree::Ident(id)) = input.next() else {
+            return invalid();
+        };
+        if !seen.insert(id.to_string()) {
+            return Error::new(id.span(), "duplicate From variant").into_compile_error();
+        }
+        let clause = format!("ensures(result == variant({id}, arg0))");
+        let contract = match parse_clauses(clause.parse().expect("valid identifier")) {
+            Ok(spec) => encode_metadata(&spec),
+            Err(e) => return e.into_compile_error(),
+        };
+        output.extend(build_doc_attr(&format!(
+            "cpp-contracts-derive-method:v1:From.{id}:{contract}"
+        )));
+        match input.next() {
+            None => break,
+            Some(TokenTree::Punct(p)) if p.as_char() == ',' => {
+                if input.peek().is_none() {
+                    break;
+                }
+            }
+            _ => return invalid(),
+        }
+    }
     output.extend(item);
     output
 }

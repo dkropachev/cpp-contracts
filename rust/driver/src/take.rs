@@ -411,3 +411,254 @@ pub(super) fn constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<
         ),
     ]))
 }
+
+/// Observe a direct one-field enum constructor. Follow only whole-value
+/// copies and moves, so no partial or transformed payload can qualify.
+pub(super) fn payload_constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    if body.arg_count != 1 || body.basic_blocks.len() != 1 {
+        return None;
+    }
+    let TyKind::Adt(adt, args) = body.return_ty().kind() else {
+        return None;
+    };
+    let bb = &body.basic_blocks[mir::START_BLOCK];
+    if !adt.is_enum() || bb.is_cleanup || !matches!(bb.terminator().kind, TerminatorKind::Return) {
+        return None;
+    }
+    let input = Local::from_usize(1);
+    // The signature retains explicit lifetimes while the temporary
+    // locals in post-cleanup MIR may have erased regions.
+    let erased = |ty: Ty<'tcx>| tcx.erase_and_anonymize_regions(ty);
+    let ty = erased(body.local_decls[input].ty);
+    let mut sources = HashMap::from([(input, input)]);
+    let mut built = None;
+    for (statement, stmt) in bb.statements.iter().enumerate() {
+        match &stmt.kind {
+            StatementKind::StorageLive(i) | StatementKind::StorageDead(i) if i.index() > 1 => {
+                sources.remove(i);
+            }
+            StatementKind::Assign(a) => {
+                let dst = a.0.as_local()?;
+                match &a.1 {
+                    // Rustc can retain an implicit unsizing coercion even
+                    // when the complete source and destination types are
+                    // identical. Reject every change of pointee or metadata.
+                    Rvalue::Use(op, _)
+                    | Rvalue::Cast(
+                        mir::CastKind::PointerCoercion(
+                            rustc_middle::ty::adjustment::PointerCoercion::Unsize,
+                            _,
+                        ),
+                        op,
+                        _,
+                    ) if dst.index() > 1
+                        && erased(body.local_decls[dst].ty) == ty
+                        && erased(op.ty(body, tcx)) == ty
+                        && erased(a.1.ty(body, tcx)) == ty =>
+                    {
+                        let origin = *sources.get(&argument(op)?)?;
+                        if matches!(op, Operand::Move(_)) {
+                            sources.remove(&argument(op)?);
+                        }
+                        sources.insert(dst, origin);
+                    }
+                    Rvalue::Aggregate(kind, ops)
+                        if dst == mir::RETURN_PLACE && built.is_none() && ops.len() == 1 =>
+                    {
+                        let mir::AggregateKind::Adt(id, variant, substs, _, None) = **kind else {
+                            return None;
+                        };
+                        if adt.did() != id || args != &substs {
+                            return None;
+                        }
+                        let fields = &adt.variant(variant).fields;
+                        if fields.len() != 1
+                            || erased(fields.iter().next()?.ty(tcx, args).skip_norm_wip()) != ty
+                        {
+                            return None;
+                        }
+                        let op = ops.iter().next()?;
+                        let origin = *sources.get(&argument(op)?)?;
+                        if matches!(op, Operand::Move(_)) {
+                            sources.remove(&argument(op)?);
+                        }
+                        built = Some((variant, origin, statement));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (variant, origin, statement) = built?;
+    Some(Json::obj(vec![
+        ("block", Json::Uint(mir::START_BLOCK.index() as u128)),
+        ("statement", Json::Uint(statement as u128)),
+        (
+            "unsigned_input",
+            Json::Bool(matches!(ty.kind(), TyKind::Uint(_))),
+        ),
+        ("enum", Json::Str(coverage::id(tcx, adt.did()))),
+        (
+            "variants",
+            Json::Arr(
+                adt.variants()
+                    .iter()
+                    .map(|v| Json::Str(v.name.to_string()))
+                    .collect(),
+            ),
+        ),
+        (
+            "tags",
+            Json::Arr(
+                adt.discriminants(tcx)
+                    .map(|(_, d)| Json::Str(d.val.to_string()))
+                    .collect(),
+            ),
+        ),
+        ("index", Json::Uint(variant.index() as u128)),
+        ("argument_count", Json::Uint(body.arg_count as u128)),
+        ("input_local", Json::Uint(origin.index() as u128)),
+    ]))
+}
+
+/// A typed whole-value Copy through one shared reference. Do not infer
+/// identity from a trait name, field equality, or equal discriminants.
+pub(super) fn shared_copy<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    if body.arg_count != 1 || body.basic_blocks.len() != 1 {
+        return None;
+    }
+    let bb = &body.basic_blocks[mir::START_BLOCK];
+    if bb.is_cleanup || !matches!(bb.terminator().kind, TerminatorKind::Return) {
+        return None;
+    }
+    let [statement] = bb.statements.as_slice() else {
+        return None;
+    };
+    let StatementKind::Assign(assign) = &statement.kind else {
+        return None;
+    };
+    let Rvalue::Use(Operand::Copy(place), _) = &assign.1 else {
+        return None;
+    };
+    if assign.0.as_local()? != mir::RETURN_PLACE
+        || place.local.index() != 1
+        || !matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref])
+    {
+        return None;
+    }
+    let TyKind::Ref(_, referent, mir::Mutability::Not) = body.local_decls[place.local].ty.kind()
+    else {
+        return None;
+    };
+    if tcx.erase_and_anonymize_regions(*referent)
+        != tcx.erase_and_anonymize_regions(body.return_ty())
+    {
+        return None;
+    }
+    Some(Json::obj(vec![
+        ("block", Json::Uint(mir::START_BLOCK.index() as u128)),
+        ("statement", Json::Uint(0)),
+        ("input_local", Json::Uint(place.local.index() as u128)),
+        ("argument_count", Json::Uint(body.arg_count as u128)),
+        ("referent", Json::Str(referent.to_string())),
+    ]))
+}
+
+/// Construct a pair of a shared reference and an unsigned literal.
+/// A shared reborrow must dereference the whole original reference. This
+/// excludes projections, subslices, mutable loans and pointer conversions.
+pub(super) fn borrowed_record<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    if body.arg_count != 1 || body.basic_blocks.len() != 1 {
+        return None;
+    }
+    let bb = &body.basic_blocks[mir::START_BLOCK];
+    let TyKind::Adt(adt, args) = body.return_ty().kind() else {
+        return None;
+    };
+    let input = Local::from_usize(1);
+    let input_ty = body.local_decls[input].ty;
+    if !adt.is_struct()
+        || adt.non_enum_variant().fields.len() != 2
+        || bb.is_cleanup
+        || !matches!(input_ty.kind(), TyKind::Ref(_, _, mir::Mutability::Not))
+        || !matches!(bb.terminator().kind, TerminatorKind::Return)
+    {
+        return None;
+    }
+    let same =
+        |ty| tcx.erase_and_anonymize_regions(ty) == tcx.erase_and_anonymize_regions(input_ty);
+    let mut refs = HashMap::from([(input, input)]);
+    let mut built = None;
+    for (location, statement) in bb.statements.iter().enumerate() {
+        match &statement.kind {
+            StatementKind::StorageLive(i) | StatementKind::StorageDead(i) if i.index() > 1 => {
+                refs.remove(i);
+            }
+            StatementKind::Assign(assign) if built.is_none() => {
+                let dst = assign.0.as_local()?;
+                match &assign.1 {
+                    Rvalue::Ref(_, mir::BorrowKind::Shared, p)
+                        if dst.index() > 1
+                            && same(body.local_decls[dst].ty)
+                            && matches!(p.projection.as_ref(), [mir::ProjectionElem::Deref]) =>
+                    {
+                        let source = *refs.get(&p.local)?;
+                        refs.insert(dst, source);
+                    }
+                    Rvalue::Aggregate(kind, ops) if dst == mir::RETURN_PLACE && ops.len() == 2 => {
+                        let mir::AggregateKind::Adt(id, _, substs, _, None) = **kind else {
+                            return None;
+                        };
+                        if adt.did() != id || args != &substs {
+                            return None;
+                        }
+                        let mut reference = None;
+                        let mut number = None;
+                        let fields = &adt.non_enum_variant().fields;
+                        for (index, op) in ops.iter().enumerate() {
+                            match op {
+                                Operand::Constant(c)
+                                    if matches!(op.ty(body, tcx).kind(), TyKind::Uint(_)) =>
+                                {
+                                    let value = u64::try_from(
+                                        c.const_.try_eval_bits(tcx, body.typing_env(tcx))?,
+                                    )
+                                    .ok()?;
+                                    number = Some((index, value));
+                                }
+                                _ if same(op.ty(body, tcx)) => {
+                                    reference = Some((index, *refs.get(&argument(op)?)?));
+                                }
+                                _ => return None,
+                            }
+                        }
+                        let (slot, origin) = reference?;
+                        let (literal, value) = number?;
+                        built = Some(Json::obj(vec![
+                            ("block", Json::Uint(mir::START_BLOCK.index() as u128)),
+                            ("statement", Json::Uint(location as u128)),
+                            ("definition", Json::Str(coverage::id(tcx, id))),
+                            (
+                                "fields",
+                                Json::Arr(
+                                    fields
+                                        .iter()
+                                        .map(|f| Json::Str(f.name.to_string()))
+                                        .collect(),
+                                ),
+                            ),
+                            ("borrow_field", Json::Uint(slot as u128)),
+                            ("literal_field", Json::Uint(literal as u128)),
+                            ("input_local", Json::Uint(origin.index() as u128)),
+                            ("value", Json::Uint(value as u128)),
+                        ]));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    built
+}

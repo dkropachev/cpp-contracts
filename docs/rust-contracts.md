@@ -20,6 +20,80 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
 }
 ```
 
+### Contracts for generated methods
+
+Use `#[contract_derive_method(Trait, ensures(...))]` on the type that owns
+a derived implementation. The supported traits each have one required method.
+
+| Selector | Method | Example for a fieldless enum |
+| --- | --- | --- |
+| `Clone` | `clone` | `ensures(result == self.tag)` |
+| `PartialEq` | `eq` | `ensures(result == (self.tag == other.tag))` |
+| `Default` | `default` | `ensures(result == 0)` when the default discriminant is zero |
+
+The extractor resolves the standard trait through rustc, checks that the
+method comes from a derive expansion and requires the exact implementing
+type and associated trait item. A helper type or an unrelated
+trait with the same spelling cannot supply a proof. Duplicate method
+specifications, conflicting trait-wide contracts and missing derives fail
+extraction. Other methods inherit `#[contract_derives(...)]` if supplied.
+
+These attributes declare obligations. The generated MIR and its proof
+determine whether they hold. A tag check alone says nothing about the
+contents of a variant's fields.
+
+### Copying a complete value
+
+Use `#[contract_derive_method(Clone, ensures(result == copy_of(arg0)))]`
+when a generated method copies its entire shared receiver. In a handwritten
+method use `#[contract(ensures(result == copy_of(arg0)))]`. This describes
+the Rust value in the referent. It makes no claim about padding bytes or
+the behavior of a user-defined equality operation.
+
+The compiler must report a direct copy from the dereferenced first
+argument to the return place, with no projection into the value, cast,
+other statement or call. The two kernels check the transfer for every
+possible referent. The [sequence checker](rust-collections.md#inline-mir-contracts-for-sequence-operations)
+also supports reconstruction of unsigned records. It compares the source
+of every field with its declared position in the result.
+
+### Returning a borrowed value and a counter
+
+For a two-field record, use
+`ensures(same_ref(result.data, arg0) && result.position == 0)`.
+The first clause requires the original shared reference, including its
+metadata. The second names an unsigned field and its initial value.
+The extractor traces shared reborrows of the complete input into the
+returned struct and reads the actual literal from the aggregate.
+The verifier resolves the two field names against the return type.
+It checks both positions and the values in one theorem. Reborrowing
+a subfield or subslice cannot establish this contract.
+
+### Preserving enum payloads
+
+Use `#[contract_derive_from(First, Second)]` on an enum to specify two
+derived `From` conversions. For each listed variant the compiler resolves
+the single field type and uses it to identify the corresponding
+`From<Input>` implementation. The expected constructor comes from the
+attribute, independently of the implementation body. Use
+`#[contract(ensures(result == variant(First, arg0)))]` for a handwritten
+conversion. Here `arg0` denotes the complete first argument.
+
+The verifier follows whole-value moves and copies to the returned
+aggregate. The checked statement compares the variant index, discriminant
+and transferred value for every input token. It requires a direct
+single-block construction without calls, field projections or cleanup
+paths. An implicit unsizing coercion qualifies only if the complete input
+and output types agree after erasing regions. Type-changing casts are
+unsupported. Generic output types can qualify because the proof uses
+the entire argument without inspecting its representation. Exit safety
+and termination need separate proofs.
+
+A shared reference to a single-field, non-dropping integer wrapper can
+supply a complete scalar value to a derived `Clone` contract. Use
+`ensures(result == self.0)` for a tuple struct. The extractor checks the
+actual dereferenced type and field mapping before lowering that copy.
+
 ### Supported Clauses
 
 - `requires(<expr>)`: optional precondition (at most one per attribute; combine
@@ -28,6 +102,9 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   multiple postconditions with `&&`). At least one of `requires` or `ensures`
   must be present.
 
+- For a mutable slice, vector or slice iterator, use the
+  [sequence postconditions](rust-collections.md#inline-mir-contracts-for-sequence-operations)
+  with `modifies` to specify the returned value and the mutation footprint.
 - `modifies(x)` declares the caller-visible scalar behind `x: &mut T`.
   Repeat the clause once per exclusive integer or boolean input. In a postcondition
   `x` denotes its final value, and `old(x)` denotes its entry value.
@@ -73,6 +150,13 @@ Use `bytes.len` to refer to the length of a shared byte slice. Fixed byte
 observations such as `bytes[1]` can appear in postconditions when the
 compiler has exposed that constant offset. Guard reads using the length,
 for example `requires(bytes.len >= 2)`.
+
+An immutable slice field of a shared struct also exposes its length. For
+example, `self.items.len` corresponds to the metadata of the borrowed
+`items: &[T]` field. The extractor follows the compiler's field index,
+reference copy and shared reborrow into the slice length or emptiness
+operation. Only the length is available through this projection. Reading
+elements and mutating the field require additional evidence.
 
 For supported enum inputs, `v.tag` denotes the logical discriminant.
 Shared inputs can use dense wire codes declared out of numeric order.
