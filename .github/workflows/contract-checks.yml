@@ -253,7 +253,7 @@ jobs:
 
               RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
                 cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify \
-                  --test rust_nested_replay --test rust_standalone -- --ignored
+                  --test rust_nested_replay --test rust_standalone --test rust_ranked -- --ignored
 
               # Match the installed binaries used by downstream C++ repositories.
               ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \

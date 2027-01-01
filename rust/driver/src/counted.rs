@@ -150,3 +150,181 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Loop
         ]),
     })
 }
+
+/// Exhibit one non-decreasing traversal, starting at zero, for an unsigned
+/// parameter guarded by a positive upper bound. Check the selected method's
+/// primitive receiver and definition, the value flow and the actual backedge.
+pub(super) fn increasing_step<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    let term = |bb: BasicBlock| &body.basic_blocks[bb].terminator().kind;
+    let &TerminatorKind::Goto { target: header } = term(mir::START_BLOCK) else {
+        return None;
+    };
+    if !assignments(body, mir::START_BLOCK)?.is_empty() {
+        return None;
+    }
+    let TerminatorKind::SwitchInt { discr, targets } = term(header) else {
+        return None;
+    };
+    let head = assignments(body, header)?;
+    let [(tmp, Rvalue::Use(value, _)), (flag, Rvalue::BinaryOp(BinOp::Lt, cmp))] = head.as_slice()
+    else {
+        return None;
+    };
+    let rank = local(value)?;
+    let ty = body.local_decls[rank].ty;
+    if rank.index() == 0
+        || rank.index() > body.arg_count
+        || !matches!(ty.kind(), TyKind::Uint(_))
+        || local(&cmp.0)? != *tmp
+        || local(discr)? != *flag
+    {
+        return None;
+    }
+    let positive_constant = |op: &Operand<'tcx>| {
+        let Operand::Constant(c) = op else {
+            return None;
+        };
+        if c.const_.has_non_region_param() || c.const_.has_aliases() {
+            return None;
+        }
+        let n = c.const_.try_eval_bits(tcx, body.typing_env(tcx))?;
+        (n > 0).then_some(n)
+    };
+    let limit = positive_constant(&cmp.1)?;
+    let step = targets.target_for_value(1);
+    let update = assignments(body, step)?;
+    let [(arg, Rvalue::Use(input, _))] = update.as_slice() else {
+        return None;
+    };
+    let TerminatorKind::Call {
+        func,
+        args,
+        destination,
+        target: Some(latch),
+        ..
+    } = term(step)
+    else {
+        return None;
+    };
+    let TyKind::FnDef(method, _) = func.ty(body, tcx).kind() else {
+        return None;
+    };
+    let [left, right] = &args[..] else {
+        return None;
+    };
+    let amount = positive_constant(&right.node)?;
+    let impl_id = tcx.impl_of_assoc(*method)?;
+    if tcx.crate_name(method.krate).as_str() != "core"
+        || tcx.trait_of_assoc(*method).is_some()
+        || tcx.type_of(impl_id).instantiate_identity().skip_norm_wip() != ty
+        || tcx.opt_item_name(*method)?.as_str() != "saturating_add"
+        || local(input)? != rank
+        || local(&left.node)? != *arg
+        || !matches!(term(*latch), TerminatorKind::Goto {target} if *target == header)
+        || !matches!(assignments(body,*latch)?.as_slice(), [(out,Rvalue::Use(result,_))]
+            if *out == rank && local(result) == destination.as_local() && destination.as_local().is_some())
+    {
+        return None;
+    }
+    let mut names = body
+        .var_debug_info
+        .iter()
+        .filter_map(|info| match info.value {
+            mir::VarDebugInfoContents::Place(p) if p.as_local() == Some(rank) => Some(info.name),
+            _ => None,
+        });
+    let name = names.next()?;
+    if names.next().is_some() {
+        return None;
+    }
+    Some(Json::obj(vec![
+        ("rank", Json::Str(name.to_string())),
+        ("parameter", Json::Uint((rank.index() - 1) as u128)),
+        ("header", Json::Uint(header.index() as u128)),
+        ("latch", Json::Uint(latch.index() as u128)),
+        ("limit", Json::Str(limit.to_string())),
+        ("before", Json::Uint(0)),
+        ("after", Json::Str(amount.to_string())),
+    ]))
+}
+
+/// Recover the guard and checked operation independently of the interval
+/// analysis. Both reads must copy the same unsigned input (or direct field)
+/// with no intervening write. Only the false edge of x >= bound reaches
+/// the assertion. The proof must show x < bound implies x <= minuend.
+pub(super) fn guarded_subtraction<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+    preds: &HashMap<BasicBlock, Vec<BasicBlock>>,
+) -> Option<Json> {
+    let start = mir::START_BLOCK;
+    if bb == start || preds.get(&bb)?.as_slice() != [start] {
+        return None;
+    }
+    let TerminatorKind::SwitchInt { discr, targets } = &body.basic_blocks[start].terminator().kind
+    else {
+        return None;
+    };
+    let TerminatorKind::Assert {
+        cond,
+        expected: false,
+        msg,
+        ..
+    } = &body.basic_blocks[bb].terminator().kind
+    else {
+        return None;
+    };
+    if targets.target_for_value(0) != bb
+        || targets.target_for_value(1) == bb
+        || !matches!(**msg, AssertKind::Overflow(BinOp::Sub, ..))
+    {
+        return None;
+    }
+    let guard = assignments(body, start)?;
+    let step = assignments(body, bb)?;
+    let [(x, Rvalue::Use(Operand::Copy(input), _)), (test, Rvalue::BinaryOp(BinOp::Ge, cmp))] =
+        guard.as_slice()
+    else {
+        return None;
+    };
+    let [(y, Rvalue::Use(Operand::Copy(read), _)), (tuple, Rvalue::BinaryOp(BinOp::SubWithOverflow, sub))] =
+        step.as_slice()
+    else {
+        return None;
+    };
+    if input != read
+        || input.local.index() == 0
+        || input.local.index() > body.arg_count
+        || !matches!(
+            input.projection.as_ref(),
+            [] | [mir::ProjectionElem::Field(..)]
+        )
+        || !matches!(input.ty(body, tcx).ty.kind(), TyKind::Uint(_))
+        || [x, y, test, tuple]
+            .iter()
+            .any(|v| v.index() <= body.arg_count)
+        || local(discr)? != *test
+        || local(&cmp.0)? != *x
+        || local(&sub.1)? != *y
+        || !field(cond, *tuple, 1)
+    {
+        return None;
+    }
+    let literal = |op: &Operand<'tcx>| {
+        let Operand::Constant(c) = op else {
+            return None;
+        };
+        u64::try_from(c.const_.try_eval_bits(tcx, body.typing_env(tcx))?).ok()
+    };
+    let bound = literal(&cmp.1)?;
+    let minuend = literal(&sub.0)?;
+    if bound == 0 || bound - 1 > minuend {
+        return None;
+    }
+    Some(Json::obj(vec![
+        ("block", Json::Uint(bb.index() as u128)),
+        ("bound", Json::Uint(bound as u128)),
+        ("minuend", Json::Uint(minuend as u128)),
+    ]))
+}

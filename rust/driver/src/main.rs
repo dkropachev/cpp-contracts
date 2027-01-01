@@ -11,6 +11,7 @@ mod structured;
 mod dispatch;
 mod cursor;
 mod counted;
+mod rank;
 mod suspension;
 mod frame;
 mod guarded_call;
@@ -5895,7 +5896,7 @@ fn extract_mir_safety<'tcx>(
     let mut may_panic_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
     let mut local_drop_callees = Vec::new();
-    let mut delegated_def_hashes = BTreeSet::new();
+    let mut delegated_providers = BTreeMap::new();
     let mut open_dispatch = false;
     let mut has_external_drop = false;
     let mut inline_asm_blocks = Vec::new();
@@ -5913,6 +5914,11 @@ fn extract_mir_safety<'tcx>(
         });
     let mut coroutine_resume_guards: usize = 0;
     let mut call_sites: Vec<Json> = Vec::new();
+    // Preserve each reachable successor, including the otherwise arm of a
+    // switch. Omit the whole graph if any terminator needs extra semantics.
+    let mut termination_cfg = Vec::new();
+    let mut termination_calls = Vec::new();
+    let mut termination_subtractions = Vec::new();
 
     for bb in body.basic_blocks.indices() {
         if !reachable.contains(&bb) {
@@ -5920,14 +5926,31 @@ fn extract_mir_safety<'tcx>(
         }
         let data = &body.basic_blocks[bb];
         match &data.terminator().kind {
-            TerminatorKind::Return => has_normal_return = true,
-            TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => {}
+            TerminatorKind::Return => {
+                has_normal_return = true;
+                termination_cfg.push(Json::Arr(vec![Json::Uint(bb.index() as u128)]));
+            }
+            TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => {
+                let row = std::iter::once(bb)
+                    .chain(data.terminator().successors())
+                    .map(|id| Json::Uint(id.index() as u128))
+                    .collect();
+                termination_cfg.push(Json::Arr(row));
+            }
             TerminatorKind::Assert {
                 cond,
                 expected,
+                target,
                 msg,
                 ..
             } => {
+                if let Some(fact) = counted::guarded_subtraction(tcx, body, bb, &preds) {
+                    termination_subtractions.push(fact);
+                    termination_cfg.push(Json::Arr(vec![
+                        Json::Uint(bb.index() as u128),
+                        Json::Uint(target.index() as u128),
+                    ]));
+                }
                 let discharged_interval = exit_states.get(&bb).is_some_and(|st| {
                     eval_operand_interval(tcx, body, st, cond).is_some_and(|iv| {
                         let target_val = if *expected { 1 } else { 0 };
@@ -5998,10 +6021,38 @@ fn extract_mir_safety<'tcx>(
                     non_exhaustive_unreachables.push(Json::Uint(bb.index() as u128));
                 }
             }
-            TerminatorKind::Call { func, args, .. } => {
+            TerminatorKind::Call { func, args, target, .. } => {
                 if let TyKind::FnDef(callee_id, callee_args) = func.ty(body, tcx).kind() {
                     let callee_args_ref = callee_args.skip_binder();
                     let display_path = tcx.def_path_str(*callee_id);
+                    // Direct, resolved items only. A proof of normal return
+                    // for the exact callee is required before using target.
+                    let resolved_item = match ty::Instance::try_resolve(
+                        tcx, typing_env, *callee_id, callee_args_ref,
+                    ) {
+                        Ok(Some(inst)) if matches!(inst.def, ty::InstanceKind::Item(_)) => {
+                            Some(inst.def_id())
+                        }
+                        _ => None,
+                    };
+                    let direct = target.and_then(|next| {
+                        let item = resolved_item?;
+                        // Region substitution cannot change the callee's control
+                        // flow. Keep excluding type and const parameters on the
+                        // method and its enclosing impl, including inherited ones.
+                        (item.is_local() && !has_type_or_const_generics(tcx, item))
+                            .then_some((next, item))
+                    });
+                    if let Some((next, item)) = direct {
+                        termination_calls.push(Json::obj(vec![
+                            ("block", Json::Uint(bb.index() as u128)),
+                            ("callee", Json::Str(tcx.def_path_hash(item).0.to_string())),
+                        ]));
+                        termination_cfg.push(Json::Arr(vec![
+                            Json::Uint(bb.index() as u128),
+                            Json::Uint(next.index() as u128),
+                        ]));
+                    }
                     if safety_analysis::is_uninhabited_err_unwrap(tcx, *callee_id, callee_args_ref) {
                         verified_uninhabited_unwraps.insert(display_path);
                     } else {
@@ -6165,6 +6216,12 @@ fn extract_mir_safety<'tcx>(
                             call_sites.push(Json::obj(vec![
                                 ("block", Json::Uint(bb.index() as u128)),
                                 ("callee", Json::Str(qname.clone())),
+                                ("callee_def_hash", resolved_item.map_or(Json::Null, |id| {
+                                    Json::Str(tcx.def_path_hash(id).0.to_string())
+                                })),
+                                ("callee_provider", resolved_item.map_or(Json::Null, |id| {
+                                    Json::Str(origins::safety_provider(tcx, id))
+                                })),
                                 ("args", Json::Arr(arg_entries)),
                                 ("arg_rels", Json::Arr(arg_rels)),
                             ]));
@@ -6314,19 +6371,13 @@ fn extract_mir_safety<'tcx>(
                             if class != safety_analysis::SysrootCalleeClass::PanicFree
                                 || pin_calls.contains_key(&bb)
                             {
-                                match ty::Instance::try_resolve(
-                                    tcx,
-                                    typing_env,
-                                    *callee_id,
-                                    callee_args_ref,
-                                ) {
-                                    Ok(Some(inst))
-                                        if matches!(inst.def, ty::InstanceKind::Item(_)) =>
-                                    {
-                                        delegated_def_hashes
-                                            .insert(tcx.def_path_hash(inst.def_id()).0.to_string());
-                                    }
-                                    _ => open_dispatch = true,
+                                if let Some(item) = resolved_item {
+                                    delegated_providers.insert(
+                                        tcx.def_path_hash(item).0.to_string(),
+                                        origins::safety_provider(tcx, item),
+                                    );
+                                } else {
+                                    open_dispatch = true;
                                 }
                             }
                             match class {
@@ -6371,7 +6422,7 @@ fn extract_mir_safety<'tcx>(
                     open_dispatch = true;
                 }
             }
-            TerminatorKind::Drop { place, .. } => {
+            TerminatorKind::Drop { place, target, .. } => {
                 let drop_ty = place.ty(body, tcx).ty;
                 if drop_ty.needs_drop(tcx, typing_env) {
                     normal_drops.insert(drop_ty.to_string());
@@ -6384,6 +6435,11 @@ fn extract_mir_safety<'tcx>(
                         &mut has_external_drop,
                         &mut visited,
                     );
+                } else {
+                    termination_cfg.push(Json::Arr(vec![
+                        Json::Uint(bb.index() as u128),
+                        Json::Uint(target.index() as u128),
+                    ]));
                 }
             }
             TerminatorKind::InlineAsm { .. } => {
@@ -6581,7 +6637,17 @@ fn extract_mir_safety<'tcx>(
         ("mem_forget_paths", Json::Arr(mem_forget_paths)),
         ("has_uninhabited_param", Json::Bool(has_uninhabited_param)),
         ("block_count", Json::Uint(reachable.len() as u128)),
+        ("termination_cfg", if termination_cfg.len() == reachable.len() {
+            Json::obj(vec![
+                ("blocks", Json::Arr(termination_cfg)),
+                ("calls", Json::Arr(termination_calls)),
+                ("guarded_subtractions", Json::Arr(termination_subtractions)),
+            ])
+        } else {
+            Json::Null
+        }),
         ("has_normal_return", Json::Bool(has_normal_return)),
+        ("returns_never", Json::Bool(body.return_ty().is_never())),
         ("asserts", Json::Arr(asserts)),
         ("discharged_asserts", Json::Uint(discharged_asserts as u128)),
         (
@@ -6649,23 +6715,36 @@ fn extract_mir_safety<'tcx>(
             "normal_drops",
             Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
         ),
+        ("provider_hash", Json::Str(origins::safety_provider(tcx, local_def_id.to_def_id()))),
+        (
+            "call_providers",
+            Json::Obj(delegated_providers.iter()
+                .map(|(def, provider)| (def.clone(), Json::Str(provider.clone())))
+                .collect()),
+        ),
         (
             "delegated_def_hashes",
             if open_dispatch {
                 Json::Null
             } else {
-                Json::Arr(delegated_def_hashes.into_iter().map(Json::Str).collect())
+                Json::Arr(delegated_providers.into_keys().map(Json::Str).collect())
             },
         ),
         (
             "drop_glue_info",
             Json::obj(vec![
                 (
+                    "drop_providers",
+                    Json::Obj(local_drop_callees.iter()
+                        .map(|(_, def, provider)| (def.clone(), Json::Str(provider.clone())))
+                        .collect()),
+                ),
+                (
                     "local_drop_hashes",
                     Json::Arr(
                         local_drop_callees
                             .iter()
-                            .map(|(_, hash)| Json::Str(hash.clone()))
+                            .map(|(_, hash, _)| Json::Str(hash.clone()))
                             .collect(),
                     ),
                 ),
@@ -6674,7 +6753,7 @@ fn extract_mir_safety<'tcx>(
                     Json::Arr(
                         local_drop_callees
                             .into_iter()
-                            .map(|(name, _)| Json::Str(name))
+                            .map(|(name, _, _)| Json::Str(name))
                             .collect(),
                     ),
                 ),
@@ -7307,13 +7386,17 @@ fn extract_function<'tcx>(
             ("source", span_to_json(tcx, pspan)),
         ]));
     }
-    let ret_ty_json = output_type(tcx, sig.output());
-    let result_variants = if let Some(def) = enum_output(tcx, sig.output()) {
+    // The declared signature can still contain an associated type such
+    // as Self::Error. Use the same concrete return place as MIR lowering
+    // when exporting the discriminant and payload types.
+    let output = body.return_ty();
+    let ret_ty_json = output_type(tcx, output);
+    let result_variants = if let Some(def) = enum_output(tcx, output) {
         Json::Arr(def.variants().iter_enumerated().map(|(index, variant)| Json::obj(vec![
             ("name", Json::Str(variant.name.to_string())),
-            ("tag", discriminant_json(tcx, sig.output(), def.discriminant_for_variant(tcx, index).val)),
+            ("tag", discriminant_json(tcx, output, def.discriminant_for_variant(tcx, index).val)),
         ])).collect())
-    } else if let Some(info) = tagged_scalar_enum_info(tcx, sig.output()) {
+    } else if let Some(info) = tagged_scalar_enum_info(tcx, output) {
         Json::Arr(info.variants.iter().map(|(bits, name, payload_ty)| {
             let pt = match payload_ty {
                 Some(pty) => output_type(tcx, nonzero_scalar(tcx, *pty).unwrap_or(*pty)),
@@ -7321,11 +7404,11 @@ fn extract_function<'tcx>(
             };
             Json::obj(vec![
                 ("name", Json::Str(name.clone())),
-                ("tag", discriminant_json(tcx, sig.output(), *bits)),
+                ("tag", discriminant_json(tcx, output, *bits)),
                 ("payload_type", pt),
             ])
         }).collect())
-    } else if let Some(fields) = scalar_struct_output(tcx, sig.output()) {
+    } else if let Some(fields) = scalar_struct_output(tcx, output) {
         Json::Arr(fields.into_iter().enumerate().map(|(idx, (fname, fty))| {
             let pt = output_type(tcx, nonzero_scalar(tcx, fty).unwrap_or(fty));
             Json::obj(vec![
@@ -7714,6 +7797,9 @@ fn main() {
 
     let coverage = env::var_os("CPP_CONTRACTS_RUST_COVERAGE").is_some();
     let joint = env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some();
+    // A primary package can have an example named after one of its
+    // dependencies. Multiplex output files without selecting dependencies.
+    let primary_units = env::var_os("CPP_CONTRACTS_RUST_PRIMARY_UNITS").is_some();
     let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
     let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
     let is_verified_dep = !is_primary
@@ -7758,7 +7844,7 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(out_env.as_deref().unwrap()).parent().unwrap().to_path_buf());
             dir.join(format!("dep-{crate_name}.json"))
-        } else if coverage || joint {
+        } else if coverage || joint || primary_units {
             // Release can compile a proc macro twice (host dependency and
             // selected library). A single per-crate path would drop one build.
             let unit = rustc_args.iter()

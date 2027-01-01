@@ -20,6 +20,18 @@ use crate::model::TargetVerdict;
 const DELEGATED_BOUNDARY_ID: &str = "mir-exits-delegated-callees";
 const UNWIND_BOUNDARY_ID: &str = "mir-exits-unwind-cleanup-only";
 
+// Interprocedural checks can invalidate a previously accepted local proof.
+// Removing all its receipts also removes the independent progress witness.
+fn invalidate(v: &mut TargetVerdict) {
+    v.proof_status = ProofStatus::Violated;
+    v.theorem_names.clear();
+    v.antt_receipt = None;
+    v.conjunct_receipts.clear();
+    v.progress.outcome = ProofStatus::Unproved;
+    v.progress.premises.clear();
+    v.async_progress = None;
+}
+
 #[derive(Debug, Default)]
 struct FunctionClosureInfo<'a> {
     is_acyclic: bool,
@@ -275,10 +287,7 @@ pub fn propagate_unwind_exits(
                         ),
                     });
                 } else {
-                    v.proof_status = ProofStatus::Violated;
-                    v.theorem_names.clear();
-                    v.antt_receipt = None;
-                    v.conjunct_receipts.clear();
+                    invalidate(v);
                     let msg = format!(
                         "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`"
                     );
@@ -300,6 +309,7 @@ pub fn propagate_unwind_exits(
 
 #[derive(Debug, Clone)]
 enum RequiresConjunct {
+    Unsupported(String),
     ConstCmp {
         raw_expr: String,
         target: String, // e.g. "n" or "self.msb_ignore"
@@ -362,7 +372,7 @@ fn strip_matched_parens(mut s: &str) -> &str {
 
 fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
     let inner = strip_matched_parens(expr);
-    if inner.is_empty() || inner == "true" {
+    if inner == "true" {
         return;
     }
 
@@ -411,19 +421,17 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             let lhs = strip_matched_parens(lhs_raw);
             let rhs = strip_matched_parens(rhs_raw);
             if lhs.is_empty() || rhs.is_empty() {
-                return;
+                break;
             }
             if let Ok(v) = rhs.replace('_', "").parse::<i128>() {
                 // WS-5: Duration accessor preconditions (`d.as_nanos() > 0`, `d.as_secs() >= 1`).
                 let dur_base = lhs
                     .strip_suffix(".as_nanos()")
                     .map(|b| (b, false))
-                    .or_else(|| lhs.strip_suffix(".as_micros()").map(|b| (b, false)))
-                    .or_else(|| lhs.strip_suffix(".as_millis()").map(|b| (b, false)))
                     .or_else(|| lhs.strip_suffix(".as_secs()").map(|b| (b, true)));
                 if let Some((base, is_secs)) = dur_base {
-                    let is_pos = (op == ">" && v >= 0)
-                        || (op == ">=" && v >= 1)
+                    let is_pos = (op == ">" && v == 0)
+                        || (op == ">=" && v == 1)
                         || (op == "!=" && v == 0);
                     if is_pos {
                         out.push(RequiresConjunct::DomainFact {
@@ -448,8 +456,7 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             }
             if let Some(fv) = parse_float_lit(rhs) {
                 let req = match (op, fv) {
-                    (">", v) if v >= 0.0 => Some("float_pos"),
-                    (">=", v) if v > 0.0 => Some("float_pos"),
+                    (">", 0.0) => Some("float_pos"),
                     (">=", 0.0) => Some("float_nonneg"),
                     _ => None,
                 };
@@ -482,8 +489,7 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             }
             if let Some(fv) = parse_float_lit(lhs) {
                 let req = match (op, fv) {
-                    ("<", v) if v >= 0.0 => Some("float_pos"),
-                    ("<=", v) if v > 0.0 => Some("float_pos"),
+                    ("<", 0.0) => Some("float_pos"),
                     ("<=", 0.0) => Some("float_nonneg"),
                     _ => None,
                 };
@@ -505,6 +511,7 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             return;
         }
     }
+    out.push(RequiresConjunct::Unsupported(inner.to_owned()));
 }
 
 fn parse_interval_json(v: &Value) -> Option<(i128, i128)> {
@@ -518,7 +525,8 @@ fn parse_interval_json(v: &Value) -> Option<(i128, i128)> {
             .or_else(|| x.as_i64().map(i128::from))
             .or_else(|| x.as_u64().map(i128::from))
     };
-    Some((parse_num(&arr[0])?, parse_num(&arr[1])?))
+    let bounds = (parse_num(&arr[0])?, parse_num(&arr[1])?);
+    (bounds.0 <= bounds.1).then_some(bounds)
 }
 
 fn interval_implies_op(lo: i128, hi: i128, op: &str, val: i128) -> bool {
@@ -556,10 +564,20 @@ pub fn verify_call_site_preconditions(
     verdicts: &mut [TargetVerdict],
     extractions: &[&RustExtractionReport],
 ) -> usize {
-    // 1. Collect callee preconditions and parameter names across all extracted crates.
-    let mut callee_specs: BTreeMap<String, (Vec<String>, Vec<RequiresConjunct>)> = BTreeMap::new();
-    for report in extractions {
+    // A display name cannot distinguish duplicate crate versions or impls.
+    // DefPathHash identifies the item, and its provider binds the actual build.
+    let mut callee_specs = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    let mut definitions = BTreeSet::new();
+    for (owner, report) in extractions.iter().enumerate() {
         for def in &report.units {
+            let Some(raw) = report.extraction.functions.get(def.function_index) else {
+                continue;
+            };
+            let hash = raw.def_hash.as_str();
+            if !definitions.insert(hash) {
+                ambiguous.insert(hash);
+            }
             let Some(meta) = def.annotation.as_ref() else {
                 continue;
             };
@@ -570,9 +588,6 @@ pub fn verify_call_site_preconditions(
             if conjuncts.is_empty() {
                 continue;
             }
-            let Some(raw) = report.extraction.functions.get(def.function_index) else {
-                continue;
-            };
             let param_names: Vec<String> = raw
                 .mir_safety
                 .get("param_names")
@@ -585,7 +600,8 @@ pub fn verify_call_site_preconditions(
                 })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| raw.parameters.iter().map(|p| p.name.clone()).collect());
-            callee_specs.insert(raw.qualified_name.clone(), (param_names, conjuncts));
+            let provider = raw.mir_safety["provider_hash"].as_str();
+            callee_specs.insert(hash, (owner, provider, param_names, conjuncts));
         }
     }
 
@@ -596,15 +612,18 @@ pub fn verify_call_site_preconditions(
     let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, v) in verdicts.iter().enumerate() {
         verdict_indices
-            .entry(v.qualified_name.clone())
+            .entry(v.target_id.clone())
             .or_default()
             .push(idx);
     }
 
     let mut violated_count = 0usize;
-    for report in extractions {
-        for raw in &report.extraction.functions {
-            if !raw.mir_safety.is_object() {
+    for (owner, report) in extractions.iter().enumerate() {
+        for unit in &report.units {
+            let Some(raw) = report.extraction.functions.get(unit.function_index) else {
+                continue;
+            };
+            if !verdict_indices.contains_key(&unit.id) || !raw.mir_safety.is_object() {
                 continue;
             }
             let mut sites = Vec::new();
@@ -614,12 +633,28 @@ pub fn verify_call_site_preconditions(
             }
             let mut site_errors: Vec<String> = Vec::new();
             for site in sites {
-                let Some(callee) = site.get("callee").and_then(Value::as_str) else {
+                let callee = site["callee"].as_str().unwrap_or("<unknown>");
+                let (hash, provider) = match (site.get("callee_def_hash"), site.get("callee_provider")) {
+                    // Open dispatch remains an unresolved delegated obligation.
+                    (Some(Value::Null), Some(Value::Null)) => continue,
+                    (Some(Value::String(h)), Some(Value::String(p))) if !h.is_empty() && !p.is_empty() => {
+                        (h.as_str(), p.as_str())
+                    }
+                    _ => {
+                        site_errors.push(format!("missing compiler identity for call to `{callee}`"));
+                        continue;
+                    }
+                };
+                let Some((source, expected, param_names, conjuncts)) = callee_specs.get(hash) else {
                     continue;
                 };
-                let Some((param_names, conjuncts)) = callee_specs.get(callee) else {
+                if ambiguous.contains(hash)
+                    || *expected != Some(provider)
+                    || (owner != *source && provider.starts_with("local:"))
+                {
+                    site_errors.push(format!("ambiguous or mismatched provider for `{callee}`"));
                     continue;
-                };
+                }
                 let bb = site.get("block").and_then(Value::as_u64).unwrap_or(0);
                 let args = site
                     .get("args")
@@ -644,6 +679,9 @@ pub fn verify_call_site_preconditions(
 
                 for conj in conjuncts {
                     match conj {
+                        RequiresConjunct::Unsupported(expr) => {
+                            site_errors.push(format!("unsupported precondition `{expr}` for `{callee}`"));
+                        }
                         RequiresConjunct::ConstCmp {
                             raw_expr,
                             target,
@@ -655,6 +693,7 @@ pub fn verify_call_site_preconditions(
                                 None => (target.as_str(), None),
                             };
                             let Some(arg_idx) = resolve_param_idx(base) else {
+                                site_errors.push(format!("unresolved argument in `{raw_expr}` for `{callee}`"));
                                 continue;
                             };
                             let iv_opt = args.get(arg_idx).and_then(|a| match field_opt {
@@ -684,6 +723,7 @@ pub fn verify_call_site_preconditions(
                             let (Some(li), Some(ri)) =
                                 (resolve_param_idx(lhs), resolve_param_idx(rhs))
                             else {
+                                site_errors.push(format!("unresolved arguments in `{raw_expr}` for `{callee}`"));
                                 continue;
                             };
                             let has_rel = |a: usize, b: usize, min_off: i64| -> bool {
@@ -735,6 +775,7 @@ pub fn verify_call_site_preconditions(
                             required_fact,
                         } => {
                             let Some(arg_idx) = resolve_param_idx(target) else {
+                                site_errors.push(format!("unresolved argument in `{raw_expr}` for `{callee}`"));
                                 continue;
                             };
                             let has_fact = args
@@ -757,7 +798,7 @@ pub fn verify_call_site_preconditions(
             }
 
             if !site_errors.is_empty() {
-                if let Some(indices) = verdict_indices.get(&raw.qualified_name) {
+                if let Some(indices) = verdict_indices.get(&unit.id) {
                     let msg = site_errors.join("; ");
                     for &idx in indices {
                         let v = &mut verdicts[idx];
@@ -765,10 +806,7 @@ pub fn verify_call_site_preconditions(
                         {
                             continue;
                         }
-                        v.proof_status = ProofStatus::Violated;
-                        v.theorem_names.clear();
-                        v.antt_receipt = None;
-                        v.conjunct_receipts.clear();
+                        invalidate(v);
                         match v.diagnostic {
                             Some(ref mut d) if !d.is_empty() => {
                                 d.push_str("; ");
@@ -892,10 +930,7 @@ pub fn verify_iterator_error_progress(
                         {
                             continue;
                         }
-                        v.proof_status = ProofStatus::Violated;
-                        v.theorem_names.clear();
-                        v.antt_receipt = None;
-                        v.conjunct_receipts.clear();
+                        invalidate(v);
                         match v.diagnostic {
                             Some(ref mut d) if !d.is_empty() => {
                                 d.push_str("; ");
@@ -913,31 +948,6 @@ pub fn verify_iterator_error_progress(
     violated_count
 }
 
-// Display paths are useful in diagnostics, but not as proof edges. Missing
-// hashes, indirect calls and incomplete child graphs leave the boundary open.
-fn collect_proof_edges<'a>(mir: &'a Value, info: &mut FunctionClosureInfo<'a>) -> Option<()> {
-    if mir["is_acyclic"] != true || mir["drop_glue_info"]["has_external_drop"] != false {
-        return None;
-    }
-    for hash in mir["delegated_def_hashes"].as_array()? {
-        info.unresolved_callees.insert(hash.as_str()?);
-    }
-    let glue = &mir["drop_glue_info"];
-    let drops = glue["local_drop_hashes"].as_array()?;
-    if drops.len() != glue["local_drops"].as_array()?.len() {
-        return None;
-    }
-    for hash in drops {
-        info.local_drops.insert(hash.as_str()?);
-    }
-    for key in ["closures", "coroutine_bodies"] {
-        for child in mir[key].as_array()? {
-            collect_proof_edges(&child["mir_safety"], info)?;
-        }
-    }
-    Some(())
-}
-
 /// Apply sound bottom-up SCC/topological call-graph & drop closure across one or more
 /// verified Rust crates. Returns the number of `Conditional` verdicts promoted to `Proved`.
 pub fn apply_workspace_call_graph_closure(
@@ -948,29 +958,50 @@ pub fn apply_workspace_call_graph_closure(
         return 0;
     }
 
-    let mut graph = Graph::new();
     let mut definitions = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    let mut edges = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
-    for report in extractions {
+    for (owner, report) in extractions.iter().enumerate() {
         for unit in &report.units {
             let Some(raw) = report.extraction.functions.get(unit.function_index) else {
                 return 0;
             };
-            let hash = raw.def_hash.as_str();
             if definitions.insert(unit.id.as_str(), raw).is_some() {
                 return 0;
             }
-            let mut info = FunctionClosureInfo::default();
-            info.is_acyclic = collect_proof_edges(&raw.mir_safety, &mut info).is_some();
-            if graph.insert(hash, info).is_some() {
-                ambiguous.insert(hash);
+            owners.insert(raw.def_hash.as_str(), owner);
+            let deps = super::delegations::Delegations::extract(raw);
+            if edges.insert(raw.def_hash.as_str(), deps).is_some() {
+                ambiguous.insert(raw.def_hash.as_str());
             }
         }
     }
-    graph.retain(|hash, _| !ambiguous.contains(hash));
+    edges.retain(|hash, _| !ambiguous.contains(hash));
+
+    // DefPathHash alone identifies a definition path across edits. Require
+    // the exact crate hash rustc used at the call or drop site too.
+    let mut graph = Graph::new();
+    for (&hash, entry) in &edges {
+        let Some(entry) = entry else { continue };
+        let providers_match = entry.edges().all(|(dep, provider)| {
+            let Some(Some(actual)) = edges.get(dep.as_str()) else {
+                return false;
+            };
+            actual.provider == *provider
+                && (owners[hash] == owners[dep.as_str()] || !provider.starts_with("local:"))
+        });
+        let mut info = FunctionClosureInfo {
+            is_acyclic: entry.acyclic && !entry.open_dispatch && providers_match,
+            has_external_drop: entry.unresolved_drop,
+            ..Default::default()
+        };
+        info.unresolved_callees.extend(entry.calls.keys().map(String::as_str));
+        info.local_drops.extend(entry.destructors.keys().map(String::as_str));
+        graph.insert(hash, info);
+    }
 
     let mut proved = BTreeSet::new();
-    let mut terminating = BTreeSet::new();
     for (idx, v) in verdicts.iter().enumerate() {
         let Some(raw) = definitions.get(v.target_id.as_str()) else {
             continue;
@@ -984,9 +1015,6 @@ pub fn apply_workspace_call_graph_closure(
         }
         if v.proof_status == ProofStatus::Proved && v.active_boundaries.is_empty() {
             proved.insert(hash);
-            if v.progress.outcome == ProofStatus::Proved {
-                terminating.insert(hash);
-            }
         } else if is_candidate(v) {
             info.candidates.push(idx);
         }
@@ -1003,28 +1031,12 @@ pub fn apply_workspace_call_graph_closure(
             continue;
         }
         proved.insert(name);
-        let dependencies_terminate = info.dependencies().all(|dep| terminating.contains(dep));
         for &idx in &info.candidates {
-            let raw = definitions[verdicts[idx].target_id.as_str()];
             let v = &mut verdicts[idx];
             v.active_boundaries.clear();
             v.proof_status = ProofStatus::Proved;
-            // C-3 (#504) Tier 0: Acyclic synchronous function whose entire call graph is
-            // acyclic & proved terminating achieves unconditional Tier 0 termination
-            // (independently proved from CFG + call-graph acyclicity; discharged_by_safety == false).
-            if dependencies_terminate
-                && !raw.is_async
-                && raw.coroutines.is_empty()
-                && v.progress.outcome == ProofStatus::Unproved
-                && v.progress.premises.is_empty()
-            {
-                if let Ok(prog) =
-                    crate::classify::build_progress_record(ProofStatus::Proved, Vec::new())
-                {
-                    v.progress = prog;
-                    terminating.insert(name);
-                }
-            }
+            // Closure discharges a safety boundary only. Progress needs
+            // its own checked control-flow and callee derivation.
             let extra = format!(
                 " [B-2 call-graph closure discharged {} callee(s) and {} local drop(s)]",
                 info.unresolved_callees.len(),
@@ -1211,12 +1223,15 @@ mod tests {
     fn edges(calls: &[&str], drops: &[&str]) -> Value {
         json!({
             "is_acyclic": true,
+            "provider_hash": "test-provider",
+            "call_providers": calls.iter().map(|id| (*id, "test-provider")).collect::<BTreeMap<_, _>>(),
             "delegated_def_hashes": calls,
             "closures": [],
             "coroutine_bodies": [],
             "drop_glue_info": {
                 "has_external_drop": false,
                 "local_drops": drops,
+                "drop_providers": drops.iter().map(|id| (*id, "test-provider")).collect::<BTreeMap<_, _>>(),
                 "local_drop_hashes": drops,
             }
         })
@@ -1248,6 +1263,9 @@ mod tests {
             0
         );
         report.extraction.functions[0].mir_safety["delegated_def_hashes"] = json!(["h_leaf"]);
+        report.extraction.functions[0].mir_safety["call_providers"] = json!({"h_leaf": "stale-provider"});
+        assert_eq!(apply_workspace_call_graph_closure(&mut verdicts, &[&report]), 0);
+        report.extraction.functions[0].mir_safety["call_providers"] = json!({"h_leaf": "test-provider"});
         assert_eq!(
             apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
             1
@@ -1298,7 +1316,7 @@ mod tests {
         for i in [0, 1, 3, 4] {
             assert_eq!(verdicts[i].proof_status, ProofStatus::Proved);
             assert!(verdicts[i].active_boundaries.is_empty());
-            assert_eq!(verdicts[i].progress.outcome, ProofStatus::Proved);
+            assert_eq!(verdicts[i].progress.outcome, ProofStatus::Unproved);
             assert!(!verdicts[i].progress.discharged_by_safety);
         }
         assert!(verdicts[1]
@@ -1321,24 +1339,8 @@ mod tests {
         let rep_a = mk_report(
             "crate_a",
             vec![
-                mk_raw_fn(
-                    "crate_a::leaf",
-                    json!({
-                        "is_acyclic": true,
-                        "callee_qualified_names": [],
-                        "verified_sysroot_callees": ["core::option::Option::is_some"],
-                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
-                    }),
-                ),
-                mk_raw_fn(
-                    "crate_a::Handle::drop",
-                    json!({
-                        "is_acyclic": true,
-                        "callee_qualified_names": [],
-                        "verified_sysroot_callees": [],
-                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
-                    }),
-                ),
+                mk_raw_fn("crate_a::leaf", edges(&[], &[])),
+                mk_raw_fn("crate_a::Handle::drop", edges(&[], &[])),
             ],
         );
 
@@ -1605,6 +1607,7 @@ mod tests {
                 mk_raw_fn(
                     "routing::Sharder::shard_of",
                     json!({
+                        "provider_hash": "test-provider",
                         "param_names": ["self", "token"],
                         "call_sites": []
                     }),
@@ -1616,6 +1619,8 @@ mod tests {
                         "call_sites": [{
                             "block": 2,
                             "callee": "routing::Sharder::shard_of",
+                            "callee_def_hash": "h_routing::Sharder::shard_of",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null, "fields": {"msb_ignore": ["0", "255"]}},
                                 {"interval": null}
@@ -1631,6 +1636,8 @@ mod tests {
                         "call_sites": [{
                             "block": 3,
                             "callee": "routing::Sharder::shard_of",
+                            "callee_def_hash": "h_routing::Sharder::shard_of",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null, "fields": {"msb_ignore": ["0", "63"]}},
                                 {"interval": null}
@@ -1642,6 +1649,7 @@ mod tests {
                 mk_raw_fn(
                     "routing::first_candidate",
                     json!({
+                        "provider_hash": "test-provider",
                         "param_names": ["shard", "count"],
                         "call_sites": []
                     }),
@@ -1653,6 +1661,8 @@ mod tests {
                         "call_sites": [{
                             "block": 1,
                             "callee": "routing::first_candidate",
+                            "callee_def_hash": "h_routing::first_candidate",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": ["0", "65535"]},
                                 {"interval": ["1", "65535"]}
@@ -1668,6 +1678,8 @@ mod tests {
                         "call_sites": [{
                             "block": 1,
                             "callee": "routing::first_candidate",
+                            "callee_def_hash": "h_routing::first_candidate",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": ["0", "65535"]},
                                 {"interval": ["1", "65535"]}
@@ -1696,6 +1708,18 @@ mod tests {
             mk_verdict("routing::rel_good_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
         ];
 
+        for (unit, verdict) in rep.units.iter().zip(&mut verdicts) {
+            verdict.target_id.clone_from(&unit.id);
+        }
+        // The same display name on both callers must not conflate their
+        // verdicts. Renaming a displayed callee cannot hide its requirement.
+        rep.extraction.functions[2].qualified_name = rep.extraction.functions[1].qualified_name.clone();
+        rep.extraction.functions[1].mir_safety["call_sites"][0]["callee"] = json!("other");
+        let mut changed = rep.clone();
+        changed.extraction.functions[2].mir_safety["call_sites"][0]["callee_provider"] = json!("changed");
+        let mut valid_caller = [verdicts[2].clone()];
+        assert_eq!(verify_call_site_preconditions(&mut valid_caller, &[&changed]), 1);
+        assert!(valid_caller[0].diagnostic.as_deref().unwrap().contains("provider"));
         let violated = verify_call_site_preconditions(&mut verdicts, &[&rep]);
         assert_eq!(violated, 2);
         assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
@@ -1784,6 +1808,24 @@ mod tests {
     }
 
     #[test]
+    fn coarse_domain_facts_do_not_establish_stronger_bounds() {
+        for requirement in [
+            "timeout.as_secs() > 1",
+            "delay.as_millis() > 0",
+            "delay.as_micros() >= 1",
+            "factor >= 2.5",
+            "1.0 < factor",
+            "flag",
+        ] {
+            let mut parts = Vec::new();
+            parse_requires_conjuncts(requirement, &mut parts);
+            assert_eq!(parts.len(), 1);
+            assert!(!matches!(parts[0], RequiresConjunct::DomainFact { .. }));
+        }
+        assert_eq!(parse_interval_json(&json!([40, 4])), None);
+    }
+
+    #[test]
     fn call_site_preconditions_enforce_duration_and_float_domain_facts() {
         let mk_unit = |idx: usize, id: &str, requires: Vec<&str>| {
             contracts_frontend_rust::RustDefinition {
@@ -1815,6 +1857,7 @@ mod tests {
                 mk_raw_fn(
                     "policy::configure",
                     json!({
+                        "provider_hash": "test-provider",
                         "param_names": ["timeout", "factor"],
                         "call_sites": []
                     }),
@@ -1826,6 +1869,8 @@ mod tests {
                         "call_sites": [{
                             "block": 2,
                             "callee": "policy::configure",
+                            "callee_def_hash": "h_policy::configure",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null},
                                 {"interval": null}
@@ -1841,6 +1886,8 @@ mod tests {
                         "call_sites": [{
                             "block": 2,
                             "callee": "policy::configure",
+                            "callee_def_hash": "h_policy::configure",
+                            "callee_provider": "test-provider",
                             "args": [
                                 {"interval": null, "domain_facts": ["duration_nonzero", "duration_secs_ge1"]},
                                 {"interval": null, "domain_facts": ["float_finite", "float_pos", "float_nonneg"]}
@@ -1863,6 +1910,9 @@ mod tests {
             mk_verdict("policy::good_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
         ];
 
+        for (unit, verdict) in rep.units.iter().zip(&mut verdicts) {
+            verdict.target_id.clone_from(&unit.id);
+        }
         let violated = verify_call_site_preconditions(&mut verdicts, &[&rep]);
         assert_eq!(violated, 1);
         assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);

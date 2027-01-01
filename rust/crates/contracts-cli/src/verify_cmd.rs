@@ -298,6 +298,9 @@ pub fn build_delegated_verify_args(
             "--library-inventory",
         )?);
     }
+    if args.require_progress {
+        sub.push("--require-progress".to_string());
+    }
     if args.cargo_check {
         sub.push("--cargo-check".to_string());
     }
@@ -1407,7 +1410,14 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
+    let progress_failed = args.manifest_path.is_some()
+        && (args.require_progress && receipt.verdicts.is_empty()
+            || receipt.verdicts.iter().any(|v| {
+                v.progress.outcome == ProofStatus::Violated
+                    || (args.require_progress && !v.progress.outcome.is_discharged())
+            }));
     let exit_code = match receipt.overall_status {
+        status if progress_failed && status != ProofStatus::ToolError => ExitCode::GateFailed,
         ProofStatus::Proved
         | ProofStatus::Conditional
         | ProofStatus::NonCallable
@@ -1544,6 +1554,7 @@ required-features = ["extra"]
             "Cargo.toml",
             "--feature-plan",
             "--cargo-check",
+            "--require-progress",
             "--target-dir",
             "build/target",
             "--cache-dir",
@@ -1559,6 +1570,7 @@ required-features = ["extra"]
         let mapped = build_delegated_verify_args(&cli, vargs, root).unwrap();
         assert!(mapped.contains(&"--feature-plan".to_string()));
         assert!(mapped.contains(&"--cargo-check".to_string()));
+        assert!(mapped.contains(&"--require-progress".to_string()));
         assert!(mapped.contains(&"--target-dir".to_string()));
         assert!(mapped.contains(&"/workspace/build/target".to_string()));
         assert!(mapped.contains(&"--cache-dir".to_string()));

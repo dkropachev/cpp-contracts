@@ -6,6 +6,17 @@ pub(super) fn crate_hash(tcx: TyCtxt<'_>, def: DefId) -> Json {
     Json::Str(tcx.crate_hash(def.krate).to_string())
 }
 
+// Executables checked without metadata may have no HIR hashes. rustc
+// cannot compute a crate hash in that mode. Their local calls can only
+// resolve within this extraction, never through a library provider.
+pub(super) fn safety_provider(tcx: TyCtxt<'_>, def: DefId) -> String {
+    if def.is_local() && !tcx.needs_hir_hash() {
+        format!("local:{:016x}", tcx.stable_crate_id(def.krate).as_u64())
+    } else {
+        tcx.crate_hash(def.krate).to_string()
+    }
+}
+
 // macro_backtrace is for diagnostics and suppresses recursive invocations.
 // Keep the complete call-site chain, including coincident source spans.
 pub(super) fn expansion(tcx: TyCtxt<'_>, mut span: Span) -> Vec<Json> {

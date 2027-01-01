@@ -10,6 +10,7 @@ pub mod async_mir;
 pub mod cache;
 pub mod closure;
 pub mod concurrency;
+pub mod delegations;
 pub mod functional;
 pub mod ownership;
 pub mod progress;
