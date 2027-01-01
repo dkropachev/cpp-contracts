@@ -211,6 +211,14 @@ fn check_project(
     Ok(())
 }
 
+// A return proof cannot discharge a permitted unwind. The progress record
+// carries one derivation, so a polling proof cannot also cover a rank claim.
+fn progress_eligible(meta: &ContractMetadata, safety: ProofStatus) -> bool {
+    safety.is_discharged()
+        && meta.exits.as_deref() != Some("unwind")
+        && !(meta.progress.is_some() && meta.decreases.is_some())
+}
+
 /// The record seal cannot establish which program was proved. Recover the
 /// obligation from the fresh extraction before crediting a cache hit.
 pub(super) fn replay(
@@ -219,34 +227,64 @@ pub(super) fn replay(
     calls: Option<String>,
     verdict: &crate::model::TargetVerdict,
 ) -> Result<(), VerifyError> {
-    let bad = || VerifyError::IntegrityViolation(format!(
-        "cached progress is inconsistent with MIR for {}", verdict.target_id
-    ));
-    let is_progress = |s: &str| matches!(s,
-        CFG_RETURNS | "obligations.progress_leads_ok" |
-        "obligations.omission_refutes_progress" | poll::MISSING_POLL);
-    let mut receipts = verdict.conjunct_receipts.iter().filter(|r|
-        r.dual_kernel.shown_theorems.iter().any(|s| is_progress(s)));
+    let bad = || {
+        VerifyError::IntegrityViolation(format!(
+            "cached progress is inconsistent with MIR for {}",
+            verdict.target_id
+        ))
+    };
+    let is_progress = |s: &str| {
+        matches!(
+            s,
+            CFG_RETURNS
+                | "obligations.progress_leads_ok"
+                | "obligations.omission_refutes_progress"
+                | poll::MISSING_POLL
+        )
+    };
+    let mut receipts = verdict
+        .conjunct_receipts
+        .iter()
+        .filter(|r| r.dual_kernel.shown_theorems.iter().any(|s| is_progress(s)));
     let mut names = verdict.theorem_names.iter().filter(|s| is_progress(s));
     if !verdict.progress.outcome.is_discharged() {
         return if receipts.next().is_none() && names.next().is_none() {
             Ok(())
-        } else { Err(bad()) };
+        } else {
+            Err(bad())
+        };
     }
-    if !verdict.proof_status.is_discharged() || meta.exits.as_deref() == Some("unwind") {
+    if !progress_eligible(meta, verdict.proof_status) {
         return Err(bad());
     }
     let project = match verdict.progress.outcome {
-        ProofStatus::Proved if meta.progress.is_none()
-            && meta.decreases.as_deref().is_none_or(|rank|
-                ranked::matches_rank(raw,rank) || (raw.mir_safety["is_acyclic"] == true && calls.is_none())) =>
-                termination::project(raw, calls),
-        ProofStatus::Conditional if meta.decreases.is_none()
-            && verdict.progress.premises.iter().map(String::as_str).eq(TIER1_ASYNC_DEFAULT_PREMISES.iter().copied())
-            && meta.progress.as_ref().is_none_or(|goal| goal.eventually == "Polled" && goal.assumes == verdict.progress.premises)
-            && coroutine_graph_reaches_goal(raw) => poll::project(raw),
+        ProofStatus::Proved
+            if meta.progress.is_none()
+                && meta.decreases.as_deref().is_none_or(|rank| {
+                    ranked::matches_rank(raw, rank)
+                        || (raw.mir_safety["is_acyclic"] == true && calls.is_none())
+                }) =>
+        {
+            termination::project(raw, calls)
+        }
+        ProofStatus::Conditional
+            if meta.decreases.is_none()
+                && verdict
+                    .progress
+                    .premises
+                    .iter()
+                    .map(String::as_str)
+                    .eq(TIER1_ASYNC_DEFAULT_PREMISES.iter().copied())
+                && meta.progress.as_ref().is_none_or(|goal| {
+                    goal.eventually == "Polled" && goal.assumes == verdict.progress.premises
+                })
+                && coroutine_graph_reaches_goal(raw) =>
+        {
+            poll::project(raw)
+        }
         _ => None,
-    }.ok_or_else(bad)?;
+    }
+    .ok_or_else(bad)?;
     let receipt = receipts.next().ok_or_else(bad)?;
     if receipts.next().is_some() || !names.eq(&project.shown_theorems) {
         return Err(bad());
@@ -268,7 +306,10 @@ pub(super) fn explain(
     }
     let facts = &mir["loop_progress"];
     let mut evidence = Vec::new();
-    if facts["backedges"].as_array().is_some_and(|edges| !edges.is_empty()) {
+    if facts["backedges"]
+        .as_array()
+        .is_some_and(|edges| !edges.is_empty())
+    {
         if mir["returns_never"] == true && mir["has_normal_return"] == false {
             evidence.push("declared non-returning loop (!)".to_string());
         }
@@ -278,12 +319,17 @@ pub(super) fn explain(
         evidence.push(format!("declared rank {expr}"));
     }
     if let Some(ranked) = facts["ranked"].as_object() {
-        evidence.push(format!("natural predecessor with lower bound 0, loops {}, call {}",
-            ranked.get("loops").unwrap_or(&Value::Null),ranked.get("recursive_call").unwrap_or(&Value::Null)));
+        evidence.push(format!(
+            "natural predecessor with lower bound 0, loops {}, call {}",
+            ranked.get("loops").unwrap_or(&Value::Null),
+            ranked.get("recursive_call").unwrap_or(&Value::Null)
+        ));
     } else if !verdict.progress.outcome.is_discharged() {
         if let Some(calls) = mir["call_sites"].as_array() {
             for call in calls {
-                if let (Some(block), Some(id)) = (call["block"].as_u64(),call["callee_def_hash"].as_str()) {
+                if let (Some(block), Some(id)) =
+                    (call["block"].as_u64(), call["callee_def_hash"].as_str())
+                {
                     if call["callee_provider"] == mir["provider_hash"] {
                         evidence.push(format!("local call bb{block} to {id}"));
                     }
@@ -292,14 +338,18 @@ pub(super) fn explain(
         }
     }
     if !facts["counterexample"].is_null() {
-        evidence.push(format!("failed step {}",facts["counterexample"]));
+        evidence.push(format!("failed step {}", facts["counterexample"]));
     }
     if !evidence.is_empty() {
         let diagnostic = verdict.diagnostic.get_or_insert_with(String::new);
         if !diagnostic.is_empty() {
             diagnostic.push_str(". ");
         }
-        diagnostic.push_str(&format!("MIR progress {} ({})",verdict.progress.outcome,evidence.join(", ")));
+        diagnostic.push_str(&format!(
+            "MIR progress {} ({})",
+            verdict.progress.outcome,
+            evidence.join(", ")
+        ));
     }
 }
 
@@ -319,6 +369,10 @@ pub fn check_rust_function_progress<E: AnTTExecutor>(
     has_unproved_callees: bool,
     engine: &VerificationEngine<E>,
 ) -> Result<CheckedProgress, VerifyError> {
+    if !progress_eligible(meta, safety_status) {
+        return without_kernel(ProofStatus::Unproved, Vec::new());
+    }
+
     // Tier 2: Explicit per-function / per-trait progress contract
     if let Some(ref prog) = meta.progress {
         if prog.assumes.is_empty() {
@@ -334,12 +388,7 @@ pub fn check_rust_function_progress<E: AnTTExecutor>(
     }
 
     // Tier 1: Automatic async executor defaults (STRICTLY for suspending async fns only!)
-    if (raw.is_async || !raw.coroutines.is_empty())
-        && matches!(
-            safety_status,
-            ProofStatus::Proved | ProofStatus::Conditional
-        )
-    {
+    if raw.is_async || !raw.coroutines.is_empty() {
         let defaults: Vec<String> = TIER1_ASYNC_DEFAULT_PREMISES
             .iter()
             .map(|s| (*s).to_string())
@@ -347,7 +396,7 @@ pub fn check_rust_function_progress<E: AnTTExecutor>(
         return verify_conditional_temporal_progress(raw, engine, &defaults, "Polled");
     }
 
-    if has_unproved_callees || meta.exits.as_deref() == Some("unwind") {
+    if has_unproved_callees {
         return without_kernel(ProofStatus::Unproved, Vec::new());
     }
     termination::check(raw, None, engine)

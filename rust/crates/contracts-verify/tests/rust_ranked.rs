@@ -38,6 +38,13 @@ pub fn positive(x: u32) -> u32 { x }
 pub fn bad_call() -> u32 { positive(0) }
 #[contract(ensures(true))]
 pub fn continual() -> ! { loop {} }
+#[contract(exits(unwind), decreases(n))]
+pub fn changing(mut n:u8) -> u8 { while n > 0 { n -= 1; } n }
+#[contract(exits(unwind))]
+pub async fn scheduled() -> u8 { std::future::ready(7).await }
+#[contract(ensures(true), decreases(n),
+    progress(assumes(runnable_eventually_polled,wake_eventually_delivered),eventually(Polled)))]
+pub async fn two_goals(n: u8, f: impl std::future::Future<Output=u8>) -> u8 { if n == 0 { return n; } f.await }
 "#;
 
 #[test]
@@ -124,7 +131,7 @@ cpp-contracts-macros = {{ path = {macros:?} }}
                 .unwrap()
         };
         let actual = run(Some(&cache));
-        assert_eq!(actual.target_count, 7);
+        assert_eq!(actual.target_count, 10);
         for v in &actual.verdicts {
             let name = v.qualified_name.strip_prefix("descent::").unwrap();
             if name == "bad_call" {
@@ -142,6 +149,11 @@ cpp-contracts-macros = {{ path = {macros:?} }}
                 assert_eq!(filtered.verdicts.len(), 1);
                 assert_eq!(filtered.verdicts[0].progress.outcome, ProofStatus::Unproved);
                 assert_eq!(filtered.verdicts[0].proof_status, ProofStatus::Violated);
+                continue;
+            }
+            if matches!(name, "changing" | "scheduled" | "two_goals") {
+                assert!(v.proof_status.is_discharged(), "{v:?}");
+                assert_eq!(v.progress.outcome, ProofStatus::Unproved, "{v:?}");
                 continue;
             }
             if name == "continual" {

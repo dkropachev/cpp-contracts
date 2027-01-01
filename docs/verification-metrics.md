@@ -50,6 +50,9 @@ violations fail even when the option is absent. A computed source verdict
 stays separate from the gate result. The report preserves the affected
 edges, rank and progress outcome. A declared `!` loop with no normal MIR
 return is identified as non-returning and gets no termination credit.
+An `exits(unwind)` contract leaves progress open. A target that declares
+both `decreases` and `progress` also stays open because a single progress
+record cannot prove both obligations. Clean and cached runs use the same rule.
 
 The compiler records reachable MIR blocks and loop edges in the safety report.
 A `mir_cfg_returns` receipt proves normal return for the covered control flow.
