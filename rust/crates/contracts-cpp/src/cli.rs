@@ -1,4 +1,4 @@
-//! Clean `clap::Args` subcommand tree (`contracts cpp {verify, verify-binary, matrix, pilot, suite, coverage, verify-assets, align-values, gate-methods, decisions, getter-backend}`)
+//! Clean `clap::Args` subcommand tree (`contracts cpp {prepare, verify, verify-binary, matrix, pilot, suite, coverage, verify-assets, align-values, gate-methods, decisions, getter-backend}`)
 //! mounted in `contracts-cli`.
 
 use clap::Subcommand;
@@ -22,7 +22,7 @@ use crate::pilot::{
 };
 use crate::project::CppProjectConfig;
 use crate::suite::{inspect_cpp_core_suite, resolve_cpp_core_area};
-use crate::verify::{run_cpp_full_verification, CppVerifyOptions};
+use crate::verify::{CppVerifyOptions, Outcome, PreparationStage};
 
 /// Top-level `contracts cpp` CLI arguments.
 #[derive(Debug, clap::Args)]
@@ -86,6 +86,14 @@ pub enum Command {
 
     /// Verify repository `.antt` constructive purity, SHA-256 manifests, harnesses, and fixtures.
     VerifyAssets(VerifyAssetsArgs),
+
+    /// Prepare fresh evidence for a later verification. Does not run the release gate.
+    Prepare {
+        #[arg(value_enum)]
+        stage: PreparationStage,
+        #[command(flatten)]
+        inputs: VerificationInputs,
+    },
 
     /// Run complete multi-profile C++ source verification, incremental replay equivalence (#186), and coverage gate (#189).
     Verify(VerifyArgs),
@@ -185,15 +193,21 @@ pub struct VerifyAssetsArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct VerifyArgs {
-    /// Bind checked production images and Rattle correspondence builds from this local JSON plan.
-    #[arg(long)]
-    pub projection_plan: Option<PathBuf>,
+    #[command(flatten)]
+    pub inputs: VerificationInputs,
     /// Restore a trusted production snapshot and recheck its live dependencies.
     #[arg(long, requires = "projection_plan")]
     pub reuse_projections_sha256: Option<String>,
     /// Restore scoped-evidence.json using a digest retained from a trusted prior run.
     #[arg(long)]
     pub reuse_scoped_sha256: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct VerificationInputs {
+    /// Bind checked production images and Rattle correspondence builds from this local JSON plan.
+    #[arg(long)]
+    pub projection_plan: Option<PathBuf>,
     /// Output directory for incremental cache, replay bundles, and consolidated gate report.
     #[arg(long)]
     pub output: PathBuf,
@@ -396,7 +410,24 @@ pub fn execute_with_contracts_dir(
         Command::Suite(sargs) => run_suite(repo_root, sargs, out),
         Command::Coverage(cargs) => run_coverage(repo_root, contracts_dir, cargs, out),
         Command::Pilot(pargs) => run_pilot(repo_root, pargs, out),
-        Command::Verify(vargs) => run_full_verify(repo_root, contracts_dir, vargs, out),
+        Command::Prepare { stage, inputs } => run_verification(
+            repo_root,
+            contracts_dir,
+            inputs,
+            Some(*stage),
+            None,
+            None,
+            out,
+        ),
+        Command::Verify(vargs) => run_verification(
+            repo_root,
+            contracts_dir,
+            &vargs.inputs,
+            None,
+            vargs.reuse_projections_sha256.clone(),
+            vargs.reuse_scoped_sha256.clone(),
+            out,
+        ),
         Command::VerifyBinary(bargs) => run_verify_binary(repo_root, bargs, out),
         Command::Generated(gargs) => run_generated(repo_root, gargs, out),
         Command::Matrix(margs) => run_matrix(repo_root, margs, out),
@@ -520,10 +551,13 @@ fn run_generated(
     Ok(report.total_functional_refutations == 0)
 }
 
-fn run_full_verify(
+fn run_verification(
     repo_root: &Path,
     contracts_dir: Option<&Path>,
-    args: &VerifyArgs,
+    args: &VerificationInputs,
+    preparation: Option<PreparationStage>,
+    reuse_projections_sha256: Option<String>,
+    reuse_scoped_sha256: Option<String>,
     out: &mut impl Write,
 ) -> Result<bool, String> {
     let toolchain = AnTTToolchain::discover().map_err(|e| e.to_string())?;
@@ -531,8 +565,8 @@ fn run_full_verify(
     let opts = CppVerifyOptions {
         contracts_dir: contracts_dir.map(Path::to_path_buf),
         projection_plan: args.projection_plan.clone(),
-        reuse_projections_sha256: args.reuse_projections_sha256.clone(),
-        reuse_scoped_sha256: args.reuse_scoped_sha256.clone(),
+        reuse_projections_sha256,
+        reuse_scoped_sha256,
         work_dir: args.output.clone(),
         max_workers: args.workers.max(1),
         cmake_build_dir: args.cmake_build_dir.clone(),
@@ -540,8 +574,23 @@ fn run_full_verify(
         source_revision: args.source_revision.clone(),
         allow_dirty: args.allow_dirty,
     };
-    let report =
-        run_cpp_full_verification(repo_root, &runner, &opts).map_err(|e| e.to_string())?;
+    let report = match crate::verify::run(repo_root, &runner, &opts, preparation)
+        .map_err(|e| e.to_string())?
+    {
+        Outcome::Verified(report) => report,
+        Outcome::Prepared(receipt) => {
+            let text = if args.json {
+                to_pretty_canonical_json_string(&receipt).map_err(|e| e.to_string())?
+            } else {
+                format!(
+                    "Prepared {:?} snapshot {}. Release gate has not run.",
+                    receipt.stage, receipt.snapshot_sha256
+                )
+            };
+            writeln!(out, "{text}").map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+    };
     if args.json {
         let rendered = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
         writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
