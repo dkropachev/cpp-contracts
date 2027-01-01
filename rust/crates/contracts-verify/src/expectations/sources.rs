@@ -9,6 +9,7 @@ use contracts_frontend_cpp::transitions::{
 pub struct Record {
     targets: Vec<TargetBlock>,
     programs: BTreeMap<String, Program>,
+    pub(super) edited_programs: BTreeMap<(String, mutations::Edit), BTreeMap<String, Program>>,
     model: Option<String>,
     flows: BTreeMap<String, Flow>,
     definitions: Vec<(String, Value)>,
@@ -39,12 +40,13 @@ fn provider_probe(scope: &str) -> Result<(String, String), String> {
         "{}_contracts_providers",
         segments.pop().ok_or("missing scope")?
     );
-    let mut suffix = String::from("\n#include <utility>\n");
+    let mut suffix =
+        String::from("\n#include <utility>\n#include <optional>\n#include <exception>\n");
     for part in &segments {
         suffix.push_str(&format!("namespace {part} {{ "));
     }
     suffix.push_str(&format!(
-        "namespace {probe} {{ using ::std::move; using ::std::exchange; }}"
+        "namespace {probe} {{ using ::std::move; using ::std::exchange; using ::std::make_optional; using ::std::nullopt; using ::std::rethrow_exception; }}"
     ));
     suffix.push_str(&"}".repeat(segments.len()));
     suffix.push('\n');
@@ -63,8 +65,13 @@ fn standard_providers(probe: &Value) -> Result<BTreeSet<(String, String)>, Strin
                 let target = &n["target"];
                 let name = target["name"].as_str().ok_or("unresolved provider")?;
                 if current != Some(name)
-                    || !matches!(name, "move" | "exchange")
-                    || target["kind"] != "FunctionTemplateDecl"
+                    || target["kind"]
+                        != match name {
+                            "move" | "exchange" | "make_optional" => "FunctionTemplateDecl",
+                            "nullopt" => "VarDecl",
+                            "rethrow_exception" => "FunctionDecl",
+                            _ => return Err("unknown standard role".into()),
+                        }
                 {
                     return Err("unrecognized resource provider".into());
                 }
@@ -227,6 +234,7 @@ impl CompilationInputs {
             .collect();
         Ok(Record {
             compiled: BTreeMap::new(),
+            edited_programs: BTreeMap::new(),
             model: binding.resource_model.clone(),
             programs,
             profile: profile.to_owned(),
@@ -400,6 +408,21 @@ fn describe(node: &Value) -> Value {
 }
 
 impl Record {
+    // A witness can involve a constructor or another method outside the
+    // mutated class. Re-resolve all uniquely defined symbols in this AST.
+    fn program_image(&self) -> Result<BTreeMap<String, Program>, String> {
+        let mut image = BTreeMap::new();
+        for (_, decl) in &self.definitions {
+            let Some(p) = decl["id"].as_str().and_then(|id| self.programs.get(id)) else {
+                continue;
+            };
+            if image.insert(p.entry.clone(), p.clone()).is_some() {
+                return Err("ambiguous operation in edited translation unit".into());
+            }
+        }
+        Ok(image)
+    }
+
     // Earlier edits move later declarations. Rebind each sibling in the
     // new AST by ABI identity, type, scope and the adjusted source offset.
     fn edited_peers(
@@ -493,6 +516,7 @@ impl Record {
                             let mut local = CompilationInputs::default();
                             let digest = contracts_schema::sha256_bytes(changed.as_bytes());
                             let mut receipt = json!({"source_sha256":digest});
+                            let mut image = None;
                             match local.record_methods(
                                 root,
                                 binding,
@@ -507,6 +531,9 @@ impl Record {
                                             .map_err(|e| e.to_string())?
                                     );
                                     receipt["flow"] = record.flow_receipt(method)?;
+                                    if binding.resource_model.is_some() {
+                                        image = Some(record.program_image()?);
+                                    }
                                     if record.flow(method)?.gaps.is_empty() {
                                         receipt["peers"] =
                                             record.edited_peers(baseline, method, edit)?;
@@ -525,7 +552,7 @@ impl Record {
                                 }
                                 Err(err) => return Err(err),
                             }
-                            Ok((local, receipt))
+                            Ok((local, receipt, image))
                         })
                     })
                     .collect::<Vec<_>>();
@@ -537,12 +564,16 @@ impl Record {
                     })
                     .collect::<Result<Vec<_>, ScalarError>>()
             })?;
-            for ((method, edit), (local, receipt)) in batch.iter().zip(results) {
+            for ((method, edit), (local, receipt, image)) in batch.iter().zip(results) {
                 for (path, (resolved, digest)) in local.files {
                     if path.canonicalize().map_err(|e| e.to_string())? != resolved {
                         return Err(ScalarError::Invalid("dependency path changed".into()));
                     }
                     inputs.record(&path, &digest)?;
+                }
+                if let Some(programs) = image {
+                    self.edited_programs
+                        .insert((method.symbol.clone(), edit.clone()), programs);
                 }
                 self.compiled
                     .insert((method.symbol.clone(), edit.clone()), receipt);
