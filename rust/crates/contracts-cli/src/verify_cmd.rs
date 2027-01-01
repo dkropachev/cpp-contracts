@@ -681,12 +681,15 @@ fn select_feature_plan_profiles(
     if requested_profile == "default" {
         return Ok(configured);
     }
-    if let Some(found) = configured
-        .iter()
-        .find(|(name, cargo_prof)| name == requested_profile || cargo_prof == requested_profile)
-        .cloned()
-    {
-        return Ok(vec![found]);
+    if let Some(found) = configured.iter().find(|(name, _)| name == requested_profile) {
+        return Ok(vec![found.clone()]);
+    }
+    let mut matches = configured.iter().filter(|(_, cargo)| cargo == requested_profile);
+    if let Some(found) = matches.next() {
+        if matches.next().is_some() {
+            return Err(format!("ambiguous Cargo profile `{requested_profile}`, use a declared profile name"));
+        }
+        return Ok(vec![found.clone()]);
     }
     let declared: Vec<&str> = configured.iter().map(|(n, _)| n.as_str()).collect();
     Err(format!(
@@ -730,6 +733,7 @@ fn apply_verify_dep_env(
 }
 
 mod feature_plan;
+pub(crate) mod reconcile;
 
 fn compiler_digest(
     extraction: &contracts_frontend_rust::RustExtractionReport,
@@ -739,6 +743,9 @@ fn compiler_digest(
     // Bind the complete compiler inventory before closure. Omit transient
     // wrapper nonces and Cargo scratch paths, never the actual function MIR.
     let raw = &extraction.extraction;
+    if raw.instance_ids.is_some() != (dcfg.mode == DriverMode::Build) {
+        return Err(format!("wrong codegen inventory for {}", raw.crate_name));
+    }
     contracts_schema::canonical_json_sha256(&(
         (
             &pinned.sha256,
@@ -758,6 +765,7 @@ fn compiler_digest(
         (&raw.cfg, &raw.features, &dcfg.rustflags, &dcfg.extra_cfgs),
         &raw.functions,
         &raw.compiler_items,
+        &raw.instance_ids,
         &raw.proc_macros,
         &raw.missing_error_sources,
         &raw.events,
@@ -771,11 +779,18 @@ fn rust_build_evidence(
     dcfg: &DriverConfig,
     pkg: &str,
     profile: &str,
+    feature_selection: Option<contracts_verify::evidence::FeatureSelection>,
 ) -> Result<contracts_verify::evidence::RustBuild, String> {
     let raw = &extraction.extraction;
     let compiler_sha256 = compiler_digest(extraction, pinned, dcfg)?;
     Ok(contracts_verify::evidence::RustBuild {
+        feature_selection,
+        dependencies: Vec::new(),
+        resolved_providers: raw.resolved_providers.clone(),
         cargo_profile: dcfg.profile.clone(),
+        cargo_check: dcfg.mode == DriverMode::Check,
+        target_triple: raw.target_triple.clone(),
+        instance_ids: raw.instance_ids.clone(),
         crate_name: raw.crate_name.clone(),
         profile: profile.to_owned(),
         package: pkg.to_owned(),
@@ -789,10 +804,20 @@ fn rust_build_evidence(
             .iter()
             .map(|u| u.annotation.clone())
             .collect(),
+        delegations: extraction
+            .units
+            .iter()
+            .map(|unit| {
+                let f = &raw.functions[unit.function_index];
+                contracts_verify::rust_mir::delegations::Delegations::extract(f).ok_or_else(|| {
+                    format!("incomplete call and drop evidence for {}", f.qualified_name)
+                })
+            })
+            .collect::<Result<_, _>>()?,
     })
 }
 
-fn verify_rust_manifest(
+pub(crate) fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
     args: &VerifyArgs,
@@ -800,7 +825,7 @@ fn verify_rust_manifest(
     toolchain: &AnTTToolchain,
     loaded_cfg: Option<&ContractsConfig>,
     manifest_raw: &Path,
-) -> Result<VerificationReceipt, String> {
+) -> Result<(VerificationReceipt, Option<PhaseTelemetry>), String> {
     let started = Instant::now();
     if args.cargo_check {
         for key in [
@@ -885,30 +910,23 @@ fn verify_rust_manifest(
             engine,
             &args.profile,
         )
-        .map(|r| r.into_receipt())
+        .map(|r| (r.into_receipt(), None))
         .map_err(|e| e.to_string());
     }
 
     // C-1 (#502): Build the `(profile_label, cargo_profile, features, no_default_features)` matrix
     // and track any `#339` excluded/omitted unstable features from `contracts.toml`.
     let mut excluded_unstable_features: Vec<String> = Vec::new();
-    let (profiles, requests) = if args.feature_plan {
+    let (profiles, plans) = if args.feature_plan {
         let mut profiles: Vec<(String, String)> = Vec::new();
-        if let Some(cfg_path) = cli.config.clone().or_else(|| discover_config(root).ok()) {
-            if let Ok(cfg) = load_config(&cfg_path) {
-                if let Some(ref fcfg) = cfg.features {
-                    excluded_unstable_features.extend(fcfg.exclude.iter().cloned());
-                }
-                for (name, pcfg) in &cfg.profiles {
-                    let cp = pcfg.cargo_profile.clone().unwrap_or_else(|| {
-                        if name.contains("release") {
-                            "release".into()
-                        } else {
-                            "dev".into()
-                        }
-                    });
-                    profiles.push((name.clone(), cp));
-                }
+        if let Some(cfg) = loaded_cfg {
+            if let Some(ref fcfg) = cfg.features {
+                excluded_unstable_features.extend(fcfg.exclude.iter().cloned());
+            }
+            for (name, profile) in &cfg.profiles {
+                let cargo = profile.cargo_profile.as_deref()
+                    .or(profile.mode.as_deref()).unwrap_or(name);
+                profiles.push((name.clone(), cargo.to_owned()));
             }
         }
         if profiles.is_empty() {
@@ -916,31 +934,52 @@ fn verify_rust_manifest(
             profiles.push(("rust-release".to_string(), "release".to_string()));
         }
         let profiles = select_feature_plan_profiles(profiles, &args.profile)?;
-        // With Cargo unification probes disabled, only fingerprints and labels
-        // depend on the profile. Share just the projected requests for this run.
-        let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &profiles[0].0)?;
-        (profiles, planned)
+        let plans = profiles.iter().map(|(name, cargo)| {
+            let features = loaded_cfg.and_then(|cfg| cfg.profiles.get(name))
+                .map(|p| p.features.as_slice()).unwrap_or_default();
+            crate::features_cmd::compute_feature_plan_cells(cli, root, cargo, features)
+        }).collect::<Result<Vec<_>, _>>()?;
+        (profiles, plans)
     } else {
         if args.shard.is_some() {
             return Err("--shard is only supported together with --feature-plan".to_string());
         }
-        let cargo_profile = match args.profile.as_str() {
-            "default" | "rust-dev" | "dev" => "dev",
-            "rust-release" | "release" => "release",
-            other => other,
-        };
+        let cargo_profile = loaded_cfg.and_then(|cfg| cfg.profiles.get(&args.profile))
+            .and_then(|p| p.cargo_profile.as_deref().or(p.mode.as_deref()))
+            .unwrap_or(match args.profile.as_str() {
+                "default" | "rust-dev" | "dev" => "dev",
+                "rust-release" | "release" => "release",
+                other => other,
+            });
+        let mut features = loaded_cfg.and_then(|cfg| cfg.profiles.get(&args.profile))
+            .map(|p| p.features.clone()).unwrap_or_default();
+        features.extend_from_slice(&args.features);
+        features.sort();
+        features.dedup();
         (
             vec![(args.profile.clone(), cargo_profile.to_string())],
-            vec![(args.features.clone(), args.no_default_features)],
+            vec![crate::features_cmd::VerificationPlan {
+                fingerprint: String::new(),
+                requests: vec![(features, args.no_default_features)],
+            }],
         )
     };
-    let run_cells = feature_plan::plan(
-        &profiles,
-        &requests,
-        &targets,
-        loaded_cfg,
-        args.shard.as_deref(),
-    )?;
+    // Cargo unification is profile-dependent. Plan each matrix separately,
+    // including its required-feature supplements and shard assignment.
+    let mut run_cells = Vec::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let enabled = feature_plan::enabled_targets(
+            &manifest_path, &profiles[index].1, &plan.requests, &targets,
+        )?;
+        let mut cells = feature_plan::plan(
+            std::slice::from_ref(&profiles[index]),
+            &plan.requests, &targets, &enabled, loaded_cfg, args.shard.as_deref(),
+        )?;
+        for cell in &mut cells {
+            cell.profile = index;
+        }
+        run_cells.extend(cells);
+    }
     let cell_count = run_cells.len();
 
     let work_dir =
@@ -973,7 +1012,7 @@ fn verify_rust_manifest(
 
     for (cell_idx, cell) in run_cells.into_iter().enumerate() {
         let (prof_label, cargo_profile) = &profiles[cell.profile];
-        let (cell_features, cell_no_default) = &requests[cell.request];
+        let (cell_features, cell_no_default) = &plans[cell.profile].requests[cell.request];
         let profile_target_dir = shared_target_root.join(cargo_profile);
         fs::create_dir_all(&shared_target_root).map_err(|e| {
             format!(
@@ -983,7 +1022,7 @@ fn verify_rust_manifest(
         })?;
         let mut cell_verdicts = Vec::new();
         let mut cell_extractions = Vec::new();
-        let mut cell_dep_qnames = BTreeSet::new();
+        let mut cell_dep_ids = BTreeSet::new();
         // Merge profile-configured `cfgs`/`rustflags` from `contracts.toml` with CLI `--cfg` (#530 G-4).
         let mut cell_cfgs: Vec<String> = loaded_cfg
             .and_then(|c| c.profiles.get(prof_label))
@@ -1059,6 +1098,11 @@ fn verify_rust_manifest(
                     "1".to_string(),
                 );
             }
+            // Metadata-only checks have no codegen inventory. Querying mono
+            // items there would require optimized MIR absent from .rmeta.
+            if dcfg.mode == DriverMode::Build {
+                plan.env.insert("CPP_CONTRACTS_RUST_VERIFY_INSTANCES".into(), "1".into());
+            }
             apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
             let extraction = execute_driver_plan(&plan, cargo_profile)
                 .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
@@ -1076,16 +1120,31 @@ fn verify_rust_manifest(
                     cell_features.join("+")
                 }
             );
+            let selection = args.feature_plan.then(|| contracts_verify::evidence::FeatureSelection {
+                plan_sha256: plans[cell.profile].fingerprint.clone(),
+                request: cell.request,
+            });
+            if loaded_cfg.and_then(|c| c.profiles.get(prof_label))
+                .and_then(|p| p.target_triple.as_ref())
+                .is_some_and(|t| t != &extraction.extraction.target_triple)
+            {
+                return Err(format!(
+                    "unexpected compiler target {} for {prof_label} {pkg}",
+                    extraction.extraction.target_triple
+                ));
+            }
             rust_builds.push(rust_build_evidence(
-                &extraction, &pinned, &dcfg, pkg, prof_label,
+                &extraction, &pinned, &dcfg, pkg, prof_label, selection,
             )?);
-            let pkg_verdicts = verify_rust_extraction_verdicts(
-                &extraction,
-                engine,
-                args.target.as_deref(),
-                proof_cache.as_ref(),
-            )
-            .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
+            let pkg_verdicts = if contracts_verify::rust_mir::source::matches_build(
+                &extraction, args.target.as_deref(),
+            ).map_err(|e| e.to_string())? {
+                verify_rust_extraction_verdicts(
+                    &extraction, engine, args.target.as_deref(), proof_cache.as_ref(),
+                ).map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?
+            } else {
+                Vec::new()
+            };
             cell_summaries.push(cell_profile_tag);
             cell_verdicts.extend(pkg_verdicts);
             if args.target.is_none() {
@@ -1095,7 +1154,7 @@ fn verify_rust_manifest(
             }
 
             // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
-            for (_, dep_crate) in &pending_verify_deps {
+            for (requested, dep_crate) in &pending_verify_deps {
                 let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
                 if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
                     let dep_text = read_regular_to_string(&dep_json)
@@ -1107,6 +1166,44 @@ fn verify_rust_manifest(
                         cargo_profile,
                     )
                     .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
+                    if !contracts_verify::rust_mir::source::matches_build(
+                        &dep_report,
+                        args.target.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?
+                    {
+                        continue;
+                    }
+                    let raw = &dep_report.extraction;
+                    let provider = raw.functions.first()
+                        .and_then(|f| f.mir_safety["provider_hash"].as_str())
+                        .filter(|p| !p.is_empty())
+                        .ok_or_else(|| format!("missing compiler provider for {dep_crate}"))?;
+                    if raw.crate_name != *dep_crate || raw.functions.iter().any(|f| {
+                        f.crate_name != *dep_crate || f.mir_safety["provider_hash"] != provider
+                    }) {
+                        return Err(format!("wrong compiler provider for {dep_crate}"));
+                    }
+                    let dependency = contracts_verify::evidence::RustDependency {
+                        package: requested.clone(),
+                        crate_name: raw.crate_name.clone(),
+                        provider: provider.to_owned(),
+                        instance_ids: raw.instance_ids.clone(),
+                        compiler_sha256: compiler_digest(
+                            &dep_report, &pinned, &dcfg,
+                        )?,
+                        target_ids: dep_report.units.iter().map(|u| u.id.clone()).collect(),
+                    };
+                    let parent = rust_builds.last_mut().ok_or("missing parent build")?;
+                    if !parent.resolved_providers.iter().any(|(name, hash)| {
+                        *name == dependency.crate_name && *hash == dependency.provider
+                    }) {
+                        return Err(format!(
+                            "dependency {dep_crate} provider {provider} was not loaded by {pkg} {:?}",
+                            parent.target
+                        ));
+                    }
+                    parent.dependencies.push(dependency);
                     let dep_verdicts = verify_dep_extraction_verdicts(
                         &dep_report,
                         engine,
@@ -1116,9 +1213,7 @@ fn verify_rust_manifest(
                     .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
                     cell_verdicts.extend(dep_verdicts);
                     if args.target.is_none() {
-                        for f in &dep_report.extraction.functions {
-                            cell_dep_qnames.insert(f.qualified_name.clone());
-                        }
+                        cell_dep_ids.extend(dep_report.units.iter().map(|unit| unit.id.clone()));
                         cell_extractions.push(dep_report);
                     }
                 }
@@ -1126,50 +1221,22 @@ fn verify_rust_manifest(
         }
 
         if cell_extractions.len() > 1 && args.target.is_none() {
-            check_workspace_edges(&cell_extractions, &mut cell_verdicts, &cell_dep_qnames);
+            check_workspace_edges(&cell_extractions, &mut cell_verdicts, &cell_dep_ids);
         }
         all_verdicts.extend(cell_verdicts);
     }
 
-    // G-1 (#527): Emit optional sealed incremental budget evaluation report.
-    if let Some(ref budget_path) = args.budget_report {
-        reject_symlink_ancestors(budget_path, None).map_err(|e| {
-            format!(
-                "--budget-report `{}` failed symlink check: {e}",
-                budget_path.display()
-            )
-        })?;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let (hits, misses) = match proof_cache.as_ref() {
-            Some(c) => {
-                let s = c.stats(elapsed_ms as u64);
-                (s.cache_hits as u64, s.cache_misses as u64)
-            }
-            None => (0u64, all_verdicts.len() as u64),
-        };
-        let telemetry = PhaseTelemetry::from_measured(
-            elapsed_ms,
-            peak_rss_kib(),
-            hits,
-            misses,
-            args.no_cache,
-        )
-        .map_err(|e| format!("failed to build phase telemetry: {e}"))?;
-        let thresholds = match loaded_cfg.and_then(|c| c.budgets.as_ref()) {
-            Some(bcfg) => BudgetThresholds::from_config(bcfg)
-                .map_err(|e| format!("invalid contracts.toml [budgets]: {e}"))?,
-            None => BudgetThresholds::default(),
-        };
-        let evaluation = evaluate_incremental_only_budget(&telemetry, &thresholds)
-            .map_err(|e| format!("failed to evaluate incremental budgets: {e}"))?;
-        atomic_write_json(budget_path, &evaluation).map_err(|e| {
-            format!(
-                "failed to write budget report `{}`: {e}",
-                budget_path.display()
-            )
-        })?;
+    let missing = pending_verify_dep_crates(&args.verify_dep, &verified_dep_crates);
+    if !missing.is_empty() {
+        return Err(format!("no compiler extraction for requested dependencies {missing:?}"));
     }
-
+    if let Some(filter) = &args.target {
+        if all_verdicts.is_empty() {
+            return Err(format!(
+                "no extracted Rust definitions matched target filter `{filter}`"
+            ));
+        }
+    }
     let mut suite_label = if args.feature_plan {
         if let Some(ref shard) = args.shard {
             format!(
@@ -1184,14 +1251,14 @@ fn verify_rust_manifest(
                 excluded_unstable_features.len()
             )
         }
-    } else if !args.features.is_empty() || args.no_default_features {
+    } else if !plans[0].requests[0].0.is_empty() || args.no_default_features {
         format!(
             "rust-source:{}:features={}:no_default={}",
             packages.join("+"),
-            if args.features.is_empty() {
+            if plans[0].requests[0].0.is_empty() {
                 "none".to_string()
             } else {
-                args.features.join("+")
+                plans[0].requests[0].0.join("+")
             },
             args.no_default_features
         )
@@ -1208,8 +1275,48 @@ fn verify_rust_manifest(
     } else {
         format!("{}:{}cells", args.profile, cell_summaries.len())
     };
-    VerificationReceipt::build_with_inventory(suite_label, effective_profile, all_verdicts, rust_builds)
-        .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
+    let receipt = VerificationReceipt::build_with_inventory(suite_label, effective_profile, all_verdicts, rust_builds)
+        .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (hits, misses) = match proof_cache.as_ref() {
+        Some(c) => {
+            let s = c.stats(elapsed_ms as u64);
+            (s.cache_hits as u64, s.cache_misses as u64)
+        }
+        None => (0u64, receipt.target_count as u64),
+    };
+    let telemetry = PhaseTelemetry::from_measured(
+        elapsed_ms,
+        peak_rss_kib(),
+        hits,
+        misses,
+        args.no_cache,
+    )
+    .map_err(|e| format!("failed to build phase telemetry: {e}"))?;
+    // G-1 (#527): Emit optional sealed incremental budget evaluation report.
+    if let Some(ref budget_path) = args.budget_report {
+        reject_symlink_ancestors(budget_path, None).map_err(|e| {
+            format!(
+                "--budget-report `{}` failed symlink check: {e}",
+                budget_path.display()
+            )
+        })?;
+        let thresholds = match loaded_cfg.and_then(|c| c.budgets.as_ref()) {
+            Some(bcfg) => BudgetThresholds::from_config(bcfg)
+                .map_err(|e| format!("invalid contracts.toml [budgets]: {e}"))?,
+            None => BudgetThresholds::default(),
+        };
+        let evaluation = evaluate_incremental_only_budget(&telemetry, &thresholds)
+            .map_err(|e| format!("failed to evaluate incremental budgets: {e}"))?;
+        atomic_write_json(budget_path, &evaluation).map_err(|e| {
+            format!(
+                "failed to write budget report `{}`: {e}",
+                budget_path.display()
+            )
+        })?;
+    }
+
+    Ok((receipt, Some(telemetry)))
 }
 
 fn check_workspace_edges(
@@ -1459,7 +1566,7 @@ pub fn run<W1: Write, W2: Write>(
             loaded_cfg.as_ref(),
             manifest_path,
         ) {
-            Ok(r) => r,
+            Ok((r, _)) => r,
             Err(e) => {
                 let _ = writeln!(err, "contracts verify: {e}");
                 return ExitCode::ToolOrIntegrityError;
@@ -1544,7 +1651,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn manifest_feature_requests_are_profile_independent_with_required_bin_features() {
+    fn manifest_feature_plans_bind_the_cargo_profile_and_required_bin_features() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let manifest = root.join("Cargo.toml");
@@ -1581,9 +1688,15 @@ required-features = ["extra"]
             )]
         );
         let cli = Cli::try_parse_from(["contracts", "verify", "--feature-plan"]).unwrap();
-        let plan = |profile| crate::features_cmd::compute_feature_plan_cells(&cli, root, profile);
-        let dev = plan("rust-dev").unwrap();
-        assert_eq!(dev, plan("rust-release").unwrap());
+        let plan = |profile| crate::features_cmd::compute_feature_plan_cells(&cli, root, profile, &[]);
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        assert!(Command::new("cargo").args(["generate-lockfile", "--offline"]).current_dir(root)
+            .status().unwrap().success());
+        let dev_plan = plan("dev").unwrap();
+        let release_plan = plan("release").unwrap();
+        assert_ne!(dev_plan.fingerprint, release_plan.fingerprint);
+        let dev = dev_plan.requests;
+        assert_eq!(dev, release_plan.requests);
         assert!(dev.contains(&(vec![], true)));
         assert!(dev.contains(&(vec![], false)));
         assert!(dev.contains(&(vec!["demo/extra".into()], true)));

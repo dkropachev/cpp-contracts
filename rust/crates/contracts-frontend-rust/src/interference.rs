@@ -1728,6 +1728,9 @@ pub struct FeatureBuildPlan {
     pub component_states_total: usize,
     pub component_states_planned: usize,
     pub planned_builds: Vec<PlannedFeatureBuild>,
+    /// Raw Cargo requests omitted by selection, before proving any equivalence.
+    /// Includes the defaults bit and axes the interference analysis set aside.
+    pub unplanned_raw_requests: usize,
     /// True iff the planned builds cover 100% of every FIM component's truth table
     /// (or the consumer's exact pinned slice in `UserPinned` mode).
     pub mathematically_complete_for_strategy: bool,
@@ -2031,6 +2034,10 @@ pub fn plan_feature_builds(
         dead_axes_eliminated: fim.dead_axes.len(),
         component_states_total,
         component_states_planned,
+        unplanned_raw_requests: fim.raw_requests_per_profile.checked_sub(builds.len())
+            .ok_or_else(|| RustFrontendError::Feature(
+                "distinct planned requests exceed the raw Cargo feature space".into(),
+            ))?,
         planned_builds: builds,
         mathematically_complete_for_strategy: mathematically_complete,
         unexamined_component_states,
@@ -2884,6 +2891,9 @@ pub fn record() {}
         assert_eq!(plan.unexamined_component_states, 0);
         // baseline + default + metrics + tls_a + tls_b + tls_a+tls_b + all-active = 7 builds
         assert_eq!(plan.planned_builds.len(), 7);
+        assert_eq!(plan.unplanned_raw_requests, fim.raw_requests_per_profile - 7);
+        assert!(plan.unplanned_raw_requests > 0);
+        assert_eq!(plan.proof_status, ProofStatus::Unproved);
 
         // User-pinned shrinks to exactly 1 build!
         let usage = UsageConfig {
@@ -2898,6 +2908,7 @@ pub fn record() {}
         let pinned = plan_feature_builds(&fim, &cfg, Some(&usage)).unwrap();
         assert_eq!(pinned.strategy, FeatureStrategy::UserPinned);
         assert_eq!(pinned.planned_builds.len(), 1);
+        assert_eq!(pinned.unplanned_raw_requests, fim.raw_requests_per_profile - 1);
     }
 
     #[test]

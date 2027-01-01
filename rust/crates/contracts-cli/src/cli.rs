@@ -343,6 +343,25 @@ pub struct FeaturesArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FeaturesCommand {
+    /// Reconcile a complete set of Cargo feature shards against the workspace
+    Reconcile {
+        /// Declared Rust profile name
+        #[arg(long)]
+        profile: String,
+
+        /// Raw verification reports, one per shard in increasing order
+        #[arg(long = "report", required = true)]
+        reports: Vec<PathBuf>,
+
+        /// Re-extract source and check the complete proof receipts
+        #[arg(long)]
+        replay: bool,
+
+        /// Cargo artifact directory used to generate the submitted reports
+        #[arg(long, requires = "replay")]
+        target_dir: Option<PathBuf>,
+    },
+
     /// Compute the 5-edge Feature Interference Matrix (AST cfg-support + Cargo unification)
     Analyze {
         /// Cargo profile to probe (`dev` or `release`)
@@ -362,7 +381,7 @@ pub enum FeaturesCommand {
         no_cargo_probe: bool,
     },
 
-    /// Derive the minimal sound build plan and coverage accounting from contracts.toml + FIM
+    /// Plan representative builds and report remaining raw Cargo requests
     Plan {
         /// Cargo profile to plan (`dev` or `release`)
         #[arg(long, default_value = "dev")]
@@ -713,7 +732,7 @@ pub struct CheckArgs {
     pub format: Option<OutputFormat>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct VerifyArgs {
     /// Verification suite or domain (`all`, `verification`, `lifetime`, `async`, `preservation`, or specific domain)
     #[arg(long, default_value = "all")]
@@ -1103,6 +1122,18 @@ pub struct InferSpecsArgs {
 
 #[derive(Debug, Args)]
 pub struct ScorecardArgs {
+    /// Cargo build root used by verify --target-dir. Keeps location-sensitive provider identities stable.
+    #[arg(long)]
+    pub rust_target_dir: Option<PathBuf>,
+
+    /// Measure fresh and warm proof caches during Rust replay, writing per-profile comparisons to JSON.
+    #[arg(long, requires = "rust_target_dir", conflicts_with = "budget")]
+    pub rust_cache_report: Option<PathBuf>,
+
+    /// Emit a compact JSON baseline after replay, keeping every denominator and inventory digest.
+    #[arg(long, conflicts_with_all = ["baseline", "fail_on_regression"])]
+    pub compact_rust_baseline: bool,
+
     /// Path(s) to verification JSON report (`verify-summary.json`, `cpp-full-verification-report.json`, `gate.json`, or Rust `contracts-verification-report`; may be repeated for multi-profile aggregation)
     #[arg(long, required = true)]
     pub verify: Vec<PathBuf>,

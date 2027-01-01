@@ -2,6 +2,7 @@
 //! A saved-field layout alone is insufficient to discharge a progress proof.
 use super::*;
 use rustc_hir::def::DefKind;
+use rustc_middle::ty::print::with_no_trimmed_paths;
 use std::sync::Mutex;
 
 // rustc consumes promoted MIR and replaces yields with return edges.
@@ -19,10 +20,10 @@ pub(super) fn install<const COVERAGE: bool>(config: &mut interface::Config) {
                 .mir_promoted)(tcx, local);
             if (!COVERAGE || cleanup::enabled()) && tcx.is_coroutine(local.to_def_id()) {
                 let body = result.0.borrow();
-                let graph = with_facts(tcx, &body);
+                let graph = with_no_trimmed_paths!(with_facts(tcx, &body));
                 FLOWS.lock().unwrap().entry(local).or_default().extend([
                     ("blocks", graph),
-                    ("await_locals", frame::promoted(tcx, &body)),
+                    ("await_locals", with_no_trimmed_paths!(frame::promoted(tcx, &body))),
                 ]);
             }
             result
@@ -33,16 +34,16 @@ pub(super) fn install<const COVERAGE: bool>(config: &mut interface::Config) {
                 .mir_drops_elaborated_and_const_checked;
             let mir = original(tcx, local);
             if COVERAGE {
-                coverage::snapshot(tcx, local, &mir.borrow());
+                with_no_trimmed_paths!(coverage::snapshot(tcx, local, &mir.borrow()));
             }
             if (!COVERAGE || cleanup::enabled()) && tcx.is_coroutine(local.to_def_id()) {
                 let body = mir.borrow();
                 let mut graphs = vec![
-                    ("poll_blocks", flow_with_frame(tcx, &body, true)),
-                    ("layout", frame::layout(tcx, &body).unwrap_or(Json::Null)),
+                    ("poll_blocks", with_no_trimmed_paths!(flow_with_frame(tcx, &body, true))),
+                    ("layout", with_no_trimmed_paths!(frame::layout(tcx, &body)).unwrap_or(Json::Null)),
                 ];
                 if let Some(drop) = body.coroutine_drop() {
-                    graphs.push(("drop_blocks", flow_with_frame(tcx, drop, true)));
+                    graphs.push(("drop_blocks", with_no_trimmed_paths!(flow_with_frame(tcx, drop, true))));
                 }
                 FLOWS
                     .lock()

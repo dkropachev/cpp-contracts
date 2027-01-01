@@ -19,22 +19,58 @@ pub const VERIFICATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
 /// Receipt kind identifier.
 pub const VERIFICATION_RECEIPT_KIND: &str = "contracts-verification-report";
 
+/// Position in the independently computed plan for this Cargo profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureSelection {
+    pub plan_sha256: String,
+    pub request: usize,
+}
+
+/// Separate rustc invocation emitted by a requested dependency during a
+/// parent Cargo build. Never infer dependency membership from display paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustDependency {
+    pub package: String,
+    pub crate_name: String,
+    pub provider: String,
+    pub compiler_sha256: String,
+    /// rustc symbol and DefPathHash for each monomorphized item, not a proof.
+    /// Absent for metadata-only source checks.
+    pub instance_ids: Option<Vec<(String, String)>>,
+    pub target_ids: Vec<String>,
+}
+
 /// One Cargo invocation in a source verification run. The digest covers
 /// compiler inputs and the extracted functions, independently of the verdicts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RustBuild {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_selection: Option<FeatureSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<RustDependency>,
+    /// Crates actually loaded by this parent rustc invocation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_providers: Vec<(String, String)>,
     pub profile: String,
     pub cargo_profile: String,
-    pub package: String,
+    pub cargo_check: bool,
+    pub target_triple: String,
     pub crate_name: String,
+    pub package: String,
     pub target: Vec<String>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub compiler_sha256: String,
+    /// rustc symbol and DefPathHash for each monomorphized item, not a proof.
+    /// Absent for metadata-only source checks.
+    pub instance_ids: Option<Vec<(String, String)>>,
     pub target_ids: Vec<String>,
     /// Metadata from the same rustc definitions, in target_ids order.
     pub annotations: Vec<Option<contracts_frontend_rust::ContractMetadata>>,
+    pub delegations: Vec<crate::rust_mir::delegations::Delegations>,
 }
 
 /// Deterministic, canonical JSON verification report with SHA-256 integrity seal.

@@ -7588,6 +7588,9 @@ struct ExtractCallbacks {
 
 impl Callbacks for ExtractCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
+        // rustc's default callbacks enable this tracked option. An extraction
+        // must yield the same crate hash as a normal Cargo dependency build.
+        config.opts.trimmed_def_paths = true;
         // Asking for --emit llvm-ir on the command line can force one CGU
         // and disable ThinLTO. Add the observation after option parsing.
         if env::var_os("CPP_CONTRACTS_RUST_LLVM").is_some() && !self.coverage {
@@ -7605,6 +7608,13 @@ impl Callbacks for ExtractCallbacks {
     }
 
     fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        // Evidence uses full paths regardless of diagnostic preferences.
+        rustc_middle::ty::print::with_no_trimmed_paths!(self.extract(tcx))
+    }
+}
+
+impl ExtractCallbacks {
+    fn extract(&mut self, tcx: TyCtxt<'_>) -> Compilation {
         let crate_name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string();
         let target_triple = tcx.sess.opts.target_triple.tuple().to_string();
         let opt_level = format!("{:?}", tcx.sess.opts.optimize);
@@ -7732,11 +7742,25 @@ impl Callbacks for ExtractCallbacks {
             (field, records),
             ("events", events::capture(tcx)),
         ];
+        if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_VERIFY_DEPS").is_some() {
+            // Compiler-loaded providers include indirect dependencies. Cargo
+            // can also build unused and host crates with the requested name.
+            let mut providers: Vec<_> = tcx.crates(()).iter().map(|&krate| {
+                (tcx.crate_name(krate).to_string(), tcx.crate_hash(krate).to_string())
+            }).collect();
+            providers.sort();
+            payload_fields.push(("resolved_providers", Json::Arr(providers.into_iter().map(|(name, hash)| {
+                Json::Arr(vec![Json::Str(name), Json::Str(hash)])
+            }).collect())));
+        }
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some() {
             payload_fields.push(("compiler_items", compiler_items::collect(tcx)));
         }
         if let Some(inventory) = inventory {
             payload_fields.push(("mir_inventory", inventory));
+        }
+        if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_VERIFY_INSTANCES").is_some() {
+            payload_fields.push(("instance_ids", coverage::instance_ids(tcx)));
         }
         if !missing_error_sources.is_empty() {
             payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));

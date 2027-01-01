@@ -135,6 +135,7 @@ contracts boundaries audit-tcb --manifest <PATH> [--attestation <PATH>]... [--de
 
 ```bash
 contracts features analyze [--profile <dev|release>] [--package <PKG>]... [--exclude <FEAT>]... [--no-cargo-probe]
+contracts features reconcile --profile <NAME> --report <SHARD>... --replay [--target-dir <DIR>]
 contracts features plan    [--profile <dev|release>] [--strategy <STRATEGY>] [--package <PKG>]... [--exclude <FEAT>]...
 contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consumer-manifest <CARGO_TOML>] \
                            [--feature <FEAT>]... [--no-default-features] [--unpinned] \
@@ -144,7 +145,8 @@ contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consum
 | Subcommand | Purpose & Fail-Closed Guarantees |
 | --- | --- |
 | `analyze` | Builds the 5-edge Feature Interference Matrix (pre-expansion AST `cfg`-support, out-of-line `#[cfg(test)] mod` resolution, item-scope & trait-coherence edges, live Cargo `--unit-graph` transitive unification & baseline-dep mutations, and conservative `build.rs`/env checks). Eliminates provably dead/forwarding axes and decomposes active axes into connected components (`proof_status = "unproved"`). |
-| `plan` | Derives the minimal sound build plan and component-state coverage accounting from `contracts.toml` `[features]` (and `[usage]` when pinned). Enforces `max_component_size` and `max_builds_per_profile` fail-closed. |
+| `reconcile` | Recompute one declared profile’s live plan and recheck its complete set of Cargo shards. Supply `--report` once per shard in increasing order and use the original Cargo target directory. |
+| `plan` | Derives the representative build plan and component-state coverage accounting from `contracts.toml` `[features]` (and `[usage]` when pinned). Enforces `max_component_size` and `max_builds_per_profile` fail-closed. |
 | `shrink` | Intersects a consumer's pinned feature set (or consumer `Cargo.toml`) and API entrypoints against the live coverage `DependencyGraph` and FIM, shrinking feature configs, reachable definitions, monomorphized instances, and boundary edges to the user's exact slice. Fails closed if any entrypoint matches zero definitions. |
 
 ---
@@ -265,7 +267,7 @@ coverage and executable verification continue to use full builds.
 Rust MIR verification caches only annotated definitions. It derives each unannotated
 verdict directly from the fresh extraction and counts it as a cache miss in
 `--budget-report`, including on warm runs. With `--feature-plan`, verification plans
-feature requests once per invocation. It projects features onto each Cargo target
+feature requests separately for each Cargo profile. It projects features onto each Cargo target
 and compares builds by target, package features, Cargo profile, default feature
 mode, cfgs and Rust flags.
 
@@ -276,9 +278,34 @@ within each partition so a caller and its library callees still have fresh MIR
 in the same cell for call graph analysis. It schedules whole cells on workers,
 assigning the largest groups first, balancing variants of each target
 and then total builds. Use at most as many workers as there are nonempty groups.
-For targets with Cargo `required-features`, the final N requests of the last
-profile also enable any missing required features. Changing N can therefore
+Each planned request includes the declared profile features. For targets with
+Cargo `required-features`, the verifier resolves defaults and forwarded features
+through Cargo’s unit graph. The final N requests of each profile also enable
+any missing required features. Changing N can therefore
 change the extra variants checked for these targets.
+
+For each declared profile, first generate all shards, including `--shard 1/1`
+for a single worker. For example, with two workers, use the following commands.
+
+```sh
+for k in 1 2; do
+  contracts verify --manifest-path Cargo.toml --profile rust-dev --feature-plan \
+    --cargo-check --check-error-sources --shard "$k/2" --target-dir "$PWD/build/cargo" \
+    --json --output "build/shard-$k.json"
+done
+contracts features reconcile --profile rust-dev --replay \
+  --report build/shard-1.json --report build/shard-2.json \
+  --target-dir "$PWD/build/cargo" --format json
+```
+
+Reconciliation checks the live request indices, profile, Cargo targets, required
+features, plan fingerprint and shard membership. It re-extracts the selected
+builds and replays their proofs before reporting per-request coverage.
+Each enabled projection identifies the original shard, physical build,
+request, compiler digest and definition-set digest. A null projection
+identifies a disabled target. `supplemented` identifies an extra build
+with missing required features enabled. `unplanned_raw_requests` counts
+raw requests that the plan left out. Equivalence remains unproved.
 
 Within one Rust verification run, targets that generate identical AnTT projects
 share a successful dual-kernel check. The comparison includes all source files,
@@ -306,7 +333,7 @@ forms of reuse.
 | `--bins`, `--examples`, `--benches`, `--all-targets` | `false` | Include `[[bin]]`, `[[example]]`, `[[bench]]`, or all Cargo target kinds during Rust verification. |
 | `--cfg <LIST>` | none | Comma-separated custom `--cfg` flags forwarded to `rustc` during extraction. |
 | `--features <LIST>` / `--no-default-features` | none / `false` | Comma-separated Cargo features to enable / disable default Cargo features during Rust verification. |
-| `--feature-plan` / `--shard <K/N>` | `false` / none | Execute across the minimal FIM feature cover from `contracts.toml`, optionally sharded deterministically as 1-indexed `K/N`. |
+| `--feature-plan` / `--shard <K/N>` | `false` / none | Execute across the selected FIM feature plan from `contracts.toml`, optionally sharded deterministically as 1-indexed `K/N`. |
 | `--verify-dep <LIST>` | none | Comma-separated pure-Rust dependency crates to extract & verify from the offline Cargo graph. |
 | `--target-dir <DIR>` / `--cache-dir <DIR>` / `--no-cache` | none / `false` | Shared Cargo target directory, content-addressed Rust MIR proof cache, or disable caching & in-run AnTT deduplication. |
 | `--budget-report <PATH>` | none | Write sealed incremental cache & `contracts.toml` budget telemetry JSON. |
@@ -422,7 +449,9 @@ Use `--all-profiles` to require at least one expectation for every configured pr
 ### `scorecard` — 6-Axis Verification Coverage Scorecard
 
 ```bash
-contracts scorecard --verify <PATH> [--matrix <PATH>]... \
+contracts scorecard --verify <PATH>... [--matrix <PATH>]... \
+  [--dep-verify <PATH>]... [--rust-target-dir <DIR>] \
+  [--rust-cache-report <PATH>] [--compact-rust-baseline] \
   [--vc-benchmark <PATH>] \
   [--baseline <PATH>] [--fail-on-regression] [--no-sidecar-scan] \
   [--project <NAME>] [--lang <cpp|rust>] [--output <PATH>] \
@@ -430,6 +459,55 @@ contracts scorecard --verify <PATH> [--matrix <PATH>]... \
 ```
 
 Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 6 axes (Breadth, Depth L0–L4 including `independent_spec_ratio`, `l2_provenance`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, and `unlowered_clause_count`, Liveness/Progress, Trust/Closure, and Integrity/Budgets including `vc_bug_refutation_rate` via `--vc-benchmark`, and Specification Adequacy) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, forged benchmark rates, discharged targets with `unlowered_clause_count > 0`, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, unlowered-clause, `vc_bug_refutation_rate`, progress, closure, replay, or budget regression is detected.
+
+#### Rust inventory replay
+
+Run inside the proof image with `CPP_CONTRACTS_DRIVER_BIN` set to the pinned
+compiler wrapper. For a workspace declaring `rust-dev` and `rust-release`,
+generate one native report per profile and preserve the same Cargo build root.
+
+```sh
+mkdir -p build
+for profile in rust-dev rust-release; do
+  contracts verify --manifest-path Cargo.toml --profile "$profile" --all-targets \
+    --check-error-sources --target-dir "$PWD/build/cargo" --json \
+    --output "build/$profile.json"
+done
+contracts scorecard --verify build/rust-release.json --verify build/rust-dev.json \
+  --rust-target-dir "$PWD/build/cargo" --rust-cache-report build/cache-replay.json \
+  --format json --output build/scorecard.json
+```
+
+The verifier applies the declared Cargo profile, features, cfgs and Rust flags.
+It enumerates workspace libraries, proc macros, binaries, examples and benchmarks
+from Cargo metadata and checks the configured target triple. Every build retains
+its package, crate, target, compiler digest, rustc definition IDs, annotations,
+call and drop identities, and codegen symbols paired with their DefPathHash.
+Use `--cargo-check` for source-only verification. Metadata-only jobs have no
+codegen instance inventory. Dropping the instance inventory of any compiled
+baseline target is a regression, even when all source proofs still pass.
+Neither kind of inventory proves executable preservation.
+
+The scorecard always replays native Rust reports against the current checkout.
+It requires every configured profile exactly once. Report order and the order
+of target rows do not matter. A changed compiler digest, missing or duplicated
+definition, substituted instance, extra build or changed verdict fails before
+aggregation, even when the report has been resealed. The diagnostic identifies
+the profile and affected build or target. The scorecard uses the fresh compiler
+annotations for specification counts. Submit pure-Rust dependency receipts
+separately with `--dep-verify`. Each parent must match its workspace build,
+including features and build mode. The verifier checks the imported crate’s
+hash against the providers rustc loaded in that parent. A dependency counts
+as verified only when every imported variant has unconditional proofs.
+Conditional and outstanding obligations appear in the residuals.
+
+`--rust-cache-report` measures a fresh proof cache and then reuses it with new
+compiler extractions. Both runs must yield the same inventory and proof results.
+It requires `--rust-target-dir` and excludes imported `--budget` reports.
+`--compact-rust-baseline` emits comparison-only JSON retaining the per-build
+totals and target digest. Independent human approval of a requirement must
+come from the trusted integration baseline. A source receipt cannot approve
+its own premises, establish unconditional progress or certify a release.
 
 ---
 

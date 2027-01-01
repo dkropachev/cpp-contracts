@@ -7,6 +7,7 @@ pub use baseline::{compact_baseline, validate_baseline};
 use super::*;
 use contracts_frontend_rust::ContractMetadata;
 use contracts_schema::{is_valid_sha256_hex, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES};
+use contracts_verify::rust_mir::delegations::Delegations;
 use contracts_verify::rust_mir::progress::CFG_RETURNS;
 use contracts_verify::{ActiveBoundary, TargetVerdict, VerificationDomain, VerificationReceipt};
 use std::fmt::Write;
@@ -23,6 +24,7 @@ pub struct RustProfile {
     pub targets: BTreeMap<String, RustTarget>,
     pub counts: Dimensions<Counts>,
     pub specifications: SpecRichnessSummary,
+    pub dependencies: DependencyCounts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,10 @@ pub struct Build {
     pub crate_name: String,
     pub target: Vec<String>,
     pub cargo_profile: String,
+    pub target_triple: String,
+    /// None for a metadata-only cargo check. Counts never grant proof credit.
+    pub instance_count: Option<usize>,
+    pub instances_sha256: Option<String>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub target_count: usize,
@@ -42,6 +48,7 @@ pub struct Build {
 #[serde(deny_unknown_fields)]
 pub struct RustTarget {
     pub compiler_sha256: String,
+    pub delegations: Delegations,
     pub qualified_name: String,
     pub source_file: String,
     pub specification: Specification,
@@ -269,6 +276,7 @@ impl RustTarget {
     fn read(
         v: &TargetVerdict,
         compiler_sha256: String,
+        delegations: Delegations,
         annotation: Option<&ContractMetadata>,
     ) -> Result<Self, GateError> {
         use ProofStatus::{Conditional, Proved};
@@ -462,12 +470,251 @@ impl RustTarget {
             .collect();
         Ok(Self {
             compiler_sha256,
+            delegations,
             qualified_name: v.qualified_name.clone(),
             source_file: v.source_file.clone(),
             specification,
             dimensions,
         })
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyCounts {
+    pub workspace_proved: usize,
+    pub workspace_outstanding: usize,
+    pub provider_mismatch: usize,
+    pub unclassified: usize,
+    pub open_dispatch_targets: usize,
+    pub unresolved_drop_targets: usize,
+}
+
+fn dependencies(targets: &BTreeMap<String, RustTarget>) -> Result<DependencyCounts, GateError> {
+    let mut definitions = BTreeMap::new();
+    for target in targets.values() {
+        let d = &target.delegations;
+        if d.provider.is_empty()
+            || d.definition.is_empty()
+            || definitions.insert(&d.definition, target).is_some()
+        {
+            return Err(invalid(format!(
+                "missing or ambiguous definition {}",
+                d.definition
+            )));
+        }
+    }
+    let mut counts = DependencyCounts::default();
+    for target in targets.values() {
+        let d = &target.delegations;
+        counts.open_dispatch_targets += usize::from(d.open_dispatch);
+        counts.unresolved_drop_targets += usize::from(d.unresolved_drop);
+        for (id, provider) in d.edges() {
+            if id.is_empty() || provider.is_empty() {
+                return Err(invalid("missing dependency identity"));
+            }
+            match definitions.get(id) {
+                None => counts.unclassified += 1,
+                Some(dep)
+                    if dep.delegations.provider != *provider
+                        || (provider.starts_with("local:")
+                            && target.compiler_sha256 != dep.compiler_sha256) =>
+                {
+                    counts.provider_mismatch += 1
+                }
+                Some(dep) if dep.dimensions.safety.status == ProofStatus::Proved => {
+                    counts.workspace_proved += 1
+                }
+                Some(_) => counts.workspace_outstanding += 1,
+            }
+        }
+    }
+    Ok(counts)
+}
+
+/// Coverage for one retained feature request. The same definition may occur
+/// again under a different request. Only definitions built together in this
+/// cell may discharge each other's dependencies.
+#[derive(Debug, Serialize)]
+pub struct FeatureCoverage {
+    pub request: usize,
+    pub target_count: usize,
+    pub unsafe_assumptions: BTreeMap<String, String>,
+    pub targets_sha256: String,
+    pub counts: Dimensions<Counts>,
+    pub specifications: SpecRichnessSummary,
+    pub dependencies: DependencyCounts,
+}
+
+/// Check a feature receipt independently of the plan. The CLI also checks
+/// exactly which builds the live plan assigned to this shard.
+pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCoverage>, GateError> {
+    receipt
+        .verify_integrity()
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut verdicts = receipt.verdicts.iter();
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    for cell in receipt
+        .rust_builds
+        .chunk_by(|a, b| a.feature_selection == b.feature_selection)
+    {
+        let request = cell[0]
+            .feature_selection
+            .as_ref()
+            .ok_or_else(|| invalid("missing feature selection"))?
+            .request;
+        if !seen.insert(request) {
+            return Err(invalid("repeated feature request"));
+        }
+        let mut targets = BTreeMap::new();
+        let mut counts = Dimensions::default();
+        let mut specifications = SpecRichnessSummary::default();
+        let mut unsafe_assumptions = BTreeMap::new();
+        for build in cell {
+            let n = build.target_ids.len();
+            if !build.dependencies.is_empty()
+                || n == 0
+                || build.delegations.len() != n
+                || build.annotations.len() != n
+            {
+                return Err(invalid("incomplete feature build"));
+            }
+            for (i, id) in build.target_ids.iter().enumerate() {
+                let v = verdicts
+                    .next()
+                    .ok_or_else(|| invalid("missing feature verdict"))?;
+                if id.trim().is_empty() || *id != v.target_id || targets.contains_key(id) {
+                    return Err(invalid(format!(
+                        "unmatched or duplicate feature target {id}"
+                    )));
+                }
+                let annotation = build.annotations[i].as_ref();
+                let row = RustTarget::read(
+                    v,
+                    build.compiler_sha256.clone(),
+                    build.delegations[i].clone(),
+                    annotation,
+                )?;
+                if let Some(ub) = annotation.and_then(|a| a.unsafe_boundary.as_ref()) {
+                    unsafe_assumptions.insert(id.clone(), ub.id.clone());
+                }
+                counts.record(&row.dimensions);
+                row.specification.record(&mut specifications);
+                targets.insert(id.clone(), row);
+            }
+        }
+        result.push(FeatureCoverage {
+            request,
+            unsafe_assumptions,
+            target_count: targets.len(),
+            targets_sha256: canonical_json_sha256(&targets)?,
+            counts,
+            specifications,
+            dependencies: dependencies(&targets)?,
+        });
+    }
+    if result.is_empty() || verdicts.next().is_some() {
+        return Err(invalid("empty or unmatched feature inventory"));
+    }
+    Ok(result)
+}
+
+/// A package may contain library, binary, and benchmark builds. Only rustc
+/// invocations explicitly requested as dependencies contribute imports.
+pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<String>), GateError> {
+    let mut crates = BTreeMap::<String, (usize, usize)>::new();
+    let mut imports = BTreeSet::new();
+    let mut receipts = BTreeSet::new();
+    for value in reports {
+        let report = VerificationReceipt::deserialize(value)?;
+        report
+            .verify_integrity()
+            .map_err(|e| invalid(e.to_string()))?;
+        if !receipts.insert(report.receipt_sha256)
+            || report.violated_count != 0
+            || report.unproved_count != 0
+            || report.tool_error_count != 0
+            || report.unlowered_clause_count != 0
+        {
+            return Err(invalid("duplicate or failed Rust dependency report"));
+        }
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut verdicts = report.verdicts.iter();
+        let mut consume = |ids: &[String]| -> Result<(usize, usize), GateError> {
+            let mut conditional = 0;
+            let mut outstanding = 0;
+            for id in ids {
+                let v = verdicts
+                    .next()
+                    .ok_or_else(|| invalid("missing Cargo verdict"))?;
+                if id.trim().is_empty() || *id != v.target_id || !seen.insert(id.clone()) {
+                    return Err(invalid("mismatched or repeated Cargo target"));
+                }
+                match v.proof_status {
+                    ProofStatus::Proved => {}
+                    ProofStatus::Conditional => conditional += 1,
+                    _ => outstanding += 1,
+                }
+            }
+            Ok((conditional, outstanding))
+        };
+        for build in report.rust_builds {
+            if build.feature_selection.is_some()
+                || !contracts_schema::is_valid_sha256_hex(&build.compiler_sha256)
+                || build.target_ids.len() != build.annotations.len()
+                || build.target_ids.len() != build.delegations.len()
+                || consume(&build.target_ids)?.1 != 0
+            {
+                return Err(invalid("incomplete dependency parent build"));
+            }
+            for dep in build.dependencies {
+                if dep.crate_name.is_empty()
+                    || dep.package.replace('-', "_") != dep.crate_name
+                    || !names.insert(dep.crate_name.clone())
+                    || dep.provider.trim().is_empty()
+                    || dep.target_ids.is_empty()
+                    || !contracts_schema::is_valid_sha256_hex(&dep.compiler_sha256)
+                {
+                    return Err(invalid("missing or duplicate dependency compiler evidence"));
+                }
+                if !build
+                    .resolved_providers
+                    .contains(&(dep.crate_name.clone(), dep.provider.clone()))
+                    || !imports.insert((
+                        build.profile.clone(),
+                        build.compiler_sha256.clone(),
+                        dep.crate_name.clone(),
+                        dep.provider.clone(),
+                    ))
+                {
+                    return Err(invalid(format!(
+                        "unresolved or repeated provider {} for dependency {} in {} {:?}",
+                        dep.provider, dep.crate_name, build.package, build.target
+                    )));
+                }
+                // A crate contributes once and only when every imported
+                // provider in every requested build is unconditional.
+                let (conditional, outstanding) = consume(&dep.target_ids)?;
+                let totals = crates.entry(dep.crate_name).or_default();
+                totals.0 += conditional;
+                totals.1 += outstanding;
+            }
+        }
+        if names.is_empty() || verdicts.next().is_some() {
+            return Err(invalid("missing or unmatched dependency inventory"));
+        }
+    }
+    let verified = crates.values().filter(|n| **n == (0, 0)).count();
+    let residual = crates
+        .into_iter()
+        .filter(|(_, counts)| *counts != (0, 0))
+        .map(|(name, (conditional, outstanding))| {
+            format!("{name} ({conditional} conditional, {outstanding} outstanding)")
+        })
+        .collect();
+    Ok((verified, residual))
 }
 
 /// Join by the compiler identity. Neither the diagnostic display name nor the
@@ -492,7 +739,12 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         let mut seen = BTreeSet::new();
         let mut builds = BTreeMap::new();
         for build in &receipt.rust_builds {
-            if build.profile != *name
+            if build.feature_selection.is_some()
+                || !build.dependencies.is_empty()
+                || build.delegations.len() != build.target_ids.len()
+                || build.target_triple.trim().is_empty()
+                || build.cargo_check != build.instance_ids.is_none()
+                || build.profile != *name
                 || build.cargo_profile.trim().is_empty()
                 || build.package.trim().is_empty()
                 || build.crate_name.trim().is_empty()
@@ -514,6 +766,13 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 crate_name: build.crate_name.clone(),
                 target: build.target.clone(),
                 cargo_profile: build.cargo_profile.clone(),
+                target_triple: build.target_triple.clone(),
+                instance_count: build.instance_ids.as_ref().map(Vec::len),
+                instances_sha256: build
+                    .instance_ids
+                    .as_ref()
+                    .map(canonical_json_sha256)
+                    .transpose()?,
                 features: build.features.clone(),
                 no_default_features: build.no_default_features,
                 target_count: build.target_ids.len(),
@@ -525,10 +784,15 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
             {
                 return Err(invalid(format!("duplicate compiler digest in {name}")));
             }
-            for (id, annotation) in build.target_ids.iter().zip(&build.annotations) {
+            for ((id, links), annotation) in build
+                .target_ids
+                .iter()
+                .zip(&build.delegations)
+                .zip(&build.annotations)
+            {
                 if id.trim().is_empty()
                     || inventory
-                        .insert(id, (&build.compiler_sha256, annotation.as_ref()))
+                        .insert(id, (&build.compiler_sha256, links, annotation.as_ref()))
                         .is_some()
                 {
                     return Err(invalid(format!(
@@ -541,13 +805,14 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         let mut counts = Dimensions::default();
         let mut specifications = SpecRichnessSummary::default();
         for verdict in &receipt.verdicts {
-            let (digest, annotation) = inventory.remove(&verdict.target_id).ok_or_else(|| {
-                invalid(format!(
-                    "unmatched or duplicate target {} in {name}",
-                    verdict.target_id
-                ))
-            })?;
-            let target = RustTarget::read(verdict, digest.clone(), annotation)?;
+            let (digest, links, annotation) =
+                inventory.remove(&verdict.target_id).ok_or_else(|| {
+                    invalid(format!(
+                        "unmatched or duplicate target {} in {name}",
+                        verdict.target_id
+                    ))
+                })?;
+            let target = RustTarget::read(verdict, digest.clone(), links.clone(), annotation)?;
             target.specification.record(&mut specifications);
             counts.record(&target.dimensions);
             builds
@@ -572,6 +837,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 receipt_sha256: receipt.receipt_sha256,
                 target_count: targets.len(),
                 targets_sha256: canonical_json_sha256(&targets)?,
+                dependencies: dependencies(&targets)?,
                 builds,
                 targets,
                 counts,
@@ -602,6 +868,12 @@ pub(super) fn render(card: &VerificationScorecard) -> String {
             profile.target_count, profile.receipt_sha256
         );
         render_counts(&mut out, &profile.counts);
+        let deps = &profile.dependencies;
+        let _ = writeln!(out,
+            "\nWorkspace calls and drops have {} unconditional safety proofs, {} outstanding obligations and {} provider mismatches. {} edges have no matching workspace definition. {} targets have unresolved dispatch and {} have unresolved drop glue.",
+            deps.workspace_proved, deps.workspace_outstanding, deps.provider_mismatch, deps.unclassified,
+            deps.open_dispatch_targets, deps.unresolved_drop_targets);
+
         for (digest, build) in &profile.builds {
             let _ = writeln!(out,
                 "\nBuild `{digest}` ({} targets)\n\n`{} {} {}` for crate `{}`, features `{}`, default features {}\n",
@@ -664,6 +936,56 @@ pub(super) fn compare(
             regressions.push(format!("missing Rust profile {name}"));
             continue;
         };
+        // The compiler digest itself changes between build and check. Match
+        // Cargo targets by package and selector before comparing availability.
+        let compiled = now
+            .builds
+            .values()
+            .filter(|b| b.instance_count.is_some())
+            .map(|b| (&b.package, &b.target))
+            .collect::<BTreeSet<_>>();
+        for build in prior.builds.values() {
+            if build.instance_count.is_some()
+                && !compiled.contains(&(&build.package, &build.target))
+            {
+                regressions.push(format!(
+                    "{name} {} {} lost its codegen instance inventory",
+                    build.package,
+                    build.target.join(" ")
+                ));
+            }
+        }
+        // Removing a call also removes its proof obligation. Only an
+        // increase in unresolved edges is a dependency regression.
+        let a = &now.dependencies;
+        let b = &prior.dependencies;
+        for (label, after, before) in [
+            (
+                "workspace obligations",
+                a.workspace_outstanding,
+                b.workspace_outstanding,
+            ),
+            (
+                "provider mismatches",
+                a.provider_mismatch,
+                b.provider_mismatch,
+            ),
+            ("unclassified dependencies", a.unclassified, b.unclassified),
+            (
+                "open dispatch targets",
+                a.open_dispatch_targets,
+                b.open_dispatch_targets,
+            ),
+            (
+                "unresolved drop targets",
+                a.unresolved_drop_targets,
+                b.unresolved_drop_targets,
+            ),
+        ] {
+            if after > before {
+                regressions.push(format!("{name} {label} increased from {before} to {after}"));
+            }
+        }
         if now.target_count < prior.target_count {
             regressions.push(format!(
                 "{name} inventory decreased from {} to {}",

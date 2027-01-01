@@ -1251,6 +1251,48 @@ pub fn resolve_units(
     workspace_root: &Path,
     env_overrides: &BTreeMap<String, String>,
 ) -> Result<CargoUnitGraph, RustFrontendError> {
+    resolve_selected_units(command, workspace_root, env_overrides, false)
+}
+
+/// Cargo's plural selectors omit targets whose required features are inactive.
+/// This consults the same resolver as the subsequent verification build, even
+/// when a package has no library and every executable is gated.
+pub fn target_enabled(
+    manifest: &Path,
+    profile: &str,
+    package: &str,
+    target: &crate::driver::RustTargetKind,
+    features: &[String],
+    defaults: bool,
+) -> Result<bool, RustFrontendError> {
+    use crate::driver::RustTargetKind;
+    let (selector, kind, name) = match target {
+        RustTargetKind::Lib => return Ok(true),
+        RustTargetKind::Bin(name) => ("--bins", "bin", name),
+        RustTargetKind::Example(name) => ("--examples", "example", name),
+        RustTargetKind::Bench(name) => ("--benches", "bench", name),
+    };
+    let root = manifest.parent().ok_or_else(|| RustFrontendError::Feature("missing manifest root".into()))?;
+    let mut command = library_command(
+        manifest, &root.join("build/.probe"), &[package.to_owned()], profile,
+        features, defaults, None,
+    )?;
+    let flag = command.iter_mut().find(|s| *s == "--lib")
+        .ok_or_else(|| RustFrontendError::Feature("missing library selector".into()))?;
+    *flag = selector.to_owned();
+    let graph = resolve_selected_units(&command, root, &BTreeMap::new(), true)?;
+    Ok(graph.roots.iter().any(|&i| {
+        let target = &graph.units[i].target;
+        target.name == *name && target.kind.iter().any(|k| k == kind)
+    }))
+}
+
+fn resolve_selected_units(
+    command: &[String],
+    workspace_root: &Path,
+    env_overrides: &BTreeMap<String, String>,
+    allow_no_targets: bool,
+) -> Result<CargoUnitGraph, RustFrontendError> {
     let Some((program, rest)) = command.split_first() else {
         return Err(RustFrontendError::Feature(
             "resolve_units requires a non-empty Cargo command".into(),
@@ -1275,6 +1317,9 @@ pub fn resolve_units(
     }
 
     let mut graph: CargoUnitGraph = serde_json::from_slice(&output.stdout)?;
+    if allow_no_targets && graph.version == 1 && graph.roots.is_empty() && graph.units.is_empty() {
+        return Ok(graph);
+    }
     if graph.version != 1 || graph.roots.is_empty() {
         return Err(RustFrontendError::Feature(
             "unsupported Cargo unit graph".into(),
