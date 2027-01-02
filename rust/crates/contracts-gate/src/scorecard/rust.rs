@@ -733,18 +733,37 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
     let mut imports = BTreeSet::new();
     let mut separate = BTreeSet::new();
     let mut receipts = BTreeSet::new();
+    let mut failed = Vec::new();
     for value in reports {
         let report = VerificationReceipt::deserialize(value)?;
         report
             .verify_integrity()
             .map_err(|e| invalid(e.to_string()))?;
-        if !receipts.insert(report.receipt_sha256)
-            || report.violated_count != 0
+        if !receipts.insert(report.receipt_sha256.clone()) {
+            return Err(invalid(format!(
+                "duplicate Rust dependency report {}",
+                report.receipt_sha256
+            )));
+        }
+        if report.tool_error_count != 0
+            || report.verdicts.iter().any(|v| {
+                v.proof_status.is_declaration_discharged()
+                    || v.progress.outcome == ProofStatus::ToolError
+            })
+        {
+            return Err(invalid(format!(
+                "invalid Rust dependency verdict in {}",
+                report.receipt_sha256
+            )));
+        }
+        // A failed proof is meaningful only once every report has passed the
+        // inventory checks. A later integrity error takes precedence.
+        if report.violated_count != 0
             || report.unproved_count != 0
-            || report.tool_error_count != 0
+            || report.unsupported_count != 0
             || report.unlowered_clause_count != 0
         {
-            return Err(invalid("duplicate or failed Rust dependency report"));
+            failed.push(report.receipt_sha256);
         }
         let mut names = BTreeSet::new();
         let mut seen = BTreeSet::new();
@@ -776,10 +795,10 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
                 || build.target_ids.len() != build.annotations.len()
                 || build.target_ids.len() != build.delegations.len()
                 || build.target_ids.len() != build.structured.len()
-                || consume(&build.target_ids)?.1 != 0
             {
                 return Err(invalid("incomplete dependency parent build"));
             }
+            consume(&build.target_ids)?;
             for dep in build.dependencies {
                 if dep.crate_name.is_empty()
                     || dep.package.replace('-', "_") != dep.crate_name
@@ -798,12 +817,7 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
                             "invalid compiled-only provider {} for {}", dep.provider, dep.crate_name
                         )));
                     }
-                    let (conditional, outstanding) = consume(&dep.target_ids)?;
-                    if outstanding != 0 {
-                        return Err(invalid(format!(
-                            "incomplete compiled-only dependency {}", dep.crate_name
-                        )));
-                    }
+                    let (conditional, _) = consume(&dep.target_ids)?;
                     if conditional != 0 {
                         separate.insert(format!(
                             "{} (compiled only, {conditional} conditional, provider {})",
@@ -838,6 +852,9 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
         if names.is_empty() || verdicts.next().is_some() {
             return Err(invalid("missing or unmatched dependency inventory"));
         }
+    }
+    if !failed.is_empty() {
+        return Err(GateError::FailedRustDependencyProofs(failed));
     }
     let verified = crates.values().filter(|n| **n == (0, 0)).count();
     let residual = crates

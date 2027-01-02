@@ -1,4 +1,4 @@
-//! Fail-closed error types for `contracts-gate` (mapped to ExitCode::ToolOrIntegrityError = 2).
+//! Fail-closed error types for `contracts-gate`.
 
 use contracts_boundaries::BoundaryError;
 use contracts_incremental::IncrementalError;
@@ -7,7 +7,7 @@ use contracts_sidecar::SidecarError;
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Tool, integrity, symlink, tamper, or configuration error (CLI exit 2).
+/// Invalid inputs and tool errors use CLI exit 2. Failed proof obligations use exit 1.
 #[derive(Debug, Error)]
 pub enum GateError {
     #[error(transparent)]
@@ -24,6 +24,9 @@ pub enum GateError {
 
     #[error("integrity error: {0}")]
     Integrity(String),
+
+    #[error("Rust dependency proofs failed for receipts {0:?}")]
+    FailedRustDependencyProofs(Vec<String>),
 
     #[error("invalid input: {0}")]
     InvalidInput(String),

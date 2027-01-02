@@ -626,6 +626,20 @@ Missing dependencies or duplicate reports fail the check. Conditional
 dependency coverage retains its premises and cannot discharge a workspace
 call by name.
 
+If a replayed dependency group fails verification, the command exits with
+code 1 and writes neither a scorecard nor a compact baseline. A tool error,
+duplicate report, invalid seal or mismatch with a fresh build takes precedence
+and exits with code 2. Neither case overwrites an existing scorecard.
+
+With `--format json`, read the single diagnostic object on stderr.
+`reasons` includes earlier workspace and policy failures even when aggregation
+stops. Each entry in `dependency_failures` identifies the matched group,
+parent package, profile and receipt digest. For each failed target it also
+includes the compiler target ID, qualified name, source file, proof status,
+reason and verifier diagnostic. Only reports that match fresh compiler
+evidence supply these entries. The separate `--rust-cache-report` can
+retain valid timing measurements even when proof obligations fail.
+
 The report marks a separately compiled dependency with `compiled_only`.
 Its targets and proof obligations stay in the receipt. The CLI verifies
 those targets in isolation and excludes them from parent call resolution

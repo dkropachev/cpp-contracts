@@ -27,7 +27,7 @@ fn check_group_count(config: &ContractsConfig, supplied: usize) -> Result<(), St
 fn replay_dependencies(
     config: &ContractsConfig,
     paths: &[std::path::PathBuf],
-    failures: &mut Vec<String>,
+    diagnostics: &mut Diagnostics,
     mut rebuild: impl FnMut(&str) -> Result<VerificationReceipt, String>,
 ) -> Result<Vec<Value>, String> {
     let mut submitted = BTreeMap::new();
@@ -46,21 +46,51 @@ fn replay_dependencies(
         }
     }
     let mut checked = Vec::new();
+    let policy = config.rust_checks.as_ref().cloned().unwrap_or_default();
+    let mut mismatches = Vec::new();
     for (name, group) in &config.rust_dependencies {
         let fresh = rebuild(name).map_err(|e| format!("rust_dependencies.{name}: {e}"))?;
         if submitted.remove(&fresh.receipt_sha256).as_ref() != Some(&fresh) {
-            return Err(format!(
+            mismatches.push(format!(
                 "no matching report for rust_dependencies.{name} ({} {}, dependencies {:?}, expected receipt {})",
                 group.package, group.profile, group.dependencies, fresh.receipt_sha256
             ));
+            continue;
         }
-        let policy = config.rust_checks.as_ref().cloned().unwrap_or_default();
-        failures.extend(
-            rust_checks::proof_failures(&fresh, &policy)
-                .into_iter()
-                .map(|s| format!("rust_dependencies.{name} {s}")),
-        );
+        // Only expose target details from a matched, independently rebuilt receipt.
+        let targets: BTreeMap<_, _> = fresh
+            .verdicts
+            .iter()
+            .map(|v| (v.target_id.as_str(), v))
+            .collect();
+        rust_checks::check_proofs(&fresh, &policy, |id, reason| {
+            let row = id.and_then(|id| targets.get(id));
+            let target = id.unwrap_or("group");
+            let detail = row
+                .and_then(|v| v.diagnostic.as_deref())
+                .unwrap_or_default();
+            diagnostics.failures.push(format!(
+                "rust_dependencies.{name} {} {target} {reason} {detail}",
+                group.profile
+            ));
+            diagnostics.dependency_failures.push(json!({
+                "group": name,
+                "parent_package": group.package,
+                "profile": group.profile,
+                "receipt_sha256": fresh.receipt_sha256,
+                "target_id": id,
+                "qualified_name": row.map(|v| &v.qualified_name),
+                "source_file": row.map(|v| &v.source_file),
+                "proof_status": row.map(|v| v.proof_status),
+                "unlowered_clause_count": row.map(|v| v.unlowered_clause_count),
+                "reason": reason,
+                "diagnostic": row.and_then(|v| v.diagnostic.as_deref()),
+            }));
+        });
         checked.push(serde_json::to_value(fresh).map_err(|e| e.to_string())?);
+    }
+    if !mismatches.is_empty() {
+        return Err(mismatches.join("\n"));
     }
     if !submitted.is_empty() {
         return Err("unexpected dependency reports".into());
@@ -73,13 +103,15 @@ pub(super) fn check(
     verify: &mut Value,
     args: &ScorecardArgs,
     matrix: Option<&Value>,
-    failures: &mut Vec<String>,
+    diagnostics: &mut Diagnostics,
 ) -> Result<BTreeMap<String, BudgetEvaluation>, String> {
+    let failures = &mut diagnostics.failures;
     let dependencies = &args.dep_verify;
     let target_dir = args.rust_target_dir.as_deref();
     let cache_report = args.rust_cache_report.as_deref();
     let require_specializations = args.require_rust_specializations;
     let require_memory = args.require_rust_memory;
+    let require_budgets = args.require_rust_budgets || args.require_rust_complete;
     let root = resolve_root(cli)?;
     let config = try_load_optional_config(cli, &root)?
         .filter(|cfg| cfg.project.language == ProjectLanguage::Rust && !cfg.profiles.is_empty())
@@ -216,6 +248,12 @@ pub(super) fn check(
                 .unwrap_or_default();
             let evaluation = evaluate_budgets(&cold, Some(&warm), None, &thresholds)
                 .map_err(|e| e.to_string())?;
+            if require_budgets && !evaluation.passed {
+                failures.push(format!(
+                    "{name} budget failed: {}",
+                    evaluation.violations.join(", ")
+                ));
+            }
             measurements.insert(
                 name,
                 json!({
@@ -235,7 +273,7 @@ pub(super) fn check(
         let cache = work.path().join("proofs");
         let engine = make_engine()?
             .with_check_error_sources(config.lints.as_ref().is_some_and(|l| l.check_error_sources));
-        let checked = replay_dependencies(&config, dependencies, failures, |group| {
+        let checked = replay_dependencies(&config, dependencies, diagnostics, |group| {
             let args = VerifyArgs {
                 dependency_group: Some(group.to_owned()),
                 target_dir: target_dir.map(Path::to_owned),
@@ -264,6 +302,43 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_baseline_cannot_run_regressions_or_release_checks() {
+        use clap::Parser;
+        let command = [
+            "contracts",
+            "scorecard",
+            "--verify",
+            "input.json",
+            "--format",
+            "json",
+            "--rust-target-dir",
+            "target",
+            "--rust-cache-report",
+            "timings.json",
+            "--compact-rust-baseline",
+        ];
+        assert!(Cli::try_parse_from(command).is_ok());
+        for flags in [
+            &["--baseline", "base.json"][..],
+            &["--fail-on-regression"],
+            &["--rust-limits", "limits.json"],
+            &[
+                "--baseline",
+                "base.json",
+                "--fail-on-regression",
+                "--require-rust-complete",
+            ],
+        ] {
+            let error = Cli::try_parse_from(command.iter().chain(flags)).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn cache_replay_requires_the_build_root_and_rejects_imported_timings() {

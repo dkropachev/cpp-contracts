@@ -528,6 +528,40 @@ max_peak_memory_kib = 4194304
     );
     let metrics: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
     assert_eq!(metrics["rust-dev"]["budget"]["passed"], false);
+    let candidate = root.join("candidate.json");
+    fs::write(&candidate, "preserve this baseline").unwrap();
+    let (out, diagnostic) = invoke(
+        &[
+            "scorecard",
+            "--verify",
+            workspace.to_str().unwrap(),
+            "--rust-target-dir",
+            target,
+            "--rust-cache-report",
+            cache.to_str().unwrap(),
+            "--dep-verify",
+            basic,
+            "--dep-verify",
+            extra,
+            "--require-rust-budgets",
+            "--compact-rust-baseline",
+            "--output",
+            candidate.to_str().unwrap(),
+        ],
+        ExitCode::GateFailed,
+    );
+    assert!(
+        diagnostic.contains("rust-dev budget failed"),
+        "{diagnostic}"
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        fs::read_to_string(candidate).unwrap(),
+        "preserve this baseline"
+    );
+    let (_, mixed) = replay(&[basic, basic], ExitCode::ToolOrIntegrityError);
+    assert!(mixed.contains("duplicate dependency report"), "{mixed}");
+    assert!(mixed.contains("rust-dev budget failed"), "{mixed}");
 
     fs::write(
         &manifest,
