@@ -7,6 +7,7 @@ pub mod check_cmd;
 pub mod cli;
 pub mod container;
 mod decisions;
+mod test_intent;
 mod projection;
 pub mod doctor_cmd;
 pub mod exec_cmd;
@@ -255,6 +256,8 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
         Commands::Expectations {
             stage,
+            test_source,
+            compilation_database,
             replay,
             all_profiles,
             rust_coverage,
@@ -263,9 +266,19 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
             use contracts_gate::expectations::{assess_with_databases, baseline_path, Stage};
             let result = (|| -> Result<_, String> {
                 let root = resolve_root(cli)?;
-                let cfg = contracts_schema::load_config(&root.join("contracts.toml"))
-                    .map_err(|e| e.to_string())?;
+                if !matches!(stage, E::Discover) && test_source.is_some() {
+                    return Err("test discovery inputs require expectations discover".into());
+                }
                 let stage = match stage {
+                    E::Discover => {
+                        if *all_profiles || rust_coverage.is_some() || cli.contracts_dir.is_some() {
+                            return Err("discover requires only the test compilation context".into());
+                        }
+                        let (Some(source), Some(database)) = (test_source, compilation_database) else {
+                            return Err("discover requires --test-source and --compilation-database".into());
+                        };
+                        return test_intent::discover(&root, source, database, replay.as_deref(), cli.format, out);
+                    }
                     E::Inventory => Stage::Inventory,
                     E::Validate => Stage::Validate,
                     E::Approvals => Stage::Approvals,
@@ -273,6 +286,8 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     E::Verify => Stage::Verify,
                     E::Mutate => Stage::Mutate,
                 };
+                let cfg = contracts_schema::load_config(&root.join("contracts.toml"))
+                    .map_err(|e| e.to_string())?;
                 if cli.contracts_dir.is_some() {
                     return Err("expectations require the target checkout's own project and sidecars".into());
                 }

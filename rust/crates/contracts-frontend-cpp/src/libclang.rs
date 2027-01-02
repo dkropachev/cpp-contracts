@@ -633,6 +633,31 @@ fn detect_clang_resource_dir() -> Option<String> {
     None
 }
 
+const CX_CURSOR_NAMESPACE: c_uint = 22;
+const CX_CURSOR_LINKAGE_SPEC: c_uint = 23;
+const CX_CURSOR_TRANSLATION_UNIT: c_uint = 350;
+
+mod test_intent;
+pub use test_intent::{TestAssertion, TestDiscovery};
+
+struct TuGuard<'a> {
+    vt: &'a ClangVtable,
+    index: CXIndex,
+    tu: CXTranslationUnit,
+}
+impl Drop for TuGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.tu.is_null() {
+                (self.vt.clang_disposeTranslationUnit)(self.tu);
+            }
+            if !self.index.is_null() {
+                (self.vt.clang_disposeIndex)(self.index);
+            }
+        }
+    }
+}
+
 impl LibClang {
     /// Discover the candidate `libclang.so` path without loading it.
     pub fn find_library_path(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -854,72 +879,8 @@ impl LibClang {
             });
         }
 
-        let args = entry.arguments_for_profile(profile, self.identity.resource_dir.as_deref());
-        let c_file = CString::new(entry.file.to_string_lossy().as_bytes()).map_err(|_| {
-            CppFrontendError::Extraction("source path contains NUL byte".to_string())
-        })?;
-        let c_args: Vec<CString> = args
-            .iter()
-            .map(|a| {
-                CString::new(a.as_bytes()).map_err(|_| {
-                    CppFrontendError::Extraction("compiler argument contains NUL byte".to_string())
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let c_arg_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-
-        let index = unsafe { (self.vt.clang_createIndex)(0, 0) };
-        if index.is_null() {
-            return Err(CppFrontendError::Extraction(
-                "libclang clang_createIndex returned NULL".to_string(),
-            ));
-        }
-
-        let mut tu: CXTranslationUnit = ptr::null_mut();
-        let err_code = unsafe {
-            (self.vt.clang_parseTranslationUnit2)(
-                index,
-                c_file.as_ptr(),
-                c_arg_ptrs.as_ptr(),
-                c_arg_ptrs.len() as c_int,
-                ptr::null_mut(),
-                0,
-                0,
-                &mut tu,
-            )
-        };
-
-        struct TuGuard<'a> {
-            vt: &'a ClangVtable,
-            index: CXIndex,
-            tu: CXTranslationUnit,
-        }
-        impl Drop for TuGuard<'_> {
-            fn drop(&mut self) {
-                unsafe {
-                    if !self.tu.is_null() {
-                        (self.vt.clang_disposeTranslationUnit)(self.tu);
-                    }
-                    if !self.index.is_null() {
-                        (self.vt.clang_disposeIndex)(self.index);
-                    }
-                }
-            }
-        }
-        let _guard = TuGuard {
-            vt: &self.vt,
-            index,
-            tu,
-        };
-
-        if err_code != 0 || tu.is_null() {
-            return Err(CppFrontendError::LibClangParse {
-                file: entry.file.clone(),
-                code: err_code,
-                message: "clang_parseTranslationUnit2 failed".to_string(),
-            });
-        }
-
+        let (guard, _) = self.parse_translation_unit(entry, profile, 0)?;
+        let tu = guard.tu;
         let mut file_cache = TuFileCache::default();
         let diagnostics = self.collect_diagnostics(tu, scope, &mut file_cache);
         self.verify_in_scope_inclusions(tu, &entry.file, scope, &mut file_cache)?;
@@ -961,6 +922,64 @@ impl LibClang {
         Ok(result)
     }
 
+    fn parse_translation_unit(
+        &self,
+        entry: &CompileCommandEntry,
+        profile: &ProfileSpec,
+        options: c_uint,
+    ) -> Result<(TuGuard<'_>, Vec<String>), CppFrontendError> {
+        let args = entry.arguments_for_profile(profile, self.identity.resource_dir.as_deref());
+        let c_file = CString::new(entry.file.to_string_lossy().as_bytes()).map_err(|_| {
+            CppFrontendError::Extraction("source path contains NUL byte".to_string())
+        })?;
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| {
+                CString::new(a.as_bytes()).map_err(|_| {
+                    CppFrontendError::Extraction("compiler argument contains NUL byte".to_string())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let c_arg_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+
+        let index = unsafe { (self.vt.clang_createIndex)(0, 0) };
+        if index.is_null() {
+            return Err(CppFrontendError::Extraction(
+                "libclang clang_createIndex returned NULL".to_string(),
+            ));
+        }
+
+        let mut tu: CXTranslationUnit = ptr::null_mut();
+        let err_code = unsafe {
+            (self.vt.clang_parseTranslationUnit2)(
+                index,
+                c_file.as_ptr(),
+                c_arg_ptrs.as_ptr(),
+                c_arg_ptrs.len() as c_int,
+                ptr::null_mut(),
+                0,
+                options,
+                &mut tu,
+            )
+        };
+
+        let guard = TuGuard {
+            vt: &self.vt,
+            index,
+            tu,
+        };
+
+        if err_code != 0 || tu.is_null() {
+            return Err(CppFrontendError::LibClangParse {
+                file: entry.file.clone(),
+                code: err_code,
+                message: "clang_parseTranslationUnit2 failed".to_string(),
+            });
+        }
+
+        Ok((guard, args))
+    }
+
     /// Like `extract_with_selected_headers`, additionally verifying whether
     /// `exchange` call sites inside `exchange_targets` resolve to system-header
     /// `::std::exchange` (rejecting shadowed/user-defined `exchange` templates).
@@ -996,72 +1015,10 @@ impl LibClang {
             ));
         }
 
-        let args = entry.arguments_for_profile(profile, self.identity.resource_dir.as_deref());
-        let c_file = CString::new(entry.file.to_string_lossy().as_bytes()).map_err(|_| {
-            CppFrontendError::Extraction("source path contains NUL byte".to_string())
-        })?;
-        let c_args: Vec<CString> = args
-            .iter()
-            .map(|a| {
-                CString::new(a.as_bytes()).map_err(|_| {
-                    CppFrontendError::Extraction("compiler argument contains NUL byte".to_string())
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let c_arg_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-
-        let index = unsafe { (self.vt.clang_createIndex)(0, 0) };
-        if index.is_null() {
-            return Err(CppFrontendError::Extraction(
-                "libclang clang_createIndex returned NULL".to_string(),
-            ));
-        }
-
-        let mut tu: CXTranslationUnit = ptr::null_mut();
-        let err_code = unsafe {
-            (self.vt.clang_parseTranslationUnit2)(
-                index,
-                c_file.as_ptr(),
-                c_arg_ptrs.as_ptr(),
-                c_arg_ptrs.len() as c_int,
-                ptr::null_mut(),
-                0,
-                CX_TU_DETAILED_PREPROCESSING_RECORD,
-                &mut tu,
-            )
-        };
-
-        struct TuGuard<'a> {
-            vt: &'a ClangVtable,
-            index: CXIndex,
-            tu: CXTranslationUnit,
-        }
-        impl Drop for TuGuard<'_> {
-            fn drop(&mut self) {
-                unsafe {
-                    if !self.tu.is_null() {
-                        (self.vt.clang_disposeTranslationUnit)(self.tu);
-                    }
-                    if !self.index.is_null() {
-                        (self.vt.clang_disposeIndex)(self.index);
-                    }
-                }
-            }
-        }
-        let _guard = TuGuard {
-            vt: &self.vt,
-            index,
-            tu,
-        };
-
-        if err_code != 0 || tu.is_null() {
-            return Err(CppFrontendError::LibClangParse {
-                file: entry.file.clone(),
-                code: err_code,
-                message: "clang_parseTranslationUnit2 failed".to_string(),
-            });
-        }
-
+        let (guard, args) = self.parse_translation_unit(
+            entry, profile, CX_TU_DETAILED_PREPROCESSING_RECORD,
+        )?;
+        let tu = guard.tu;
         let mut file_cache = TuFileCache::default();
 
         // 1. Collect diagnostics.
@@ -1646,7 +1603,6 @@ impl LibClang {
     ) -> Result<Vec<ContextEntry>, CppFrontendError> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
-        const CX_CURSOR_LINKAGE_SPEC: c_uint = 23;
         while parent.kind != 0 {
             if parent.kind == CX_CURSOR_LINKAGE_SPEC {
                 let next = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
@@ -2040,10 +1996,7 @@ impl LibClang {
     fn is_system_std_decl(&self, mut decl: CXCursor, expected_name: &str) -> bool {
         const CX_CURSOR_UNEXPOSED_DECL: c_uint = 1;
         const CX_CURSOR_FUNCTION_DECL: c_uint = 8;
-        const CX_CURSOR_NAMESPACE: c_uint = 22;
-        const CX_CURSOR_LINKAGE_SPEC: c_uint = 23;
         const CX_CURSOR_FUNCTION_TEMPLATE: c_uint = 30;
-        const CX_CURSOR_TRANSLATION_UNIT: c_uint = 350;
 
         let tpl = unsafe { (self.vt.clang_getSpecializedCursorTemplate)(decl) };
         if tpl.kind != 0 && tpl.kind < 70 {
@@ -2058,9 +2011,16 @@ impl LibClang {
         if self.cursor_spelling(decl) != expected_name {
             return false;
         }
+        self.system_namespaces(decl)
+            .and_then(|mut parents| parents.pop())
+            .as_deref() == Some("std")
+    }
+
+    /// Return namespaces from the declaration outwards, skipping linkage specifications.
+    fn system_namespaces(&self, decl: CXCursor) -> Option<Vec<String>> {
         let decl_loc = unsafe { (self.vt.clang_getCursorLocation)(decl) };
         if unsafe { (self.vt.clang_Location_isInSystemHeader)(decl_loc) } == 0 {
-            return false;
+            return None;
         }
         let mut parents = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(decl) };
@@ -2070,15 +2030,15 @@ impl LibClang {
                 continue;
             }
             if parent.kind != CX_CURSOR_NAMESPACE {
-                return false;
+                return None;
             }
             parents.push(self.cursor_spelling(parent));
             parent = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
         }
         if parent.kind != CX_CURSOR_TRANSLATION_UNIT {
-            return false;
+            return None;
         }
-        parents.last().map(String::as_str) == Some("std")
+        Some(parents)
     }
 
     fn is_system_std_exchange(&self, cursor: CXCursor) -> bool {

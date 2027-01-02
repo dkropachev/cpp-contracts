@@ -37,6 +37,37 @@ the ordered AST, dependency digest and source digest. Neither an AST match nor
 a changed digest establishes a relation between pre-state and post-state.
 Missing transition semantics continue to block release.
 
+## Discover assertions in a test build
+
+Use a test translation unit and its actual build database. This also works
+on an older checkout without a manifest, sidecars or a contracts configuration.
+
+```sh
+contracts expectations discover --test-source tests/check.cpp \
+  --compilation-database build/compile_commands.json > /tmp/assertions.json
+contracts expectations discover --test-source tests/check.cpp \
+  --compilation-database build/compile_commands.json --replay /tmp/assertions.json
+```
+
+Choose one compilation command per test file. Run each configuration
+separately. Keep the report outside the checkout so the Git status stays
+stable. For historical comparisons, check out each revision separately
+and generate its own database. Compare the recorded invocations and
+locations and retain disagreements for human review.
+
+Discovery pairs a macro expansion in the selected file with its resolved
+call in the Clang AST. It recognizes glibc `__assert_fail` and the Boost.Test
+`report_assertion` and `check_frwd` functions from system headers. An assertion
+disabled by the build, a different framework or a call in an included file
+can leave the list empty. A wrapper can represent several calls at one site.
+
+Each lead includes the source span, invocation, resolved function identities
+and a revision digest. Replay checks a fresh extraction, including compiler
+identity, arguments, dependency digest, database and Git provenance when
+available. The leads describe test intent only. Review the setup, trigger
+and observed outcome before proposing a property. Discovery confers no
+reachability, approval, mutation detection or release credit.
+
 ## Review and acceptance
 
 1. Run `contracts expectations inventory` to inspect each entry and its review digest. Discovery scans independently attributed, RFC and regression postconditions separately from the manifest. Matching source, sidecar and binding IDs identify review leads. Inferred clauses earn no discovery credit.
