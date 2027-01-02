@@ -127,10 +127,10 @@ pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
     let TyKind::Ref(_, wrapper, mode) = *body.local_decls[root.result].ty.kind() else {
         return None;
     };
-    if !by_pin
-        || !mode.is_mut()
-        || !matches!(wrapper.kind(), TyKind::Adt(adt, _) if adt.is_struct())
-    {
+    let TyKind::Adt(wrapper, _) = *wrapper.kind() else {
+        return None;
+    };
+    if !by_pin || !mode.is_mut() || !wrapper.is_struct() {
         return None;
     }
 
@@ -139,10 +139,14 @@ pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
     let Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) = project.value else {
         return None;
     };
-    let [Deref, Field(field, _)] = place.projection.as_ref() else {
+    let [Deref, Field(field, ty)] = place.projection.as_ref() else {
         return None;
     };
-    if place.local != root.result
+    let TyKind::Adt(state, _) = *ty.kind() else {
+        return None;
+    };
+    if !state.is_enum()
+        || place.local != root.result
         || project.args != [project.local]
         || !inherent(tcx, project.method, pin, "new")
     {
@@ -203,6 +207,8 @@ pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
 
     let callee = inner.implementation;
     Some(Json::obj(vec![
+        ("wrapper", Json::Str(coverage::id(tcx, wrapper.did()))),
+        ("state", Json::Str(coverage::id(tcx, state.did()))),
         ("field", Json::Uint(field.index() as u128)),
         ("poll_block", cleanup::block(project.next)),
         ("callee", Json::Str(coverage::id(tcx, callee))),

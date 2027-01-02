@@ -90,7 +90,7 @@ fn variant(tcx: TyCtxt<'_>, rhs: &Rvalue<'_>, adt: DefId) -> Option<(usize, DefI
     (id == adt).then(|| (v.index(), tcx.adt_def(id).variant(v).def_id))
 }
 
-pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<(DefId, Json)> {
     let poll = tcx.lang_items().future_poll_fn()?;
     if body.arg_count != 2
         || body.basic_blocks.len() > 512
@@ -324,7 +324,7 @@ pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
     if constructors.len() != sources.len() {
         return None;
     }
-    Some(Json::obj(vec![
+    let machine = Json::obj(vec![
         ("terminal", index(end)),
         ("variant_count", index(adt.variants().len())),
         ("take", index(take.index())),
@@ -343,5 +343,6 @@ pub(super) fn capture<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
             ),
         ),
         ("blocks", Json::Arr(blocks.into_values().collect())),
-    ]))
+    ]);
+    Some((adt.did(), machine))
 }
