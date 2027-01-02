@@ -316,6 +316,9 @@ pub fn build_delegated_verify_args(
     if args.cargo_check {
         sub.push("--cargo-check".to_string());
     }
+    if args.require_specializations {
+        sub.push("--require-specializations".to_string());
+    }
     if args.require_closed_calls {
         sub.push("--require-closed-calls".to_string());
     }
@@ -889,10 +892,18 @@ fn rust_build_evidence(
     pkg: &str,
     profile: &str,
     feature_selection: Option<contracts_verify::evidence::FeatureSelection>,
+    specialization_engine: Option<&VerificationEngine<AnTTRunner>>,
 ) -> Result<contracts_verify::evidence::RustBuild, String> {
     let raw = &extraction.extraction;
     let compiler_sha256 = compiler_digest(extraction, pinned, dcfg)?;
+    let specializations = specialization_engine
+        .map(|engine| {
+            contracts_verify::rust_mir::specialization::verify(extraction, engine, &compiler_sha256)
+                .map_err(|e| format!("failed to verify {pkg} specializations: {e}"))
+        })
+        .transpose()?;
     Ok(contracts_verify::evidence::RustBuild {
+        specializations,
         feature_selection,
         dependencies: Vec::new(),
         resolved_providers: raw.resolved_providers.clone(),
@@ -1289,6 +1300,9 @@ pub(crate) fn verify_rust_manifest(
                 if dcfg.mode == DriverMode::Build {
                     plan.env.insert("CPP_CONTRACTS_RUST_VERIFY_INSTANCES".into(), "1".into());
                 }
+                if args.require_specializations {
+                    plan.env.insert("CPP_CONTRACTS_RUST_SPECIALIZATIONS".into(), "1".into());
+                }
                 apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
                 if !compiled_only.is_empty() {
                     // The parent inventory is required even after Cargo has
@@ -1349,6 +1363,7 @@ pub(crate) fn verify_rust_manifest(
                     };
                     let build = rust_build_evidence(
                         &extraction, pinned, &dcfg, pkg, prof_label, selection,
+                        args.require_specializations.then_some(engine),
                     )?;
                     Ok((build, cell_profile_tag, pkg_verdicts, extraction, dcfg))
                 };
@@ -1859,9 +1874,26 @@ pub fn run<W1: Write, W2: Write>(
                 b.boundary_id == contracts_verify::rust_mir::closure::DELEGATED_BOUNDARY_ID
             })
         }));
+    let mut instances_open = args.require_specializations && receipt.rust_builds.is_empty();
+    if args.require_specializations {
+        for build in &receipt.rust_builds {
+            if !build.specializations.as_ref().is_some_and(|s| s.complete()) {
+                instances_open = true;
+                let reason = build
+                    .specializations
+                    .as_ref()
+                    .map_or_else(|| "missing inventory".to_owned(), |s| s.first_open());
+                let _ = writeln!(
+                    err,
+                    "contracts verify: open specialization in {} {} {:?}: {reason}",
+                    build.profile, build.package, build.target
+                );
+            }
+        }
+    }
     let mut exit_code = match receipt.overall_status {
         ProofStatus::ToolError => ExitCode::ToolOrIntegrityError,
-        _ if budget_failed || progress_failed || calls_open => ExitCode::GateFailed,
+        _ if budget_failed || progress_failed || calls_open || instances_open => ExitCode::GateFailed,
         ProofStatus::Proved
         | ProofStatus::Conditional
         | ProofStatus::NonCallable
@@ -2145,6 +2177,7 @@ required-features = ["extra"]
             "--benches",
             "--all-targets",
             "--require-closed-calls",
+            "--require-specializations",
             "--cfg",
             "custom_unstable,extra_flag",
         ])
@@ -2158,6 +2191,7 @@ required-features = ["extra"]
         assert!(mapped.contains(&"--benches".to_string()));
         assert!(mapped.contains(&"--all-targets".to_string()));
         assert!(mapped.contains(&"--require-closed-calls".to_string()));
+        assert!(mapped.contains(&"--require-specializations".to_string()));
         assert!(mapped.contains(&"--cfg".to_string()));
         assert!(mapped.contains(&"custom_unstable,extra_flag".to_string()));
     }

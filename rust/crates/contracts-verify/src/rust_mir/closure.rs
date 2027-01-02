@@ -1246,6 +1246,7 @@ mod tests {
                 codegen_outputs: Vec::new(),
                 codegen_instances: None,
                 instance_ids: None,
+                specializations: None,
                 compiler_items: Vec::new(),
                 missing_error_sources: Vec::new(),
             },

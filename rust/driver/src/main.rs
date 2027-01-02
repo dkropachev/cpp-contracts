@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 mod boundaries;
+mod scalar_calls;
 mod box_checks;
 mod external;
 mod atomic;
@@ -2018,6 +2019,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("value", Json::Uint(0)),
                         ])));
                         self.lower_block(target.ok_or("missing drop continuation")?, local_env, visiting)
+                    } else if scalar_calls::unsigned_saturating_sub(self.tcx, self.body, &term.kind) {
+                        let dest = destination.as_local().ok_or("projected saturating subtraction")?;
+                        let value = self.saturating_difference(&args[0].node, &args[1].node, &local_env, term.source_info.span)?;
+                        local_env.insert(dest, SymVal::Expr(value));
+                        self.lower_block(target.ok_or("missing saturating subtraction continuation")?, local_env, visiting)
                     } else if nonzero_get(self.tcx, self.body, &term.kind) {
                         let dest = destination.as_local().ok_or("projected NonZero result")?;
                         let value = self.eval_operand(&args[0].node, &local_env, term.source_info.span)?;
@@ -2509,9 +2515,13 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let span = term.source_info.span;
                         let slot = self.fresh_slot();
                         let ty = output_type(self.tcx, self.body.local_decls[destination.local].ty);
-                        let values = args
-                            .iter()
-                            .map(|arg| {
+                        let projected = if let [arg] = args.as_ref() {
+                            self.shared_record_arguments(*callee_def_id, &arg.node, &local_env)
+                        } else { None };
+                        let values = if let Some(fields) = projected {
+                            fields
+                        } else {
+                            args.iter().map(|arg| {
                                 if let Operand::Copy(p) | Operand::Move(p) = &arg.node {
                                     if p.projection.is_empty() {
                                         match local_env.get(&p.local) {
@@ -2534,7 +2544,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 }
                                 self.eval_operand(&arg.node, &local_env, arg.span)
                             })
-                            .collect::<Result<Vec<_>, _>>()?;
+                            .collect::<Result<Vec<_>, _>>()?
+                        };
                         local_env.insert(destination.local, SymVal::Expr(Json::obj(vec![
                             ("op", Json::Str("call-result".into())),
                             ("slot", Json::Str(slot.clone())),
@@ -2762,6 +2773,7 @@ fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> 
                 let callee_path = tcx.def_path_str(*callee_def_id);
                 let krate = tcx.crate_name(callee_def_id.krate).to_string();
                 if Some(*callee_def_id) == tcx.lang_items().slice_len_fn()
+                    || scalar_calls::unsigned_saturating_sub(tcx, body, &bb_data.terminator().kind)
                     || nonzero_get(tcx, body, &bb_data.terminator().kind) {
                     continue;
                 }
@@ -6299,7 +6311,8 @@ fn extract_mir_safety<'tcx>(
                         // B-3 (#501) + WS-2: Relational/interval precondition discharge for
                         // `split_at`/`split_at_mut` (`mid <= slice.len`) and non-zero chunk/window
                         // slice iterators (`windows`, `chunks*`, `rchunks*` with `size >= 1`).
-                        let discharged_sysroot_op = exit_states.get(&bb).is_some_and(|st| {
+                        let discharged_sysroot_op = scalar_calls::unsigned_saturating_sub(tcx, body, &data.terminator().kind)
+                            || exit_states.get(&bb).is_some_and(|st| {
                             if !matches!(callee_krate.as_str(), "core" | "alloc" | "std") {
                                 return false;
                             }
@@ -7152,32 +7165,6 @@ fn slice_offsets<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<u128> {
     offsets
 }
 
-/// A generic method can have a monomorphic result for every instantiation.
-/// Only accept a direct scalar constant with no argument reads or drops.
-/// In particular, reject const parameters and associated constants that
-/// would have to be evaluated separately for different substitutions.
-fn independent_literal_result(body: &mir::Body<'_>) -> bool {
-    if body.basic_blocks.len() != 1
-        || !matches!(body.return_ty().kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
-        || !body.args_iter().all(|arg| {
-            matches!(body.local_decls[arg].ty.kind(), TyKind::Ref(_, _, mode) if !mode.is_mut())
-        })
-    {
-        return false;
-    }
-    let block = &body.basic_blocks[mir::START_BLOCK];
-    let [statement] = block.statements.as_slice() else {
-        return false;
-    };
-    let mir::StatementKind::Assign(assignment) = &statement.kind else {
-        return false;
-    };
-    matches!(block.terminator().kind, TerminatorKind::Return)
-        && assignment.0 == Place::from(mir::RETURN_PLACE)
-        && matches!(&assignment.1, mir::Rvalue::Use(mir::Operand::Constant(c), _)
-            if !c.const_.has_non_region_param() && !c.const_.has_aliases())
-}
-
 /// Reading scalar fields of an owned record is independent of the referents
 /// of its shared borrows. No callbacks, drop glue or generic arithmetic is
 /// allowed. The normal MIR lowerer rejects reads of unprojected fields and
@@ -7185,7 +7172,8 @@ fn independent_literal_result(body: &mir::Body<'_>) -> bool {
 fn generic_record_input<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
     if body.arg_count != 1
         || !matches!(body.return_ty().kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
-        || !body.basic_blocks.iter().all(|bb| matches!(bb.terminator().kind,
+        || !body.basic_blocks.iter().all(|bb| scalar_calls::unsigned_saturating_sub(tcx, body, &bb.terminator().kind)
+            || matches!(bb.terminator().kind,
             TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. }
             | TerminatorKind::Return | TerminatorKind::Assert { .. }
             | TerminatorKind::Unreachable))
@@ -7561,7 +7549,7 @@ fn extract_function<'tcx>(
         extraction_status = "unsupported";
         unsupported_reason = Some("unsafe functions are outside the scalar fragment".into());
     } else if is_generic && (atomic_word.is_some()
-        || (!(generic_record && projections.len() == 1) && !independent_literal_result(&body)))
+        || (!(generic_record && projections.len() == 1) && !scalar_calls::constant_result(&body)))
     {
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
@@ -7881,6 +7869,9 @@ impl ExtractCallbacks {
         }
         if let Some(inventory) = inventory {
             payload_fields.push(("mir_inventory", inventory));
+        }
+        if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_SPECIALIZATIONS").is_some() {
+            payload_fields.push(("specializations", dispatch::inventory(tcx)));
         }
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_VERIFY_INSTANCES").is_some() {
             payload_fields.push(("instance_ids", coverage::instance_ids(tcx)));

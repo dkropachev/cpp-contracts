@@ -1006,3 +1006,110 @@ pub(super) fn translate(
         unit: Box::new(unit),
     }))
 }
+
+/// Lower a fully instantiated, call-free scalar body against the source
+/// definition's actual contract. Forwarding maps contain one-based caller
+/// argument positions in the order of the callee's specialized MIR parameters.
+pub fn specialized_unit(
+    report: &super::RustExtractionReport,
+    def: &super::RustDefinition,
+    model: &Value,
+    forwarded: Option<&[Value]>,
+    identity: &str,
+) -> Result<Option<SharedVerificationUnit>> {
+    let raw = &report.extraction.functions[def.function_index];
+    let (Some(source), Some(meta)) = (&def.source_sha256, &def.annotation) else {
+        return Ok(None);
+    };
+    if raw.is_unsafe
+        || raw.is_async
+        || !raw.projections.is_empty()
+        || !meta.requires.is_empty()
+        || meta.ensures.is_empty()
+        || meta.progress.is_some()
+        || meta.decreases.is_some()
+        || meta.unsafe_boundary.is_some()
+        || !meta.excluded_derives.is_empty()
+    {
+        return Ok(None);
+    }
+    let width = report.extraction.pointer_width;
+    let Some(return_type) = ty(&model["result_type"], width)? else {
+        return Ok(None);
+    };
+    let args = model["parameters"]
+        .as_array()
+        .ok_or_else(|| malformed("specialized parameters"))?;
+    if forwarded.is_some_and(|map| map.len() != args.len()) {
+        return Err(malformed("specialization forwarding map"));
+    }
+    let mut parameters = Vec::<SharedParameter>::new();
+    let mut ids = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        let id = arg["id"]
+            .as_str()
+            .ok_or_else(|| malformed("specialized argument"))?;
+        let pos = match forwarded {
+            Some(map) => map[i].as_u64().and_then(|n| usize::try_from(n).ok()),
+            None => id.strip_prefix("arg").and_then(|n| n.parse::<usize>().ok()),
+        };
+        let Some(p) = pos
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| raw.parameters.get(n))
+        else {
+            return Err(malformed("specialized argument position"));
+        };
+        if p.name.is_empty()
+            || matches!(p.name.as_str(), "_" | "result")
+            || ids.contains(&id)
+            || parameters.iter().any(|other| other.name == p.name)
+        {
+            return Ok(None);
+        }
+        let Some(ty) = ty(&arg["type"], width)? else {
+            return Ok(None);
+        };
+        ids.push(id);
+        parameters.push(SharedParameter {
+            name: p.name.clone(),
+            ty,
+            source_type: arg["type"]["source_type"].as_str().unwrap_or("bool").into(),
+        });
+    }
+    let Some(contract) = contract(Some(meta), &parameters, &return_type, width) else {
+        return Ok(None);
+    };
+    let mut body = Body {
+        width,
+        parameters: ids.into_iter().zip(&parameters).collect(),
+        pure_callees: &BTreeMap::new(),
+        slots: BTreeMap::new(),
+        has_invokes: false,
+        next: 0,
+        budget: 4096,
+    };
+    let expr = body.stmt(&model["body"], &return_type)?;
+    Ok(Some(
+        SharedVerificationUnit {
+            schema_version: SHARED_IR_SCHEMA_VERSION,
+            semantics: SHARED_IR_SEMANTICS.into(),
+            language: SharedLanguage::Rust,
+            // Preserve source-level boundary selectors, even for inlined bodies.
+            id: def.id.clone(),
+            qualified_name: raw.qualified_name.clone(),
+            profile: report.profile.clone(),
+            source: raw.source.clone(),
+            source_sha256: source.clone(),
+            parameters,
+            return_type,
+            body: Some(expr),
+            contract,
+            lifetime_extensions: BTreeMap::from([
+                ("rustc_specialization_sha256".into(), json!(identity)),
+                ("rustc_def_hash".into(), json!(raw.def_hash)),
+            ]),
+            fingerprint: String::new(),
+        }
+        .seal()?,
+    ))
+}

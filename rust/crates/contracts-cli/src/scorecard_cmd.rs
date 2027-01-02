@@ -300,9 +300,7 @@ pub fn run<W1: Write, W2: Write>(
         match replay::check(
             cli,
             &mut verify_val,
-            &args.dep_verify,
-            args.rust_target_dir.as_deref(),
-            args.rust_cache_report.as_deref(),
+            args,
             matrix_val.as_ref(),
             &mut failures,
         ) {

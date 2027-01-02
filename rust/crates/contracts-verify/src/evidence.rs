@@ -71,6 +71,8 @@ pub struct RustBuild {
     /// Absent for metadata-only source checks.
     pub instance_ids: Option<Vec<(String, String)>>,
     pub target_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specializations: Option<crate::rust_mir::specialization::Report>,
     /// Metadata from the same rustc definitions, in target_ids order.
     pub annotations: Vec<Option<contracts_frontend_rust::ContractMetadata>>,
     /// Invocation spans for direct contract attributes. Inherited contracts

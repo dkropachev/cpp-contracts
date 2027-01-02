@@ -244,7 +244,7 @@ Combines `contracts-sidecar` linting, transitive `#include` closure resolution, 
 
 ```bash
 contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
-  [--profile <ID>] [--target <FILTER>] [--require-closed-calls] [--require-progress] \
+  [--profile <ID>] [--target <FILTER>] [--require-closed-calls] [--require-specializations] [--require-progress] \
   [--manifest-path <PATH>] [--cargo-check] [--package <NAME>] [--driver-bin <PATH>] \
   [--include-proc-macros] [--bins] [--examples] [--benches] [--all-targets] \
   [--cfg <LIST>] [--features <LIST>] [--no-default-features] \
@@ -387,6 +387,7 @@ the run. Use `--no-cache` to bypass both disk caches and in-run deduplication.
 | `--target <FILTER>` | none | Filter targets by ID or substring. |
 | `--manifest-path <PATH>` | none | Cargo manifest path for real source-linked Rust MIR extraction and verification. |
 | `--package <NAME>` | all lib pkgs | Cargo package selector when `--manifest-path` is given. |
+| `--require-specializations` | `false` | Verify [compiled instances and dispatch](rust-dispatch.md) with inline contracts. Requires a Cargo manifest and excludes `--cargo-check`, `--spec`, `--target`, `--library-inventory`, `--verify-dep` and `--dependency-group`. |
 | `--require-closed-calls` | `false` | Fail on open call or destruction obligations. Requires a Cargo manifest and excludes `--target`, `--spec` and `--cargo-check`. |
 | `--cargo-check` | `false` | Use Cargo check for source MIR extraction. Requires `--manifest-path` and conflicts with `--spec`. |
 | `--driver-bin <PATH>` | env/PATH | Explicit path to pinned `cpp-contracts-rustc-driver` binary (overrides `CPP_CONTRACTS_DRIVER_BIN` / `PATH`). |
@@ -522,7 +523,7 @@ review policy, supported proof fragment and exit codes.
 contracts scorecard --verify <PATH>... [--matrix <PATH>]... \
   [--dep-verify <PATH>]... [--rust-target-dir <DIR>] \
   [--rust-cache-report <PATH>] [--require-rust-budgets] [--require-rust-complete] \
-  [--rust-limits <PATH>] [--compact-rust-baseline] \
+  [--require-rust-specializations] [--rust-limits <PATH>] [--compact-rust-baseline] \
   [--vc-benchmark <PATH>] \
   [--baseline <PATH>] [--fail-on-regression] [--no-sidecar-scan] \
   [--project <NAME>] [--lang <cpp|rust>] [--output <PATH>] \
@@ -572,6 +573,12 @@ checks the imported crate’s hash against the providers rustc loaded in
 that parent. A dependency counts
 as verified only when every imported variant has unconditional proofs.
 Conditional and outstanding obligations appear in the residuals.
+
+`--require-rust-specializations` requires a complete [specialization
+inventory](rust-dispatch.md) with unconditional proofs in every build.
+It requires `--rust-target-dir`. Dependency groups are replayed separately. Any submitted
+specialization evidence is always recompiled and compared. The complete gate
+also requires a nonempty set of fully proved specializations per workspace build.
 
 `--rust-cache-report` measures a fresh proof cache and then reuses it with new
 compiler extractions. Both runs must yield the same inventory and proof results.

@@ -480,6 +480,26 @@ max_peak_memory_kib = 4194304
     let diagnostics: Value = serde_json::from_str(&error).unwrap();
     assert_eq!(diagnostics["exit_code"], 1);
     assert!(error.contains("SpecificationAdequacy") && error.contains("ExecutablePreservation"));
+    assert!(error.contains("incomplete specialization evidence"), "{error}");
+
+    // Workspace specialization checks and manifest-required dependencies
+    // must compose. The imported library cannot discharge a cross-crate
+    // specialization or turn a benchmark main into a scalar function.
+    let compiled = root.join("compiled.json");
+    let compiled = compiled.to_str().unwrap();
+    let (_, diagnostic) = invoke(&[
+        "--output", compiled, "verify", "--manifest-path", cargo.to_str().unwrap(),
+        "--all-targets", "--check-error-sources", "--require-specializations",
+        "--target-dir", target, "--profile", "rust-dev", "--json",
+    ], ExitCode::GateFailed);
+    assert!(diagnostic.contains("open specialization"), "{diagnostic}");
+    let (out, diagnostic) = invoke(&[
+        "scorecard", "--verify", compiled, "--dep-verify", basic, "--dep-verify", extra,
+        "--rust-target-dir", target, "--require-rust-specializations",
+    ], ExitCode::GateFailed);
+    assert!(diagnostic.contains("open specialization"), "{diagnostic}");
+    let checked: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(checked["trust"]["imported_verified_dependencies"], 1);
     for (reports, reason) in [
         (vec![], "expected 2"),
         (vec![extra], "expected 2"),

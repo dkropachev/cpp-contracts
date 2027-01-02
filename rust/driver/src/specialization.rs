@@ -12,7 +12,7 @@ use rustc_middle::ty::{
 };
 use rustc_span::def_id::DefId;
 
-fn fingerprint(tcx: TyCtxt<'_>, value: impl StableHash) -> Json {
+pub(super) fn fingerprint(tcx: TyCtxt<'_>, value: impl StableHash) -> Json {
     let result: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
         let mut hasher = StableHasher::new();
         hcx.while_hashing_spans(false, |ctx| value.stable_hash(ctx, &mut hasher));

@@ -793,6 +793,10 @@ pub struct VerifyArgs {
     #[arg(long, requires = "manifest_path", conflicts_with_all = ["spec", "target", "cargo_check"])]
     pub require_closed_calls: bool,
 
+    /// Check every emitted and reachable specialization and reject unresolved dispatch.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["spec", "target", "cargo_check", "library_inventory", "verify_dep", "dependency_group"])]
+    pub require_specializations: bool,
+
     /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,
@@ -1173,6 +1177,10 @@ pub struct ScorecardArgs {
     /// Cargo build root used by verify --target-dir. Keeps location-sensitive provider identities stable.
     #[arg(long)]
     pub rust_target_dir: Option<PathBuf>,
+
+    /// Recompile and require all specialized contracts across Rust profiles.
+    #[arg(long, requires = "rust_target_dir")]
+    pub require_rust_specializations: bool,
 
     /// Measure fresh and warm proof caches during Rust replay, writing per-profile comparisons to JSON.
     #[arg(long, requires = "rust_target_dir", conflicts_with = "budget")]

@@ -41,10 +41,21 @@ pub struct Build {
     /// None for a metadata-only cargo check. Counts never grant proof credit.
     pub instance_count: Option<usize>,
     pub instances_sha256: Option<String>,
+    /// Includes private pre-inline call targets and external boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specializations: Option<SpecializationSummary>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub target_count: usize,
     pub counts: Dimensions<Counts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecializationSummary {
+    pub obligations: usize,
+    pub unresolved: usize,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,6 +876,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 || build.delegations.len() != build.target_ids.len()
                 || build.target_triple.trim().is_empty()
                 || build.cargo_check != build.instance_ids.is_none()
+                || (build.cargo_check && build.specializations.is_some())
                 || build.profile != *name
                 || build.cargo_profile.trim().is_empty()
                 || build.package.trim().is_empty()
@@ -890,6 +902,14 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 cargo_profile: build.cargo_profile.clone(),
                 target_triple: build.target_triple.clone(),
                 instance_count: build.instance_ids.as_ref().map(Vec::len),
+                specializations: match &build.specializations {
+                    Some(report) => Some(SpecializationSummary {
+                        obligations: report.obligations.len() + report.compiler.external.len(),
+                        unresolved: report.unresolved(),
+                        sha256: canonical_json_sha256(report)?,
+                    }),
+                    None => None,
+                },
                 instances_sha256: build
                     .instance_ids
                     .as_ref()
@@ -1079,6 +1099,23 @@ pub(super) fn compare(
             .map(|b| (&b.package, &b.target))
             .collect::<BTreeSet<_>>();
         for build in prior.builds.values() {
+            if let Some(before) = &build.specializations {
+                let after = now
+                    .builds
+                    .values()
+                    .find(|b| b.package == build.package && b.target == build.target)
+                    .and_then(|b| b.specializations.as_ref());
+                if after.is_none_or(|current| {
+                    current.unresolved > before.unresolved
+                        || (before.obligations > 0 && current.obligations == 0)
+                }) {
+                    regressions.push(format!(
+                        "{name} {} {} lost specialization coverage",
+                        build.package,
+                        build.target.join(" ")
+                    ));
+                }
+            }
             if build.instance_count.is_some()
                 && !compiled.contains(&(&build.package, &build.target))
             {

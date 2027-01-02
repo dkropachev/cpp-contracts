@@ -1,137 +1,132 @@
 # Checking concrete Rust call targets
 
-A [workspace inventory](rust-coverage.md) lists possible dependencies. To
-prove an item contract at particular compiled calls, select the item by
-its fully qualified rustc path. The checker resolves the target set itself.
-The result covers the selected calls in the locked dev and release library
-builds. It gives no whole-crate, executable, temporal or Rattle verdict.
+The specialization check verifies inline contracts on the concrete bodies
+that rustc selects. It also checks each supported caller against every
+possible target of that call. It covers one compiled Cargo selection per
+verification run.
 
-## Run a check
+## Run and replay
 
-Use the [pinned compiler](rust-extractor.md) and accepted proof image. Run
-`cargo contracts verify` from a writable Cargo workspace with its lockfile
-(here `demo::Choose::choose` takes `&self` and a `u8`, then returns a `u8`):
+Use the [pinned compiler](rust-extractor.md) and accepted proof image.
+Run these commands in a workspace with a Cargo lockfile, a Rust
+`contracts.toml` and profiles named `rust-dev` and `rust-release`. Keep the
+same Cargo target directory for both runs. The scorecard requires one
+report for every configured profile.
 
 ```sh
-cargo contracts verify \
-  --manifest-path /path/to/Cargo.toml --package demo \
-  --spec build/dispatch-spec.json --output build/dispatch --json
+mkdir -p build
+for profile in rust-dev rust-release
+do
+  contracts verify --manifest-path Cargo.toml --all-targets \
+    --profile "$profile" --check-error-sources --require-specializations \
+    --target-dir "$PWD/build/cargo" --cache-dir "$PWD/build/proofs" \
+    --json >"build/$profile.json"
+done
+contracts scorecard --verify build/rust-dev.json --verify build/rust-release.json \
+  --rust-target-dir "$PWD/build/cargo" --require-rust-specializations \
+  --rust-cache-report build/cache.json --format json
 ```
 
-Example specification (`build/dispatch-spec.json`):
+Check the exit status of each command. An open specialization fails
+`verify` even when all source verdicts pass. A specialized proof leaves the
+original source verdict intact. For example, a caller whose result can be
+proved on both concrete vtable alternatives can still have an unsupported
+source-level contract. The scorecard reconstructs the submitted builds,
+source and instance proofs. The strict option requires specialization
+evidence in every build and fails on any open instance or public boundary.
+A scorecard comparison also reports a lost specialization inventory or
+increased unresolved count as a regression.
 
-```json
-{
-  "demo::Choose::choose": {
-    "requires": ["arg2 > 0"],
-    "witness": [1],
-    "ensures": ["result == arg2"]
-  }
-}
+## Evidence
+
+Inspect `rust_builds[].specializations` in the source verification receipt.
+
+* `compiler.definitions` indexes the expanded HIR owner, source, expansion
+  chain, trait declaration, contract and parameter schema by DefPathHash.
+  A generated method keeps its own compiler identity even when several
+  macro invocations emitted the same method name.
+* `compiler.instances` records every symbol from this rustc session's
+  `instance_ids`. It also includes local specializations reachable in
+  pre-inline MIR. The `emitted` bit distinguishes the two. Each local
+  ordinary function binding includes its substitution map, instantiated
+  bounds, compiler selection and independently normalized declaration
+  and codegen MIR signature. Missing or mismatched bodies remain open.
+* `compiler.external` reports externally reachable type and const generic
+  definitions by compiler identity and source span, including required
+  trait methods with no default body. Proving the copies observed in one
+  build does not constrain a downstream crate's choices.
+* `obligations` records each symbol's definition, source target, diagnostic
+  and proofs keyed by selected symbol. The verifier checks a scalar leaf
+  with the ordinary shared scalar interpreter. A forwarding caller has a
+  separate proof of its own contract for each concrete alternative. Both
+  AnTT kernels must check the regenerated project without axioms or holes.
+  The source target ID remains available for boundary matching. A proof
+  that depends on an external premise cannot close a strict obligation.
+
+The scorecard compares the entire freshly generated report. Removing an
+alternative, exchanging substitutions, changing a generated body or
+transplanting another symbol's proof fails replay even if the report has
+been sealed again. The per-build scorecard summary records the inventory
+digest, obligation count and unresolved count. It grants no source,
+progress, requirement approval or executable preservation credit.
+
+## Supported fragment
+
+The driver captures generic MIR before partitioning can consume it. It
+starts with all emitted local items and exported monomorphic entry points,
+then resolves local calls, function references and nested bodies. Discovery
+stops after 32 rounds to bound dead polymorphic recursion. Missing MIR,
+unsupported shims, nonlocal bodies, unresolved references and unreachable
+proof inputs stay outstanding.
+
+A shared trait object is closed only when every assignment through copies
+and reborrows leads to a known concrete unsizing coercion. The driver looks
+up the virtual slot in each corresponding vtable. It retains alternatives
+from all paths. A receiver supplied by an unknown caller, an escaped local,
+unsupported coercions or an unknown call result keeps the site open.
+
+A leaf needs safe, call-free scalar MIR, a source-linked contract with an
+unconditional postcondition and no other obligations. It may ignore a
+shared first argument. A trait override must preserve the local declaration's
+contract and argument bindings. A forwarding caller must take scalar inputs,
+forward unmodified arguments to one call and return its unmodified result on
+every path. The checker verifies each concrete leaf independently and then
+checks the wrapper's own postcondition by substituting the compiler's
+argument positions into each body. Contracts requiring preconditions, effects,
+recursion, multiple calls or cross-crate dispatch remain outside this fragment.
+
+The driver and compiler supply the source-to-instance mapping. The kernels
+check the scalar semantics. Requirement acceptance still needs independent
+human review against a trusted integration baseline.
+
+### Source proofs for generated methods
+
+The source checker can verify a scalar expression shared by all substitutions.
+It accepts literals, integer arithmetic and comparisons when MIR reads no
+argument. It keeps compiler overflow assertions as proof obligations. Reads of
+a type-dependent constant still require concrete substitutions.
+
+For owned records with scalar fields and shared borrows, the checker can
+also lower unsigned saturating subtraction. It checks the compiler identity,
+argument types and the sysroot MIR forwarding both operands directly to the
+intrinsic. It verifies the difference when the right operand is smaller and
+zero otherwise. A signed overload or a user-defined method needs its own
+proof.
+
+A local call on one shared record passes the projected fields to the
+callee in compiler order. The reference types and field mappings must
+agree, and the caller still has to meet the callee's preconditions. These
+source checks leave the instance inventory and progress checks separate.
+
+Run the live checks in the proof image with the pinned driver built.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --manifest-path rust/Cargo.toml --locked \
+  -p contracts-cli --test rust_specializations -- --ignored --nocapture
 ```
 
-Use the same `packages`, `features` and `no_default_features` selection as
-`inventory_workspace`. Every selected item needs at least one call and
-one unambiguous compiler definition identity per profile. A single trait
-law applies to all selected specializations, defaults and overrides. The
-verification input supplies that law independently of annotations on an
-implementation. Arguments use their original one-based MIR positions.
-An unused shared first argument can be omitted from the model, so the
-second argument keeps the name `arg2`.
-
-The scalar [contract language](rust-contracts.md) applies. Supply at least
-one boolean postcondition. A restriction on inputs also needs one witness
-tuple in parameter order, omitting the erased reference. Each argument must
-fit the instantiated type. The kernels check that the witness satisfies
-the restriction as well as proving the postcondition for **every** input in
-the domain. Omit both `requires` and `witness` for an unconditional law.
-
-The result concerns the call after argument evaluation. The caller still
-owes the precondition and Rust validity of its arguments. The proof neither
-establishes the caller's own contract nor allows reuse for other calls.
-
-## Source evidence and scope
-
-The dispatch derivation pass in `contracts-frontend-rust` runs the source
-step alone. Its output is also saved as `spec.json` during verification.
-
-* The compiler snapshots available MIR before codegen partitioning. Starting
-  with local item instances in rustc's codegen units and exported non-generic
-  functions and methods, it substitutes concrete arguments, normalizes types
-  and follows resolved local calls. The `emitted` bit distinguishes codegen
-  instances from additional source specializations, including inlined calls.
-  Expansion stops after 32 layers of additional discovery to bound dead
-  polymorphic recursion. Unavailable bodies remain visible.
-* An independent check compares rustc's emitted workspace functions and
-  pre-inline call targets with the evidence for the same compiler unit,
-  symbol, definition and arguments. A missing specialization can occur
-  when one selected library defines a generic and another instantiates
-  it. The checker follows source dependencies back from each selected
-  item and blocks missing callers, including transitive callers. A direct
-  call on one implementation cannot cover a generic caller with different
-  substitutions. Each specialized caller has a `references` list for
-  nested bodies and functions used as values. A direct call and a
-  function pointer in the same MIR can refer to different substitutions
-  of one definition. Both require their own matching evidence even if
-  release optimization removes one of the symbols.
-* Each call retains the caller symbol, basic block, source span, substitutions,
-  instantiated predicates, associated type projections, target definitions
-  and symbols. Rustc checks the type bounds. An associated type needing
-  more arguments, such as a generic associated type, can have a null value.
-  Each target model binds the concrete body and compiler macro expansion
-  stack. Two specializations can share source text without sharing evidence.
-* A shared trait object can be closed when every assignment to the receiver
-  and its local copies or reborrows leads to a concrete unsizing coercion.
-  The checker includes alternate paths, even infeasible ones. It looks up
-  the method in each concrete vtable at rustc's virtual call slot. It never
-  equates a list of emitted implementations with all possible receivers.
-* Arguments of unknown origin, escaped receiver storage, unknown call
-  results and unsupported coercions leave the site open. Function pointers
-  and unselected open calls remain in `unexamined`. Selection covers resolved
-  item calls in the captured instances. Other builds, generic downstream
-  callers, shims and bodies without captured MIR remain outside this scope.
-* The target must have a local, safe, lowerable scalar body. Receiver field
-  reads, effects, unresolved or missing targets, unmodelled arguments,
-  cleanup obligations and nested calls block the selected proof. A known
-  target cannot be replaced by an external assumption.
-
-To record an open provider boundary, first derive the plan. For each open
-site, set `external[site["id"]]` to a dictionary with a nonempty `provider`
-and the exact selected `contract`, then pass `external=external` to
-`verify_dispatch`. This explicitly assumes the law for all unknown targets
-of that site. Known alternatives still need proofs. A successful check of
-the concrete part reports `conditional` and `passed=false`. Empty concrete
-coverage alone produces no theorem. Missing, stale or unused external
-entries block verification.
-
-## Proof and replay
-
-For each call with concrete bodies the generator constructs a finite AnTT
-type with one constructor per target and a function from that type to the
-specialized scalar program. The theorem universally quantifies the target
-and the scalar inputs. It requires the shared interpreter to succeed and the
-result to satisfy the selected postconditions. A failing branch prevents
-issuance of the entire certificate. A compiler or build command failure
-produces a retained `tool-error` report. Missing evidence for a possible
-caller produces `unsupported`. The checker requests the named theorem
-from both `new` and `proved` kernels and requires axiom-free receipts.
-
-Source correspondence relies on trusted Cargo, rustc and MIR extraction.
-It is checked independently by rebuilding and comparing the complete plan,
-including compiler arguments, source and dependency hashes, generated
-bodies, contracts, proof tools and receipts. To require an exact match to
-an earlier run, pass `expected=json.loads(path.read_text())` with the earlier
-`spec.json` and use a fresh output directory. Keep paths and build settings
-stable as described in [workspace coverage](rust-coverage.md).
-
-Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` in the proof image.
-The tests run a stable Cargo consumer, then check both widths of a generic
-function, a default method, an override and an implementation generated
-by a separate derive crate. Controls include an incorrect implementation
-reachable only by virtual dispatch, a changed expansion, a missing target,
-a weaker law and a contradictory precondition.
-
-## Consuming-crate check for [#156](https://github.com/dkropachev/cpp-contracts/issues/156)
+## Historical consuming-crate check for [#156](https://github.com/dkropachev/cpp-contracts/issues/156)
 
 The integration run used the [locked driver revision from the coverage
 inventory](rust-coverage.md#driver-inventory-for-154). A separate 2024-edition
@@ -168,53 +163,3 @@ Serialization behavior and other row types require separate checks.
 Dispatch capture on all four driver crates also completed, with 87 open
 virtual sites in dev and 90 in release. Those counts include the separate
 host dependency build of the macro crate in release and give no proof credit.
-
-## Checking emitted copies and call shims
-
-The ordinary [workspace inventory](rust-coverage.md) also captures all
-workspace item copies and compiler-generated adapters, independently of
-selected scalar laws. Check a profile with the same proof tools and lock
-used above.
-
-```sh
-cargo contracts inventory --all-profiles --format json
-cargo contracts verify --suite verification --json
-```
-
-Each certificate includes a `spec.json` with the ordered argument and result
-type fingerprints, predicates and incoming edges. The Rust adapter checks
-type equality directly before exporting fingerprints. It uses rustc's
-instantiability query for concrete inherited and method bounds. The
-declaration and an importing unit share the stable clause fingerprint even
-when rustc prints different paths. Generated receivers, spread tuples,
-resume inputs and coroutine results are checked against the compiler's
-instance ABI. Code generation erases regions. Lifetime validity and any
-semantic interpretation of a trait bound remain premises.
-
-`specialize` transfers a law quantified over admitted substitutions to any
-such substitution with an equal signature vector. The caller still needs
-the parametric law and the Rust validity of the inputs. The lemma cannot
-establish the implementation law itself. The plan retains generic roots
-without emitted copies and never infers an exclusion from their absence.
-
-The shim checker compares the concrete target selected from the adapter
-with the call in its instantiated MIR. It checks argument moves, tuple
-fields, the receiver borrow or dereference, return slot, all statements,
-all exits and the exact cleanup edges. Each argument equation quantifies
-the target, argument values and target behavior. All copies of one layout
-therefore use the same equation after checking the individual targets.
-Cleanup equations cover normal returns, unwind and abort. Dropping the
-receiver during unwind terminates if the drop itself unwinds. Unknown
-pointers, unsupported adapters and target bodies remain separate obligations.
-A target absent from the emitting unit has no emitted link in that unit.
-
-Both kernels check the same certificate. Its identity includes the entire
-compiler profile and dependency graph, so changing a callee invalidates
-the certificate for its callers as well. To compare an earlier plan, pass
-its decoded JSON as `expected=` when checking a fresh profile. This requires
-trusted compiler inputs and independent clean replay. These results do not
-establish functional equivalence of arbitrary MIR or machine code.
-
-Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` for two distinct row
-types, a changed trait bound, a replaced specialization, a swapped adapter
-target and rejected argument and double-unwind equations.

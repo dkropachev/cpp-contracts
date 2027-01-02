@@ -19,6 +19,7 @@ pub mod ownership;
 pub mod progress;
 pub mod scalar;
 pub mod source;
+pub mod specialization;
 pub mod structural;
 
 pub use cache::{
