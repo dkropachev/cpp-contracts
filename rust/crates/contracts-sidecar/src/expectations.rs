@@ -474,7 +474,7 @@ fn transition_scope(e: &Expectation) -> Binding {
 /// Flag directly contradictory observations over the same transition scope.
 /// This check is deliberately incomplete. No consistency credit follows from
 /// failing to find a pair.
-pub fn conflicting_transitions(inv: &Inventory) -> Result<Vec<String>, String> {
+pub fn conflicting_transitions(inv: &Inventory) -> Result<Vec<(String, String)>, String> {
     use contracts_ir::SharedExpr;
     let mut results = vec![];
     let mut seen = Vec::new();
@@ -496,10 +496,7 @@ pub fn conflicting_transitions(inv: &Inventory) -> Result<Vec<String>, String> {
                 && prior.profiles.iter().any(|p| e.profiles.contains(p))
                 && (opposite(&property, observation) || opposite(observation, &property))
             {
-                results.push(format!(
-                    "conflicting observations {} and {}",
-                    prior.id, e.id
-                ));
+                results.push((prior.id.clone(), e.id.clone()));
             }
         }
         seen.push((e, scope, assumptions, property));

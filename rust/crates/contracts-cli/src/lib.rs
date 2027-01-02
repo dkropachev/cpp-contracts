@@ -256,6 +256,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
         Commands::Expectations {
             stage,
+            review_pr,
             test_source,
             compilation_database,
             replay,
@@ -266,6 +267,9 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
             use contracts_gate::expectations::{assess_with_databases, baseline_path, Stage};
             let result = (|| -> Result<_, String> {
                 let root = resolve_root(cli)?;
+                if review_pr.is_some() && !matches!(stage, E::Inventory) {
+                    return Err("--review-pr requires expectations inventory".into());
+                }
                 if !matches!(stage, E::Discover) && test_source.is_some() {
                     return Err("test discovery inputs require expectations discover".into());
                 }
@@ -347,14 +351,19 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                         assessment.gaps.push("project declares no profiles".into());
                     }
                 }
-                // The profile evidence can contain thousands of edited object
-                // traces. Move it into the report without copying the full tree.
+                let pull = review_pr.map(|number| {
+                    contracts_gate::expectations::observe_pull(&root, number, &assessment)
+                }).transpose()?;
+                // Move the potentially large profile traces without copying them.
                 let results = std::mem::take(&mut assessment.results);
                 let mut document = serde_json::json!({
                     "stage":format!("{stage:?}"), "all_profiles":all_profiles,
                     "declared_profiles":cfg.profiles, "assessment":assessment,
                 });
                 document["assessment"]["results"] = serde_json::Value::Array(results);
+                if let Some(pull) = pull {
+                    document["review_pr"] = pull;
+                }
                 let report = if replay.is_some() || cli.format != cli::OutputFormat::Table {
                     document.to_string()
                 } else {
@@ -370,9 +379,25 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     }
                 }
                 if cli.format == cli::OutputFormat::Table {
+                    if let Some(pr) = document.get("review_pr") {
+                        writeln!(out, "PR {}#{}    {}    head={}    merged={}    reviewer authority not checked",
+                            pr["repository"].as_str().unwrap_or("?"), pr["number"],
+                            pr["state"].as_str().unwrap_or("?"), pr["head"].as_str().unwrap_or("?"),
+                            pr["merged"]).map_err(|e| e.to_string())?;
+                        for review in pr["other_user_reviews"].as_array().into_iter().flatten() {
+                            writeln!(out, "    review {}    user {}    {}", review["review_id"],
+                                review["reviewer_id"], review["state"].as_str().unwrap_or("?"))
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
                     writeln!(out, "Expectation    Profile    Evidence").map_err(|e| e.to_string())?;
                     for item in document["assessment"]["results"].as_array().into_iter().flatten() {
                         let id = item["expectation"]["id"].as_str().unwrap_or("?");
+                        let lifecycle = &item["lifecycle"];
+                        writeln!(out, "{id}    {}    approval={}    validation={}    proof={}    verification={}",
+                            lifecycle["state"].as_str().unwrap_or("?"), lifecycle["approval"].as_str().unwrap_or("?"),
+                            lifecycle["validation"].as_str().unwrap_or("?"), lifecycle["proof"].as_str().unwrap_or("?"),
+                            lifecycle["verification"].as_str().unwrap_or("?")).map_err(|e| e.to_string())?;
                         for profile in item["expectation"]["profiles"].as_array().into_iter()
                             .flatten().filter_map(serde_json::Value::as_str) {
                             let evidence = &item["profiles"][profile];

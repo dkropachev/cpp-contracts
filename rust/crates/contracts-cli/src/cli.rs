@@ -176,6 +176,9 @@ pub enum Commands {
     Expectations {
         #[arg(value_enum)]
         stage: ExpectationStage,
+        /// Inspect the exact target PR head during inventory. Requires Git and gh.
+        #[arg(long)]
+        review_pr: Option<u64>,
         /// Test translation unit for discover, relative to the checkout
         #[arg(long, requires = "compilation_database")]
         test_source: Option<String>,
