@@ -190,6 +190,7 @@ impl CppFunctionalUnverified {
     /// `TargetVerdict` suitable for `VerificationReceipt` JSON / SARIF emission.
     pub fn to_target_verdict(&self, source_file: impl Into<String>) -> TargetVerdict {
         TargetVerdict {
+            unwind_path: None,
             target_id: self.target_id.clone(),
             qualified_name: self.qualified_name.clone(),
             source_file: source_file.into(),

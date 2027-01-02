@@ -51,7 +51,7 @@ pub use evidence::{
 pub use model::{
     ActiveBoundary, AsyncProgressReport, AsyncProgressSpec, DomainFamily, InternalDependency,
     ObligationSpec, PremiseCategory, ProgressObligationKind, ScalarExpr, SchedulingPremise,
-    TargetVerdict, VerificationDomain, VerificationTarget,
+    TargetVerdict, UnwindHop, UnwindPath, UnwindReason, VerificationDomain, VerificationTarget,
 };
 pub use mutate::{
     MutationCaseResult, MutationKind, MutationOutcome, MutationReport, MutationSuite, Mutator,

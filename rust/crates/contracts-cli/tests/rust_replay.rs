@@ -685,7 +685,7 @@ fn failed_dependencies_preserve_diagnostics_and_block_baseline_publication() {
         &library,
         fs::read_to_string(&library).unwrap().replace(
             "accept(flag: bool) -> bool { flag }",
-            "accept(flag: bool) -> bool { assert!(flag); flag }",
+            "accept(flag: bool) -> bool { inner(flag) }\n#[inline(never)]\nfn inner(flag: bool) -> bool { assert!(flag); flag }",
         ),
     )
     .unwrap();
@@ -761,6 +761,59 @@ dependencies=["issuer"]
             .as_ref()
             .unwrap()
             .contains("unwind violation"));
+        let trace = row.unwind_path.as_ref().unwrap();
+        assert_eq!(
+            trace
+                .path
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["envelope::check", "issuer::accept", "issuer::inner"]
+        );
+        assert_eq!(trace.reason, contracts_verify::UnwindReason::CleanupOnly);
+        assert!(row.counterexamples.is_empty());
+        assert_ne!(trace.path[0].provider, trace.path[1].provider);
+        assert_eq!(trace.path[1].provider, trace.path[2].provider);
+        for hop in &trace.path {
+            let target = checked
+                .verdicts
+                .iter()
+                .find(|v| v.target_id == hop.target_id)
+                .unwrap();
+            assert_eq!(target.qualified_name, hop.name);
+            assert_eq!(target.source_file, hop.source_file);
+            assert!(hop.line > 0);
+        }
+        let mut invalid = row.clone();
+        invalid.unwind_path.as_mut().unwrap().path.swap(0, 1);
+        let error = serde_json::from_value::<contracts_verify::TargetVerdict>(
+            serde_json::to_value(&invalid).unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid unwind path"));
+        let mut changed_id = serde_json::to_value(row).unwrap();
+        changed_id["unwind_path"]["path"][1]["target_id"] =
+            serde_json::json!(trace.path[0].target_id);
+        let error =
+            serde_json::from_value::<contracts_verify::TargetVerdict>(changed_id).unwrap_err();
+        assert!(error.to_string().contains("invalid unwind path"));
+        if name == "first" {
+            // A valid seal on a substituted provider cannot replace live replay.
+            let mut other = checked.clone();
+            let altered = other
+                .verdicts
+                .iter_mut()
+                .find_map(|v| v.unwind_path.as_mut())
+                .unwrap();
+            altered.path[1].provider = altered.path[0].provider.clone();
+            other.receipt_sha256 = other.compute_sha256().unwrap();
+            other.verify_integrity().unwrap();
+            fs::write(
+                root.join("substituted.json"),
+                serde_json::to_vec(&other).unwrap(),
+            )
+            .unwrap();
+        }
         expected.push((name, profile, checked.receipt_sha256, row.clone()));
     }
     fs::write(
@@ -810,6 +863,10 @@ dependencies=["issuer"]
         assert_eq!(failure["qualified_name"], row.qualified_name);
         assert_eq!(failure["proof_status"], "violated");
         assert_eq!(failure["diagnostic"], row.diagnostic.unwrap());
+        assert_eq!(
+            failure["unwind_path"],
+            serde_json::to_value(row.unwind_path.unwrap()).unwrap()
+        );
     }
     let normal = replay("first-dep.json", "second-dep.json", false, 1);
     assert_eq!(
@@ -820,6 +877,7 @@ dependencies=["issuer"]
     // Substitute an unrelated report in each position. Keep the other group's
     // checked failure and prioritize the integrity error regardless of order.
     for (first, second, changed, retained) in [
+        ("substituted.json", "second-dep.json", "first", "second"),
         ("first-dep.json", "second.json", "second", "first"),
         ("first.json", "second-dep.json", "first", "second"),
     ] {

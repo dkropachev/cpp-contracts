@@ -1432,6 +1432,7 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
     let active_boundaries = batch.active_boundaries(raw, &fv.target_id, fv.active_boundaries);
     let proof_status = classify_with_boundaries(fv.proof_status, &active_boundaries);
     TargetVerdict {
+        unwind_path: None,
         target_id: fv.target_id,
         qualified_name: raw.qualified_name.clone(),
         source_file: raw.source.begin.file.clone(),

@@ -761,6 +761,7 @@ impl MutationSuite {
             MutationKind::BoundaryPromotionAttempt,
         ) {
             let forged = TargetVerdict {
+                unwind_path: None,
                 target_id: "mutant::boundary_promo".to_string(),
                 qualified_name: "mutant::boundary_promo".to_string(),
                 source_file: "src/external.rs".to_string(),
@@ -820,6 +821,7 @@ impl MutationSuite {
             MutationKind::SafetyDischargesProgressAttempt,
         ) {
             let forged = TargetVerdict {
+                unwind_path: None,
                 target_id: "mutant::safety_progress".to_string(),
                 qualified_name: "mutant::safety_progress".to_string(),
                 source_file: "src/coroutine.cc".to_string(),

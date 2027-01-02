@@ -125,6 +125,7 @@ fn verify_one_definition<E: AnTTExecutor>(
     if def.annotation.is_none() {
         let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
         let verdict = TargetVerdict {
+            unwind_path: None,
             target_id: def.id.clone(),
             qualified_name: raw.qualified_name.clone(),
             source_file,
@@ -195,6 +196,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             }
             let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
             let verdict = TargetVerdict {
+                unwind_path: None,
                 target_id: def.id.clone(),
                 qualified_name: raw.qualified_name.clone(),
                 source_file,
@@ -220,6 +222,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             let shared = batch.engine.verify_shared_unit(unit, None)?;
             let theorem_names = shared.theorem_name.into_iter().collect();
             let verdict = TargetVerdict {
+                unwind_path: None,
                 target_id: shared.target_id,
                 qualified_name: shared.qualified_name,
                 source_file,
@@ -476,6 +479,7 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
     if (has_unsafe && !u2_covariant_verified) || !raw.mir_safety.is_object() {
         let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
         let verdict = TargetVerdict {
+            unwind_path: None,
             target_id: def.id.clone(),
             qualified_name: raw.qualified_name.clone(),
             source_file,
@@ -532,6 +536,7 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
 
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     let verdict = TargetVerdict {
+        unwind_path: None,
         target_id: def.id.clone(),
         qualified_name: raw.qualified_name.clone(),
         source_file,
@@ -781,6 +786,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                 .unwrap_or_default();
             let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
             let verdict = TargetVerdict {
+                unwind_path: None,
                 target_id: format!("rustc-error-source::{type_path}"),
                 qualified_name: format!("{type_path}::source"),
                 source_file: source_file.to_string(),

@@ -86,6 +86,7 @@ fn replay_dependencies(
                 "unlowered_clause_count": row.map(|v| v.unlowered_clause_count),
                 "reason": reason,
                 "diagnostic": row.and_then(|v| v.diagnostic.as_deref()),
+                "unwind_path": row.and_then(|v| v.unwind_path.as_ref()),
             }));
         });
         checked.push(serde_json::to_value(fresh).map_err(|e| e.to_string())?);

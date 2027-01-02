@@ -1926,6 +1926,7 @@ fn export_unproved_rows(repo: &Path) -> contracts_incremental::BundleManifest {
     ]
     .into_iter()
     .map(|(id, path)| TargetVerdict {
+        unwind_path: None,
         target_id: id.into(),
         qualified_name: id.into(),
         source_file: path.into(),
@@ -2550,6 +2551,7 @@ fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
     let run_dir = repo.join("build/sealed-run");
     let mut mgr = contracts_schema::RunManager::create_at(&run_dir, &repo, "test-export").unwrap();
     let v1 = contracts_verify::TargetVerdict {
+        unwind_path: None,
         target_id: "clang:t1".to_string(),
         qualified_name: "demo::gate::enter".to_string(),
         source_file: "include/demo/base.hh".to_string(),

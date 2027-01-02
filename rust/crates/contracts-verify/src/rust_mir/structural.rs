@@ -243,6 +243,7 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
     let proof_status = classify_with_boundaries(raw_status, &active_boundaries);
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     Ok(TargetVerdict {
+        unwind_path: None,
         target_id: target_id.to_string(),
         qualified_name: raw.qualified_name.clone(),
         source_file: raw.source.begin.file.clone(),
@@ -477,6 +478,7 @@ pub(super) fn violated_verdict<E: AnTTExecutor>(
     let active_boundaries = batch.active_boundaries(raw, target_id, Vec::new());
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     Ok(TargetVerdict {
+        unwind_path: None,
         target_id: target_id.to_string(),
         qualified_name: raw.qualified_name.clone(),
         source_file: raw.source.begin.file.clone(),
@@ -1323,6 +1325,7 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
     let proof_status = classify_with_boundaries(raw_status, &active_boundaries);
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     Ok(TargetVerdict {
+        unwind_path: None,
         target_id: target_id.to_string(),
         qualified_name: raw.qualified_name.clone(),
         source_file: raw.source.begin.file.clone(),

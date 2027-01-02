@@ -510,6 +510,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
         if !declared_modifies.contains(root_name) && !declared_modifies.contains(p.name.as_str()) {
             let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
             return Ok(Some(TargetVerdict {
+                unwind_path: None,
                 target_id: target_id.to_string(),
                 qualified_name: raw.qualified_name.clone(),
                 source_file: raw.source.begin.file.clone(),
@@ -549,6 +550,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
             other => {
                 let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
                 return Ok(Some(TargetVerdict {
+                    unwind_path: None,
                     target_id: target_id.to_string(),
                     qualified_name: raw.qualified_name.clone(),
                     source_file: raw.source.begin.file.clone(),
@@ -875,6 +877,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
     let proof_status = classify_with_boundaries(raw_status, &active_boundaries);
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     let verdict = TargetVerdict {
+        unwind_path: None,
         target_id: target_id.to_string(),
         qualified_name: raw.qualified_name.clone(),
         source_file: raw.source.begin.file.clone(),
@@ -1187,6 +1190,7 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         .unwrap_or_default();
 
     Ok(Some(TargetVerdict {
+        unwind_path: None,
         target_id: target_id.to_string(),
         qualified_name: raw.qualified_name.clone(),
         source_file: raw.source.begin.file.clone(),

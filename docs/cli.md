@@ -677,6 +677,21 @@ reason and verifier diagnostic. Only reports that match fresh compiler
 evidence supply these entries. The separate `--rust-cache-report` can
 retain valid timing measurements even when proof obligations fail.
 
+For a panic-free contract that fails through a call or drop, inspect
+`unwind_path` on the source verdict or matched dependency failure. Its
+`path` starts at the caller and follows compiler-resolved edges. Each
+entry gives the target ID, definition and provider hashes, name and
+source location. A report shows one path when several are possible.
+
+The final entry explains where verification stopped. A `cleanup-only`
+result leaves panic freedom unproved. An `external-may-panic` result
+identifies a function with a potentially panicking external call.
+`unresolved-transitive` means a dependency already carries an unwind
+obligation whose origin cannot be resolved in this inventory. The
+diagnostic does not establish that execution reaches a panic. Check
+`counterexamples` separately. Replay checks the reported path against
+the fresh build before publishing it in `dependency_failures`.
+
 The report marks a separately compiled dependency with `compiled_only`.
 Its targets and proof obligations stay in the receipt. The CLI verifies
 those targets in isolation and excludes them from parent call resolution

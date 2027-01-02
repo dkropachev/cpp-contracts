@@ -383,6 +383,7 @@ fn enforces_annotation_proof_separation_internal_axioms_and_async_progress_invar
 
     // 6. Direct forged verdict with `progress.discharged_by_safety = true` fails closed!
     let forged = TargetVerdict {
+        unwind_path: None,
         target_id: "forged".to_string(),
         qualified_name: "forged".to_string(),
         source_file: "src/f.cc".to_string(),

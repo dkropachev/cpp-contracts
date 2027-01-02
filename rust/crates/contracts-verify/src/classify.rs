@@ -294,6 +294,33 @@ pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyErro
 /// The engine may call this directly only when moving a checked receipt unchanged
 /// into a new verdict. Use `validate_target_verdict` for all incoming verdicts.
 pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), VerifyError> {
+    if let Some(trace) = &verdict.unwind_path {
+        let mut seen = std::collections::BTreeSet::new();
+        if verdict.proof_status != ProofStatus::Violated
+            || trace.path.len() < 2
+            || trace.path[0].target_id != verdict.target_id
+            || trace.path[0].name != verdict.qualified_name
+            || trace.path[0].source_file != verdict.source_file
+            || trace.path.iter().any(|hop| {
+                let Some((krate, _)) = hop.name.split_once("::") else {
+                    return true;
+                };
+                let expected =
+                    contracts_frontend_rust::rust_definition_id(krate, &hop.definition, &hop.name);
+                expected.as_ref().ok() != Some(&hop.target_id)
+                    || hop.provider.is_empty()
+                    || hop.source_file.is_empty()
+                    || hop.line == 0
+                    || !seen.insert((&hop.provider, &hop.definition))
+            })
+        {
+            return Err(VerifyError::IntegrityViolation(format!(
+                "invalid unwind path for target `{}`",
+                verdict.target_id
+            )));
+        }
+    }
+
     // 1. Safety NEVER discharges progress; async progress is NEVER unconditionally `proved`,
     //    and Tier 0 synchronous `proved` termination must carry zero premises.
     if verdict.progress.discharged_by_safety {

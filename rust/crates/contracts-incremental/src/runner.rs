@@ -406,6 +406,7 @@ pub fn contracts_verify_source_check(
     }
 
     let verdict = TargetVerdict {
+        unwind_path: None,
         target_id: target.id.clone(),
         qualified_name: target.qualified_name.clone(),
         source_file: target.source_file.clone(),

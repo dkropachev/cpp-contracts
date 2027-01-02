@@ -283,6 +283,17 @@ fn workspace_calls_require_fresh_proofs_and_induction() {
             }
         } else if case == "unwind" {
             assert_eq!(entry.proof_status, ProofStatus::Violated);
+            let trace = entry.unwind_path.as_ref().unwrap();
+            assert_eq!(trace.reason, contracts_verify::UnwindReason::CleanupOnly);
+            let [caller, drop] = trace.path.as_slice() else {
+                panic!("expected direct destructor path, got {trace:?}");
+            };
+            assert_eq!(caller.target_id, entry.target_id);
+            assert_eq!(graph.destructors.len(), 1);
+            assert_eq!(
+                graph.destructors.get(&drop.definition),
+                Some(&drop.provider)
+            );
             assert!(entry
                 .diagnostic
                 .as_deref()
