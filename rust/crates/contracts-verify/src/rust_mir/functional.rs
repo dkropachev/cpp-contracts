@@ -53,6 +53,30 @@ pub struct FunctionalVerdict {
     pub diagnostic: String,
 }
 
+// The CLI includes rejected obligations in the receipt digest. Keep the
+// exact diagnostic, source location and counts. Only the final elapsed
+// time in the checker summary varies between identical extractions.
+fn stable_check_output(output: &str) -> &str {
+    let Some((prefix, seconds)) = output
+        .trim_end_matches(['\r', '\n'])
+        .strip_suffix(" s")
+        .and_then(|s| s.rsplit_once(", in "))
+    else {
+        return output;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if prefix.lines().last().is_some_and(|line| {
+        line.starts_with("antt-project.json: ") && line.contains(" checked together: ")
+    }) && seconds
+        .split_once('.')
+        .is_some_and(|(whole, fraction)| digits(whole) && digits(fraction))
+    {
+        prefix
+    } else {
+        output
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_functional_project<E: AnTTExecutor>(
     family: FunctionalFamily,
@@ -77,10 +101,19 @@ fn execute_functional_project<E: AnTTExecutor>(
             Some(receipt),
             format!("functional proof `{theorem_name}` failed dual-kernel verification"),
         ),
-        Err(AnTTError::ElaborationFailed { stdout, stderr, reason, .. }) => (
+        Err(AnTTError::ElaborationFailed {
+            exit_code: Some(1),
+            stdout,
+            stderr,
+            reason,
+        }) => (
             ProofStatus::Violated,
             None,
-            format!("functional proof `{theorem_name}` rejected by AnTT ({reason}): {stdout} {stderr}"),
+            format!(
+                "functional proof `{theorem_name}` rejected by AnTT ({reason}): {} {}",
+                stable_check_output(&stdout),
+                stable_check_output(&stderr),
+            ),
         ),
         Err(err @ AnTTError::DualKernelFailed { .. }) => (
             ProofStatus::Violated,
@@ -1718,6 +1751,22 @@ mod tests {
     };
     use contracts_schema::sha256_bytes;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn rejection_replay_preserves_errors_and_counts_but_excludes_elapsed_time() {
+        let summary = "src/Lib.antt:7:80: TypeMismatch: expected 2, found 3\nantt-project.json: 1 library checked together: 2 module(s), 1 with errors, 12 declaration(s) admitted, 1 not";
+        for elapsed in ["0.04", "1.23"] {
+            let text = format!("{summary}, in {elapsed} s\n");
+            assert_eq!(stable_check_output(&text), summary);
+        }
+        for text in [
+            format!("{summary}, in 1.0 s\nother error"),
+            format!("{summary}, in NaN s"),
+            "src/Lib.antt: expected the text, in 0.04 s".to_string(),
+        ] {
+            assert_eq!(stable_check_output(&text), text);
+        }
+    }
 
     struct AuditOnlyExecutor;
     impl AnTTExecutor for AuditOnlyExecutor {
