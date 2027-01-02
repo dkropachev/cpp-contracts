@@ -87,9 +87,24 @@ Use a `rust-boolean` binding with `source`, `qualified_name`, ordered
 `rustc:` target ID from joint library verification. Approval covers the
 inline contract and source file, the binding and the independent evidence.
 The checker requires the actual source bytes at the compiler span. It accepts
-at most ten plain Boolean arguments and a Boolean result, with a pure
-expression body. Rust calls, projections, integer operations and remapped
-source are outside this fragment.
+a pure expression with a Boolean result and at most ten inputs. Up to four
+inputs may be integers of one fixed-width Rust type (8, 16, 32 or 64 bits,
+signed or unsigned). The remaining inputs must be Boolean. The body, contract,
+assumptions, trigger and property may compare integer inputs directly with
+one another or with zero. Calls, projections, arithmetic, comparisons with
+nonzero constants, machine casts and remapped source are outside this fragment.
+
+The checker pairs every Boolean assignment with every ordering of the integer
+inputs, including ties. Each integer in a row is the rank of its value among
+the distinct values in that row, starting at zero. The receipt names these
+inputs in `integer_rank_parameters`. If any clause or the implementation
+compares with zero, `zero_anchored` is true. The checker includes zero in
+the ordered values and subtracts its rank from every input rank. Unsigned
+inputs cannot precede zero. Every retained ordering occurs in the original
+type, and replacing values by their ranks preserves every allowed comparison.
+Boolean operators and branches preserve that equivalence. Two integers and
+one Boolean therefore require six rows when the integers are compared only
+with each other, even for 64-bit inputs.
 
 Pass `--rust-coverage build/coverage.json` to `contracts expectations` for
 validation, proofs and controls. Each run rebuilds the libraries and requires
@@ -97,7 +112,7 @@ the checked definition from the live dual-kernel run. At release use
 `contracts gate --rust-coverage build/coverage.json --rust-library-proofs build/proofs`.
 An imported profile report cannot supply this evidence.
 
-The checker enumerates every input under the assumptions and trigger. It
+The checker enumerates every input class under the assumptions and trigger. It
 checks that the preconditions hold, the extracted body satisfies the
 postconditions, and every result permitted by the postconditions satisfies
 the required observation. Mutate and verify also flip the output on each

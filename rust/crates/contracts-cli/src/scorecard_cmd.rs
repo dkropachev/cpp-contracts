@@ -1,6 +1,7 @@
 //! Live CLI handler for `contracts scorecard` (6-axis verification coverage
 //! scorecard, `docs/verification-metrics.md`).
 
+pub(crate) mod limits;
 mod replay;
 
 use contracts_boundaries::load_registry;
@@ -9,8 +10,7 @@ use contracts_gate::{
     render_scorecard_markdown, render_scorecard_table, VerificationScorecard,
 };
 use contracts_schema::{
-    atomic_write_text, discover_config, load_config, read_regular_to_string, ContractsConfig,
-    ExitCode, ProjectLanguage, SchemaError,
+    atomic_write_text, read_regular_to_string, ContractsConfig, ExitCode, ProjectLanguage,
 };
 use contracts_sidecar::{
     scanner::scan_files, summarize_spec_richness, ScanOptions, SpecRichnessSummary,
@@ -21,25 +21,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::cli::{Cli, OutputFormat, ScorecardArgs};
-use crate::{resolve_contracts_root, resolve_root};
-
-fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsConfig>, String> {
-    let contracts_root = resolve_contracts_root(cli, root);
-    if let Some(ref explicit) = cli.config {
-        let cfg = load_config(explicit)
-            .map_err(|e| format!("failed to load config `{}`: {e}", explicit.display()))?;
-        return Ok(Some(cfg));
-    }
-    match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
-        Ok(path) => {
-            let cfg = load_config(&path)
-                .map_err(|e| format!("failed to load config `{}`: {e}", path.display()))?;
-            Ok(Some(cfg))
-        }
-        Err(SchemaError::ConfigNotFound { .. }) => Ok(None),
-        Err(e) => Err(format!("config discovery failed: {e}")),
-    }
-}
+use crate::{resolve_root, try_load_optional_config};
 
 fn scan_repo_spec_richness(
     root: &Path,
@@ -114,6 +96,21 @@ fn read_json_vec(paths: &[std::path::PathBuf], label: &str) -> Result<Vec<Value>
         out.push(val);
     }
     Ok(out)
+}
+
+fn load_baseline(path: &Path, rust: bool) -> Result<VerificationScorecard, String> {
+    let raw = read_regular_to_string(path)
+        .map_err(|e| format!("failed to read baseline `{}`: {e}", path.display()))?;
+    let mut value: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid baseline JSON: {e}"))?;
+    let inner = value.get_mut("scorecard").map(Value::take).unwrap_or(value);
+    let mut base: VerificationScorecard = serde_json::from_value(inner)
+        .map_err(|e| format!("invalid baseline scorecard JSON: {e}"))?;
+    if rust {
+        contracts_gate::scorecard::rust::validate_baseline(&mut base)
+            .map_err(|e| format!("invalid Rust baseline `{}`: {e}", path.display()))?;
+    }
+    Ok(base)
 }
 
 pub fn run<W1: Write, W2: Write>(
@@ -206,23 +203,6 @@ pub fn run<W1: Write, W2: Write>(
         }))
     };
 
-    if let Some(matrix) = &matrix_val {
-        let receipts = match matrix["kind"].as_str() {
-            Some("rust-m2-matrix-bundle") => matrix["receipts"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            Some("rust-m2-artifact-accounting-receipt") => std::slice::from_ref(matrix),
-            _ => &[],
-        };
-        for item in receipts {
-            if let Err(e) = crate::exec_cmd::validate_rust_accounting(item) {
-                let _ = writeln!(err, "contracts scorecard: invalid artifact accounting: {e}");
-                return ExitCode::ToolOrIntegrityError;
-            }
-        }
-    }
-
     let mut project_name = args.project.clone();
     let mut language = args.lang.clone();
     let mut spec_richness = None;
@@ -283,16 +263,61 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::ToolOrIntegrityError;
     };
 
+    // Validate the comparison input before launching costly builds. Keep
+    // exactly the checked value even if the file changes during replay.
+    let baseline = match args.baseline.as_deref().map(|path| load_baseline(path, is_rust_reports)) {
+        Some(Ok(value)) => Some(value),
+        Some(Err(e)) => {
+            let _ = writeln!(err, "contracts scorecard: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        None => None,
+    };
+
+    let limits = match args.rust_limits.as_deref().map(limits::load).transpose() {
+        Ok(limits) => limits,
+        Err(e) => {
+            let _ = writeln!(err, "contracts scorecard: invalid Rust limits: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    };
+    let mut failures = Vec::new();
+    let rust_matrix = matrix_val.as_ref().is_some_and(|m| {
+        matches!(
+            m["kind"].as_str(),
+            Some("rust-m2-matrix-bundle" | "rust-m2-artifact-accounting-receipt")
+        )
+    });
     if is_rust_reports
         || rust_project
         || !args.dep_verify.is_empty()
         || args.compact_rust_baseline
         || args.rust_target_dir.is_some()
+        || limits.is_some()
+        || rust_matrix
     {
         match replay::check(
-            cli, &mut verify_val, &args.dep_verify, args.rust_target_dir.as_deref(), args.rust_cache_report.as_deref(),
+            cli,
+            &mut verify_val,
+            &args.dep_verify,
+            args.rust_target_dir.as_deref(),
+            args.rust_cache_report.as_deref(),
+            matrix_val.as_ref(),
+            &mut failures,
         ) {
-            Ok(budgets) if args.rust_cache_report.is_some() => verify_val["budgets"] = Value::Array(budgets),
+            Ok(budgets) if args.rust_cache_report.is_some() => {
+                if args.require_rust_budgets || args.require_rust_complete {
+                    for (profile, budget) in &budgets {
+                        if !budget.passed {
+                            failures.push(format!(
+                                "{profile} budget failed: {}",
+                                budget.violations.join(", ")
+                            ));
+                        }
+                    }
+                }
+                verify_val["budgets"] = json!(budgets.values().collect::<Vec<_>>());
+            }
             Ok(_) => (),
             Err(e) => {
                 let _ = writeln!(err, "contracts scorecard: Rust replay failed: {e}");
@@ -328,48 +353,7 @@ pub fn run<W1: Write, W2: Write>(
         };
     }
 
-    let comparison = match &args.baseline {
-        Some(path) => {
-            let raw = match read_regular_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = writeln!(
-                        err,
-                        "contracts scorecard: failed to read baseline `{}`: {e}",
-                        path.display()
-                    );
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            let mut base: VerificationScorecard = match serde_json::from_str::<Value>(&raw) {
-                Ok(mut val) => {
-                    let inner = val.get_mut("scorecard").map(Value::take).unwrap_or(val);
-                    match serde_json::from_value(inner) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = writeln!(
-                                err,
-                                "contracts scorecard: invalid baseline scorecard JSON: {e}"
-                            );
-                            return ExitCode::ToolOrIntegrityError;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = writeln!(err, "contracts scorecard: invalid baseline JSON: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            if !card.rust_profiles.is_empty() {
-                if let Err(e) = contracts_gate::scorecard::rust::validate_baseline(&mut base) {
-                    let _ = writeln!(err, "contracts scorecard: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            }
-            Some(compare_scorecards(&card, &base))
-        }
-        None => None,
-    };
+    let comparison = baseline.as_ref().map(|base| compare_scorecards(&card, base));
 
     let fmt = args.format.unwrap_or(cli.format);
     let card = if args.compact_rust_baseline {
@@ -423,6 +407,15 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::ToolOrIntegrityError;
     }
 
+    if let Some(limits) = &limits {
+        failures.extend(limits::failures(&card.rust_profiles, limits));
+    }
+    if args.require_rust_complete {
+        failures.extend(limits::release_failures(&card));
+    }
+    for reason in &failures {
+        let _ = writeln!(err, "contracts scorecard: {reason}");
+    }
     if args.fail_on_regression {
         if let Some(ref cmp) = comparison {
             if !cmp.passed {
@@ -437,7 +430,11 @@ pub fn run<W1: Write, W2: Write>(
         }
     }
 
-    ExitCode::Pass
+    if failures.is_empty() {
+        ExitCode::Pass
+    } else {
+        ExitCode::GateFailed
+    }
 }
 
 #[cfg(test)]

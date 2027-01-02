@@ -1,6 +1,8 @@
 //! Check the exact ordered projection of each request onto Cargo targets.
 //! Individual definition IDs can reappear in different feature builds.
 use super::*;
+use crate::scorecard_cmd::limits;
+use contracts_gate::scorecard::rust::{Counts, Dimensions};
 use contracts_schema::{is_valid_sha256_hex, ProjectLanguage};
 
 fn inventory(
@@ -71,6 +73,9 @@ struct BuildRef {
     request: usize,
     compiler_sha256: String,
     target_ids_sha256: String,
+    target_count: usize,
+    #[serde(skip)]
+    counts: Dimensions<Counts>,
 }
 
 type Index = BTreeMap<(usize, usize), BuildRef>;
@@ -81,11 +86,15 @@ fn projections(
     shards: usize,
     enabled: &BTreeSet<(usize, usize)>,
     index: &Index,
+    mut check: impl FnMut(usize, &BTreeSet<usize>, usize, &Dimensions<Counts>),
 ) -> Result<Vec<serde_json::Value>, String> {
     let mut seen = BTreeMap::new();
     let mut rows = Vec::new();
     for (request, (features, no_default)) in requests.iter().enumerate() {
         let mut builds = Vec::new();
+        let mut total = 0;
+        let mut origins = BTreeSet::new();
+        let mut counts = Dimensions::<Counts>::default();
         for (target, (pkg, kind, required)) in targets.iter().enumerate() {
             let supplement = request >= requests.len() - shards;
             let Some((flags, supplemented)) = feature_plan::project(
@@ -105,12 +114,18 @@ fn projections(
             let source = index.get(&(origin, target)).ok_or_else(|| {
                 format!("missing projected build for request {request}, target {target}")
             })?;
+            counts.include(&source.counts);
+            origins.insert(source.shard + 1);
+            total += source.target_count;
             builds.push(serde_json::json!({
                 "source": source,
                 "supplemented": supplemented,
             }));
         }
-        rows.push(serde_json::json!({"request": request, "builds": builds}));
+        check(request, &origins, total, &counts);
+        rows.push(serde_json::json!({
+            "request": request, "builds": builds, "target_count": total, "counts": counts,
+        }));
     }
     if seen.len() != index.len() {
         return Err("unreferenced feature build".into());
@@ -121,12 +136,15 @@ fn projections(
 pub(crate) fn run(
     cli: &Cli,
     root: &Path,
-    profile: &str,
-    reports: &[PathBuf],
-    replay: bool,
-    target_dir: Option<&Path>,
+    args: &crate::cli::ReconcileArgs,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
+    let profile = args.profile.as_str();
+    let reports = &args.reports;
+    let replay = args.replay;
+    let target_dir = args.target_dir.as_deref();
+    let limits = args.rust_limits.as_deref().map(limits::load).transpose()?;
+    let mut failures = Vec::new();
     if !replay {
         return Err(
             "feature reconciliation requires --replay to check every shard against live source"
@@ -145,6 +163,18 @@ pub(crate) fn run(
         .profiles
         .get(profile)
         .ok_or_else(|| format!("unknown profile {profile}"))?;
+    if let Some(expected) = config
+        .rust_checks
+        .as_ref()
+        .and_then(|policy| policy.feature_shards.get(profile))
+    {
+        if reports.len() != *expected {
+            return Err(format!(
+                "{profile} requires {expected} feature shards, received {}",
+                reports.len()
+            ));
+        }
+    }
     let cargo = p
         .cargo_profile
         .as_deref()
@@ -201,7 +231,7 @@ pub(crate) fn run(
         inventory(
             &submitted, profile, &shard, &cells, &plan, &targets, excluded,
         )?;
-        let args = VerifyArgs {
+        let verification = VerifyArgs {
             profile: profile.to_owned(),
             feature_plan: true,
             shard: Some(shard.clone()),
@@ -214,19 +244,65 @@ pub(crate) fn run(
         let (fresh, _) = verify_rust_manifest(
             cli,
             root,
-            &args,
+            &verification,
             &engine,
             &toolchain,
             Some(&config),
             &manifest,
         )?;
         if fresh != submitted {
-            return Err(format!(
-                "fresh extraction or proofs differ for {profile} shard {shard}"
-            ));
+            let scope = format!("{profile} shard {shard}");
+            for (build, live) in submitted.rust_builds.iter().zip(&fresh.rust_builds) {
+                if build != live {
+                    let request = live
+                        .feature_selection
+                        .as_ref()
+                        .ok_or("missing feature selection in live build")?
+                        .request;
+                    return Err(format!(
+                        "{scope} request {request} {} {:?} differs from the live compiler inventory",
+                        live.package,
+                        live.target
+                    ));
+                }
+            }
+            for (row, live) in submitted.verdicts.iter().zip(&fresh.verdicts) {
+                if row != live {
+                    return Err(format!(
+                        "{scope} {} proof differs from live replay",
+                        live.target_id
+                    ));
+                }
+            }
+            return Err(format!("fresh extraction or proofs differ for {scope}"));
         }
         let coverage = contracts_gate::scorecard::rust::feature_coverage(&fresh)
             .map_err(|e| format!("{profile} shard {shard}: {e}"))?;
+        if let Some(policy) = &config.rust_checks {
+            failures.extend(
+                rust_checks::proof_failures(&fresh, policy)
+                    .into_iter()
+                    .map(|reason| format!("{profile} shard {shard} {reason}")),
+            );
+        }
+        for cell in &coverage {
+            let scope = format!("{profile} shard {shard} request {}", cell.request);
+            if args.require_complete {
+                failures.extend(limits::completion_failures(
+                    &scope,
+                    &cell.counts,
+                    cell.target_count,
+                    &cell.specifications,
+                    &cell.dependencies,
+                ));
+                for (target, boundary) in &cell.unsafe_assumptions {
+                    failures.push(format!(
+                        "{scope} {target} requires independent review of {boundary}"
+                    ));
+                }
+            }
+        }
+        let mut totals = coverage.iter().flat_map(|cell| &cell.build_counts);
         for (build, ((request, target), evidence)) in cells
             .iter()
             .flat_map(|cell| cell.builds.iter().map(|(t, _)| (cell.request, *t)))
@@ -240,6 +316,8 @@ pub(crate) fn run(
                 compiler_sha256: evidence.compiler_sha256.clone(),
                 target_ids_sha256: contracts_schema::canonical_json_sha256(&evidence.target_ids)
                     .map_err(|e| e.to_string())?,
+                counts: totals.next().ok_or("missing feature build totals")?.clone(),
+                target_count: evidence.target_ids.len(),
             };
             if positions.insert((request, target), reference).is_some() {
                 return Err(format!(
@@ -261,10 +339,24 @@ pub(crate) fn run(
         reports.len(),
         &enabled,
         &positions,
+        |request, origins, total, counts| {
+            if let Some(limits) = &limits {
+                let indices = origins.iter().map(usize::to_string).collect::<Vec<_>>();
+                let shard = format!("{}/{}", indices.join(","), reports.len());
+                let scope = format!("{profile} shard {shard} request {request}");
+                failures.extend(limits::scope_failures(&scope, counts, total, limits));
+            }
+        },
     )?;
     let cargo_targets: Vec<_> = targets.iter().map(|(package, kind, required)| {
         serde_json::json!({"package": package, "target": kind.cargo_args(), "required": required})
     }).collect();
+    if args.require_complete && space.proof_status != ProofStatus::Proved {
+        failures.push(format!(
+            "{profile} feature equivalence is {} ({} unplanned raw requests)",
+            space.proof_status, space.unplanned_raw_requests
+        ));
+    }
     let report = serde_json::json!({
         "profile": profile,
         "planned_requests": plan.requests.len(),
@@ -273,10 +365,11 @@ pub(crate) fn run(
         "effective_space_size": space.effective_space_size,
         "unplanned_raw_requests": space.unplanned_raw_requests,
         "source_replayed": replay,
+        "limit_failures": (limits.is_some() || args.require_complete || !failures.is_empty()).then_some(&failures),
         "shards": checked,
         "cargo_targets": cargo_targets,
         "projections": projections,
-        "equivalence": ProofStatus::Unproved,
+        "equivalence": space.proof_status,
     });
     if let Some(path) = &cli.output {
         atomic_write_json(&path.join("feature-reconciliation.json"), &report)
@@ -287,5 +380,6 @@ pub(crate) fn run(
         "{}",
         to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(failures)
 }

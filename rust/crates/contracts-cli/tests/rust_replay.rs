@@ -177,6 +177,17 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
         );
         assert_eq!(card["rust_profiles"][profile]["target_count"], 2);
     }
+    // Reject an aggregate-only baseline before attempting either replay,
+    // even if the supplied inventory is missing a profile as well.
+    let mut aggregate_only = card.clone();
+    aggregate_only.as_object_mut().unwrap().remove("rust_profiles");
+    fs::write(root.join("old.json"), serde_json::to_vec(&aggregate_only).unwrap()).unwrap();
+    let error = contracts(root, &[
+        "scorecard", "--verify", "dev.json", "--baseline", "old.json",
+        "--rust-target-dir", target, "--rust-cache-report", "unused.json",
+    ]).unwrap_err();
+    assert!(error.contains("missing Rust baseline profiles"), "{error}");
+    assert!(!root.join("unused.json").exists());
     // Even authentic, freshly generated check reports cannot replace the
     // instance inventories required by a compiled baseline.
     fs::write(
@@ -518,6 +529,12 @@ pub fn forward(flag: bool) -> bool { std::hint::black_box(flag) }
         verify(profile, path, &args)
     };
     let mut original = dependency("shipping", "issuer.json", &[]);
+    let config = root.join("contracts.toml");
+    let project = fs::read_to_string(&config).unwrap();
+    let require_dependency = |profile: &str| {
+        fs::write(&config, format!("{project}\n[rust_dependencies.provider]\nprofile=\"{profile}\"\npackage=\"envelope\"\ndependencies=[\"issuer\"]\n")).unwrap();
+    };
+    require_dependency("shipping");
     let parent = &original.rust_builds[0];
     let dep = &parent.dependencies[0];
     assert!(parent
@@ -551,7 +568,7 @@ pub fn forward(flag: bool) -> bool { std::hint::black_box(flag) }
         dependency("shipping", "variant.json", args);
         let error = run("variant.json").unwrap_err();
         assert!(
-            error.contains("dependency parent") && error.contains("envelope"),
+            error.contains("rust_dependencies.provider") && error.contains("envelope"),
             "{error}"
         );
     }
@@ -568,8 +585,10 @@ pub fn forward(flag: bool) -> bool { std::hint::black_box(flag) }
     )
     .unwrap();
     let error = run("swapped.json").unwrap_err();
-    assert!(error.contains("dependency evidence differs"), "{error}");
+    assert!(error.contains("no matching report for rust_dependencies.provider"), "{error}");
 
+    assert!(run("forward.json").unwrap_err().contains("rust_dependencies.provider"));
+    require_dependency("instrumented");
     let conditional = run("forward.json").unwrap();
     assert_eq!(conditional["trust"]["imported_verified_dependencies"], 0);
     assert!(
@@ -579,4 +598,212 @@ pub fn forward(flag: bool) -> bool { std::hint::black_box(flag) }
         "{}",
         conditional["trust"]
     );
+
+    // A development dependency may be built in the same Cargo invocation
+    // without its provider being loaded by the parent. Verify every body,
+    // but never use such a compilation to close a parent call.
+    require_dependency("shipping");
+    let group = || {
+        contracts(
+            root,
+            &[
+                "verify",
+                "--manifest-path",
+                "Cargo.toml",
+                "--dependency-group",
+                "provider",
+                "--target-dir",
+                target,
+                "--output",
+                "separate.json",
+                "--json",
+            ],
+        )
+    };
+    let shipping = fs::read_to_string(&config).unwrap();
+    let separate = format!("{shipping}\ncompiled_only=[\"issuer\"]\n");
+    fs::write(&config, &separate).unwrap();
+    let error = group().unwrap_err();
+    assert!(error.contains("expected a separately compiled"), "{error}");
+
+    // Keep the Cargo dependency and remove just the use of this crate.
+    let unused = fs::read_to_string(&lib)
+        .unwrap()
+        .replace("pub use issuer::accept;", "");
+    fs::write(&lib, unused).unwrap();
+    fs::write(&config, &shipping).unwrap();
+    let error = group().unwrap_err();
+    assert!(error.contains("was not loaded by"), "{error}");
+    fs::write(&config, &separate).unwrap();
+    verify("instrumented", "dev.json", &["--all-targets"]);
+    verify("shipping", "release.json", &["--all-targets"]);
+    let mut receipt: VerificationReceipt = serde_json::from_value(group().unwrap()).unwrap();
+    let dep = &receipt.rust_builds[0].dependencies[0];
+    assert!(dep.compiled_only);
+    assert_eq!(dep.target_ids.len(), 1);
+    assert!(receipt
+        .verdicts
+        .iter()
+        .any(|v| v.target_id == dep.target_ids[0]
+            && v.antt_receipt.is_some()
+            && v.proof_status.is_discharged()));
+    assert_eq!(
+        run("separate.json").unwrap()["trust"]["imported_verified_dependencies"],
+        0
+    );
+
+    // A recomputed outer seal cannot promote an unused compiler unit.
+    receipt.rust_builds[0].dependencies[0].compiled_only = false;
+    receipt.receipt_sha256 = receipt.compute_sha256().unwrap();
+    fs::write(
+        root.join("forged.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    let error = run("forged.json").unwrap_err();
+    assert!(
+        error.contains("no matching report for rust_dependencies.provider"),
+        "{error}"
+    );
+
+    // Cargo package spelling must match exactly even when both names
+    // normalize to the same rustc crate identifier.
+    fs::create_dir_all(root.join("other_item/src")).unwrap();
+    fs::write(
+        root.join("other_item/Cargo.toml"),
+        "[package]\nname='other_item'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("other_item/src/lib.rs"),
+        "pub fn id(x:bool)->bool{x}",
+    )
+    .unwrap();
+    let original_manifest = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{original_manifest}\nother_item={{path='other_item'}}\n"),
+    )
+    .unwrap();
+    let lock = || {
+        assert!(Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success())
+    };
+    lock();
+    fs::write(&config, separate.replace("issuer", "other-item")).unwrap();
+    let error = group().unwrap_err();
+    assert!(error.contains("unexpected package other_item"), "{error}");
+    fs::write(&manifest, original_manifest).unwrap();
+    lock();
+
+    // Cargo reused the first build of the dependency. The second parent
+    // must still report its own rustc imports.
+    fs::create_dir_all(root.join("examples")).unwrap();
+    fs::write(
+        root.join("examples/consumer.rs"),
+        "pub use issuer::accept; fn main() {}",
+    )
+    .unwrap();
+    fs::write(
+        &config,
+        separate.replace(
+            r#"target_kinds=["lib"]"#,
+            r#"target_kinds=["lib","example"]"#,
+        ),
+    )
+    .unwrap();
+    let error = group().unwrap_err();
+    assert!(
+        error.contains("loaded by envelope") && error.contains("consumer"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn dependency_credit_selects_the_loaded_target_copy_among_host_builds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_workspace(root);
+    let path = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        manifest
+            + r#"
+dual-role={path="helper"}
+[build-dependencies]
+dual-role={path="helper",features=["host"]}
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("helper/src")).unwrap();
+    fs::write(
+        root.join("helper/Cargo.toml"),
+        r#"
+[package]
+name="dual-role"
+version="0.1.0"
+edition="2021"
+[features]
+host=[]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper/src/lib.rs"),
+        r#"
+pub fn read(flag: bool) -> bool { flag }
+#[cfg(feature="host")]
+pub fn build_only() -> bool { true }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        "fn main() { assert!(dual_role::build_only()); }",
+    )
+    .unwrap();
+    let lib = root.join("src/lib.rs");
+    fs::write(
+        &lib,
+        fs::read_to_string(&lib).unwrap() + "\npub use dual_role::read;\n",
+    )
+    .unwrap();
+    assert!(Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    let report = contracts(
+        root,
+        &[
+            "verify",
+            "--manifest-path",
+            "Cargo.toml",
+            "--package",
+            "envelope",
+            "--profile",
+            "shipping",
+            "--verify-dep",
+            "dual-role",
+            "--json",
+        ],
+    )
+    .unwrap();
+    let parent = &report["rust_builds"][0];
+    let dep = &parent["dependencies"][0];
+    assert_eq!(dep["package"], "dual-role");
+    assert_eq!(dep["compiled_only"], false);
+    assert_eq!(dep["target_ids"].as_array().unwrap().len(), 1);
+    assert!(parent["resolved_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p[0] == "dual_role" && p[1] == dep["provider"]));
 }

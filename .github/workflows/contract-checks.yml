@@ -278,6 +278,13 @@ jobs:
                   # Match the installed binaries used by downstream C++ repositories.
                   ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
                     cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp -p contracts-cli
+
+                  CPP_CONTRACTS_DRIVER_BIN=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+                      --test features_cli --test verify_macros_tests -- --ignored
+                  CPP_CONTRACTS_DRIVER_BIN=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+                    cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+                      --lib changes_to_optimized_mir -- --ignored
                   ;;
                 commands)
                   cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked

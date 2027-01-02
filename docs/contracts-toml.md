@@ -28,6 +28,10 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `toolchain` | table | Yes | Pinned container image, lockfile, and dual-kernel integrity settings. |
 | `boundaries` | table | Yes | Boundary registry location and canonical enforcement policy. |
 | `profiles` | map of tables | Yes | Non-empty map of `[profiles.<id>]` build/verification configurations. |
+| `rust_dependencies` | map of tables | No | Cargo selections required during Rust scorecard replay. |
+| `rust_artifacts` | map of tables | No | Library packages to rebuild for artifact accounting in all profiles. |
+| `rust_mutations` | map of tables | No | Expected compiler IDs and violations in a conditional compilation control. |
+| `rust_checks` | table | No | Require checked Rust source proofs and enforce per-profile floors. |
 | `features` | table | No | Optional compile-time feature-space strategy, exclusions, and FIM caps (`#185`, `#339`). |
 | `usage` | table | No | Optional downstream/user-specific feature & API entrypoint shrinking slice. |
 | `progress` | table | No | Optional 3-tier progress defaults (`discharged_by_safety` MUST remain `false`; Tier 1 async premises only). |
@@ -73,6 +77,144 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `cargo_profile` | `string` | No | Cargo profile name (e.g. `"dev"`, `"release"`). |
 | `cfgs` | `string[]` | No | Optional custom `--cfg` flags forwarded to `rustc` during extraction and feature planning (no whitespace/control chars). |
 | `rustflags` | `string[]` | No | Optional raw `rustc` flags forwarded via `CARGO_ENCODED_RUSTFLAGS` (no control chars). |
+
+#### `[rust_dependencies.<group>]`
+
+Declare one group for each dependency verification run. Use a unique
+name made of letters, digits, underscores and internal hyphens.
+
+```toml
+[rust_dependencies.transport]
+package = "client"
+profile = "rust-dev"
+features = ["streaming"]
+no_default_features = false
+dependencies = ["bytes", "futures-core"]
+```
+
+`package` names the Cargo parent and `profile` must exist in `[profiles]`.
+`dependencies` must contain distinct package names, including after Cargo
+normalizes hyphens to underscores. Specify the parent package's local
+`features` explicitly for this build. They default to an empty list and
+`no_default_features` defaults to false. Two names cannot select the same
+profile, parent, default setting, feature set and dependency set.
+
+Cargo can compile a development dependency even when the parent compiler
+does not load the crate. For such a dependency, keep its package name in
+`dependencies` and also list it in `compiled_only`. The list defaults to
+empty and must be a distinct subset of `dependencies`. Each listed crate
+must have a compiled inventory, source proofs and a unique compiler unit.
+The verifier rejects a loaded provider listed as `compiled_only` and an
+unloaded provider requested as an import. A separate proof cannot close
+calls in the parent or increase its verified import count.
+
+Use [the verification CLI](cli.md) to build each group and replay the
+complete set. Each group needs fresh compiler evidence for every requested
+crate. A workspace target that happens to have the same name cannot supply
+that evidence.
+
+#### `[rust_artifacts.<package>]`
+
+Declare each library required in the artifact matrix. An empty package
+table still requires a certified build in every declared profile.
+
+```toml
+[rust_artifacts.client]
+min_object_proofs.rust-dev = 1
+
+[rust_artifacts.transport]
+```
+
+Supply one `exec rust` receipt per package to `scorecard --matrix`.
+Use the profile's configured features with Cargo defaults. Additional
+feature selections are separate experiments. The optional
+`min_object_proofs` map requires at least the specified number of
+source-to-object proofs per named profile. A pass gives no credit for
+linked executable preservation.
+
+#### `[rust_mutations.<group>]`
+
+Each group names a `package`, declared `profile` and one additional `cfg`
+identifier that enables a negative control. List the exact rustc target
+IDs from the variant under `functional`, `progress` or `undeclared`. At
+least one is required. A target can have independent source and progress
+violations. `undeclared` requires a missing external call contract on an
+existing definition. Use the checkout's regular verifier and profile flags
+to obtain the IDs from a real extraction.
+
+```sh
+contracts --root "$PWD" verify --manifest-path Cargo.toml --package policy \
+  --profile rust-dev --cfg negative --json
+contracts --root "$PWD" mutate --rust-group invert --json >controls.json
+contracts --root "$PWD" mutate --rust-group invert --replay controls.json --json
+```
+
+The first command should report the intended violations. The other commands
+run both builds in fresh directories. They require a passing baseline, every
+declared violation in the variant and no additional source or progress
+violations. A build failure, missing proof or unexpected definition cannot
+serve as a detected mutation. Replay compares the complete canonical report.
+This is a test of existing conditional source. It grants no proof credit.
+
+#### `[rust_checks]`
+
+```toml
+[rust_checks]
+deny_cleanup_only = true
+deny_unwind = true
+min_annotations = 8
+min_postconditions = 10
+min_protocol_claims = 3
+min_proved_protocols = 2
+min_proved_progress = 6
+feature_shards = { rust-dev = 2, rust-release = 4 }
+```
+
+With this section present, Cargo verification and source replay require
+each target to be proved or conditional, each theorem to have a passing
+dual-kernel receipt with zero axioms and holes, and no progress violation.
+`deny_cleanup_only` rejects workspace proofs based on unwind cleanup alone.
+It defaults to false. Explicitly imported dependency targets retain their
+own unwind policy. Expanded macro probes always reject cleanup-only proofs.
+`deny_unwind` also rejects an explicit `exits(unwind)` on any compiler target
+in the workspace, including generated implementations.
+
+The minima default to zero and apply independently to each all-target profile.
+`min_annotations` counts distinct direct contract attribute sites in the
+compiler extraction. It includes nontrivial predicates, frame and ordering
+clauses, progress and decreases. Repeated expansions of a single attribute
+count once. Inherited contracts and inactive source declarations do not count.
+`min_postconditions` counts compiler definitions with a nontrivial postcondition.
+`min_protocol_claims` counts targets with progress premises beyond the default
+scheduler assumptions. These three counts measure declarations only.
+`min_proved_protocols` counts those explicit progress claims with a conditional
+proof and `min_proved_progress` counts unconditional progress proofs.
+
+The optional `feature_shards` map pins a positive shard count for every
+declared profile. `features reconcile` then rejects a different partition
+even if the submitted shards are internally consistent with each other.
+
+#### `[rust_checks.expectations.<id>]`
+
+Pin the shape of the input space for a Boolean predicate in
+`contracts/expectations.json` using its requirement ID.
+
+```toml
+[rust_checks.expectations.before]
+rows = 3
+integer_rank_parameters = ["left", "right"]
+zero_anchored = false
+```
+
+`expectations mutate` and `expectations verify` require each named predicate
+in every profile. The verifier derives the table from live compiler evidence.
+It checks the ordered list of integer parameters, whether comparison with
+zero participates and the number of distinct triggered inputs. Each input
+must have one detected single-row mutation. A pure Boolean table uses
+`integer_rank_parameters = []` and `zero_anchored = false`. Removing a
+required ID, changing its domain or leaving a candidate without a source
+or implication proof fails the gate. Independent approval remains a separate
+requirement of `verify`.
 
 #### `[features]` (Optional — `#185` / `#339` Feature-Space Policy)
 

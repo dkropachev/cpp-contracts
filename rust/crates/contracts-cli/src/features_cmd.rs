@@ -806,10 +806,17 @@ pub fn run<W1: Write, W2: Write>(
     };
 
     let res = match &args.command {
-        FeaturesCommand::Reconcile { profile, reports, replay, target_dir } => {
-            crate::verify_cmd::reconcile::run(
-                cli, &root, profile, reports, *replay, target_dir.as_deref(), out
-            )
+        FeaturesCommand::Reconcile(args) => {
+            match crate::verify_cmd::reconcile::run(cli, &root, args, out) {
+                Ok(failures) if !failures.is_empty() => {
+                    for failure in failures {
+                        let _ = writeln!(err, "contracts features reconcile: {failure}");
+                    }
+                    return ExitCode::GateFailed;
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            }
         }
         FeaturesCommand::Analyze {
             profile,

@@ -25,12 +25,30 @@ pub mod verify_cmd;
 pub mod verify_macros_cmd;
 
 use clap::Parser;
-use contracts_schema::ExitCode;
+use contracts_schema::{discover_config, load_config, ContractsConfig, ExitCode, SchemaError};
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{Cli, Commands};
+
+fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsConfig>, String> {
+    let contracts_root = resolve_contracts_root(cli, root);
+    if let Some(ref explicit) = cli.config {
+        let cfg = load_config(explicit)
+            .map_err(|e| format!("failed to load config `{}`: {e}", explicit.display()))?;
+        return Ok(Some(cfg));
+    }
+    match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
+        Ok(path) => {
+            let cfg = load_config(&path)
+                .map_err(|e| format!("failed to load config `{}`: {e}", path.display()))?;
+            Ok(Some(cfg))
+        }
+        Err(SchemaError::ConfigNotFound { .. }) => Ok(None),
+        Err(e) => Err(format!("config discovery failed: {e}")),
+    }
+}
 
 /// Execute the `contracts` CLI with arbitrary `argv` and custom stdout/stderr sinks.
 pub fn run_with_io<I, T, W1, W2>(args: I, out: &mut W1, err: &mut W2) -> ExitCode
@@ -56,7 +74,47 @@ where
         }
     };
 
-    dispatch(&parsed, out, err)
+    // Keep the command's report on stdout, even for an incomplete verdict.
+    // Callers can distinguish a missing obligation from an invalid input
+    // without having to recognize human error prefixes or parse log files.
+    let stage = match &parsed.command {
+        Commands::Mutate(args)
+            if args.rust_group.is_some()
+                && (args.json || parsed.format == cli::OutputFormat::Json) =>
+        {
+            Some("mutate")
+        }
+        Commands::Scorecard(args)
+            if args.format.unwrap_or(parsed.format) == cli::OutputFormat::Json =>
+        {
+            Some("scorecard")
+        }
+        Commands::Features(args)
+            if parsed.format == cli::OutputFormat::Json
+                && matches!(args.command, cli::FeaturesCommand::Reconcile(_)) =>
+        {
+            Some("features reconcile")
+        }
+        Commands::Expectations { .. } if parsed.format == cli::OutputFormat::Json => {
+            Some("expectations")
+        }
+        _ => None,
+    };
+    if let Some(stage) = stage {
+        let mut messages = Vec::new();
+        let code = dispatch(&parsed, out, &mut messages);
+        if !messages.is_empty() {
+            let messages = String::from_utf8_lossy(&messages);
+            let diagnostics = serde_json::json!({
+                "command": stage, "exit_code": code.as_i32(),
+                "reasons": messages.lines().collect::<Vec<_>>(),
+            });
+            let _ = writeln!(err, "{diagnostics}");
+        }
+        code
+    } else {
+        dispatch(&parsed, out, err)
+    }
 }
 
 /// Execute the `contracts` CLI using process standard streams.
@@ -245,6 +303,22 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                         &flags,
                     )?
                 };
+                if *all_profiles && rust_coverage.is_some() {
+                    for result in &assessment.results {
+                        let e = &result["expectation"];
+                        let id = e["id"].as_str().ok_or("missing expectation ID")?;
+                        let covered = e["profiles"]
+                            .as_array()
+                            .ok_or("missing expectation profiles")?;
+                        for profile in cfg.profiles.keys() {
+                            if !covered.iter().any(|p| p.as_str() == Some(profile)) {
+                                assessment
+                                    .gaps
+                                    .push(format!("{id} missing required Rust profile {profile}"));
+                            }
+                        }
+                    }
+                }
                 if *all_profiles && !matches!(stage, Stage::Approvals | Stage::Verify) {
                     let covered: std::collections::BTreeSet<_> = assessment.results.iter()
                         .filter_map(|r| r["expectation"]["profiles"].as_array())
@@ -292,9 +366,28 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                             } else {
                                 evidence["cfg"].as_str().unwrap_or("see JSON for profile evidence")
                             };
-                            writeln!(out, "{id}    {profile}    {summary}").map_err(|e| e.to_string())?;
+                            writeln!(out, "{id}    {profile}    {summary}")
+                                .map_err(|e| e.to_string())?;
+                            for control in evidence["single_row_controls"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                            {
+                                let outcome = if control["detected"] == true {
+                                    "detected"
+                                } else {
+                                    "survived"
+                                };
+                                writeln!(
+                                    out,
+                                    "    {outcome}    {} -> {}",
+                                    control["input"], control["mutated_result"]
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
                             if let Some(version) = evidence["operator_version"].as_u64() {
-                                writeln!(out, "    operator version {version}").map_err(|e|e.to_string())?;
+                                writeln!(out, "    operator version {version}")
+                                    .map_err(|e| e.to_string())?;
                             }
                             for skip in evidence["skipped"].as_array().into_iter().flatten() {
                                 writeln!(out, "    skipped    {skip}").map_err(|e|e.to_string())?;

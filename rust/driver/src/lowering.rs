@@ -28,6 +28,14 @@ fn layout<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Json> {
     ]))
 }
 
+pub(super) fn graph_mode() -> effects::GraphMode {
+    if env::var_os("CPP_CONTRACTS_RUST_LLVM").is_some() {
+        effects::GraphMode::Refinement
+    } else {
+        effects::GraphMode::Preservation
+    }
+}
+
 pub(super) fn stage<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -74,6 +82,16 @@ pub(super) fn settings(tcx: TyCtxt<'_>) -> Json {
     Json::obj(vec![
         ("mir_opt_level", num(tcx.sess.mir_opt_level())),
         (
+            "cpu",
+            Json::Str(
+                opts.cg
+                    .target_cpu
+                    .clone()
+                    .unwrap_or_else(|| tcx.sess.target.cpu.to_string()),
+            ),
+        ),
+        ("features", Json::Str(opts.cg.target_feature.clone())),
+        (
             "mir_enable_passes",
             Json::Arr(
                 z.mir_enable_passes
@@ -104,6 +122,41 @@ pub(super) fn settings(tcx: TyCtxt<'_>) -> Json {
         ("overflow_checks", Json::Bool(tcx.sess.overflow_checks())),
         ("debug_assertions", Json::Bool(opts.debug_assertions)),
     ])
+}
+
+fn llvm_paths(tcx: TyCtxt<'_>) -> Vec<Json> {
+    use rustc_session::config::OutputType;
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let outputs = tcx.output_filenames(());
+    units
+        .iter()
+        .map(|unit| {
+            let path = if units.len() == 1 {
+                outputs
+                    .path(OutputType::LlvmAssembly)
+                    .as_path()
+                    .to_path_buf()
+            } else {
+                outputs.temp_path_for_cgu(OutputType::LlvmAssembly, unit.name().as_str())
+            };
+            Json::Str(path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// Crate-wide evidence also applies when no individual definition has a proof.
+pub(super) fn outputs(tcx: TyCtxt<'_>) -> Json {
+    let mut paths = llvm_paths(tcx);
+    for kind in tcx.crate_types() {
+        let path = rustc_session::output::out_filename(
+            tcx.sess,
+            *kind,
+            tcx.output_filenames(()),
+            tcx.crate_name(rustc_span::def_id::LOCAL_CRATE),
+        );
+        paths.push(Json::Str(path.as_path().to_string_lossy().into_owned()));
+    }
+    Json::Arr(paths)
 }
 
 pub(super) fn capture<'tcx>(
@@ -147,23 +200,7 @@ pub(super) fn capture<'tcx>(
             .output_types
             .contains_key(&rustc_session::config::OutputType::LlvmAssembly)
         {
-            use rustc_session::config::OutputType;
-            let outputs = tcx.output_filenames(());
-            let paths = units
-                .iter()
-                .map(|unit| {
-                    let path = if units.len() == 1 {
-                        outputs
-                            .path(OutputType::LlvmAssembly)
-                            .as_path()
-                            .to_path_buf()
-                    } else {
-                        outputs.temp_path_for_cgu(OutputType::LlvmAssembly, unit.name().as_str())
-                    };
-                    Json::Str(path.to_string_lossy().into_owned())
-                })
-                .collect();
-            pair.insert("llvm_paths".into(), Json::Arr(paths));
+            pair.insert("llvm_paths".into(), Json::Arr(llvm_paths(tcx)));
             use rustc_session::config::Lto;
             let lto = match tcx.sess.lto() {
                 Lto::No => "off",
@@ -221,8 +258,7 @@ pub(super) fn capture<'tcx>(
         pair.insert("settings".into(), settings(tcx));
         pair.insert(
             "optimized".into(),
-            stage(tcx, body, "instance_mir", effects::GraphMode::Preservation)
-                .unwrap_or(Json::Null),
+            stage(tcx, body, "instance_mir", graph_mode()).unwrap_or(Json::Null),
         );
         pair.insert(
             "units".into(),

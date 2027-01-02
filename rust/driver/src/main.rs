@@ -297,8 +297,11 @@ fn normalize_source_file_path(raw: &str) -> String {
 }
 
 fn span_to_json(tcx: TyCtxt<'_>, span: Span) -> Json {
+    original_span_to_json(tcx, effective_source_span(span))
+}
+
+fn original_span_to_json(tcx: TyCtxt<'_>, effective: Span) -> Json {
     let sm = tcx.sess.source_map();
-    let effective = effective_source_span(span);
     let lo = sm.lookup_char_pos(effective.lo());
     let hi = sm.lookup_char_pos(effective.hi());
     let file_lo = normalize_source_file_path(&lo.file.name.prefer_remapped_unconditionally().to_string());
@@ -6736,6 +6739,7 @@ fn extract_mir_safety<'tcx>(
             "normal_drops",
             Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
         ),
+        ("direct_contract", direct_contract_site(tcx, local_def_id)),
         ("provider_hash", Json::Str(origins::safety_provider(tcx, local_def_id.to_def_id()))),
         (
             "call_providers",
@@ -6803,6 +6807,23 @@ fn extract_mir_safety<'tcx>(
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ])
+}
+
+/// A proc macro produces the metadata attribute. Preserve the site of that
+/// invocation inside a macro definition, before recursively remapping to
+/// outer invocations. Multiple expansions count once.
+#[allow(deprecated)]
+fn direct_contract_site(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Json {
+    tcx.get_all_attrs(local_def_id)
+        .iter()
+        .find_map(|a| {
+            if !a.doc_str()?.as_str().starts_with("cpp-contracts:") {
+                return None;
+            }
+            let invocation = a.span().ctxt().outer_expn_data().call_site;
+            (!invocation.is_dummy()).then(|| original_span_to_json(tcx, invocation))
+        })
+        .unwrap_or(Json::Null)
 }
 
 fn extract_doc_contracts(
@@ -7212,8 +7233,6 @@ fn extract_function<'tcx>(
     let exits = env::var("CPP_CONTRACTS_RUST_EXIT_ROOTS")
         .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
 
-    let preserve = env::var("CPP_CONTRACTS_RUST_PRESERVATION_ROOTS")
-        .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
     let is_generic = has_type_or_const_generics(tcx, def_id);
     let is_async = tcx.asyncness(def_id).is_async();
 
@@ -7223,6 +7242,30 @@ fn extract_function<'tcx>(
 
     let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
     let generic_record = is_generic && generic_record_input(tcx, &body);
+    // Discover candidates from the compiler's types, including the byte
+    // buffer projections used by the preservation extractor.
+    let byte_slice = |ty: Ty<'tcx>, mutable: bool| {
+        matches!(ty.kind(), TyKind::Ref(_, inner, mode)
+            if mode.is_mut() == mutable && matches!(inner.kind(), TyKind::Slice(elem) if *elem == tcx.types.u8))
+    };
+    let byte_cursor = |ty: Ty<'tcx>| {
+        matches!(ty.kind(), TyKind::Ref(_, inner, mode)
+            if mode.is_mut() && matches!(inner.kind(), TyKind::Tuple(fields)
+                if fields.len() == 2 && byte_slice(fields[0], true) && fields[1] == tcx.types.usize))
+    };
+    // Unsupported bodies and absent instances remain in the inventory.
+    let preserve = env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some()
+        && !is_generic
+        && !is_async
+        && !is_unsafe
+        && (sig
+            .inputs_and_output
+            .iter()
+            .all(|ty| matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)))
+            || sig
+                .inputs()
+                .first()
+                .is_some_and(|ty| byte_cursor(*ty) || byte_slice(*ty, false)));
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
@@ -7248,43 +7291,42 @@ fn extract_function<'tcx>(
         if (!is_generic || generic_record) && !name.is_empty() {
             let mut observations = None;
             let shape = match ty.kind() {
-                _ if preserve && idx == 0 && ty.to_string() == "&mut (&mut [u8], usize)" => {
-                    Some(Projection {
-                        shared: false,
-                        record: true,
-                        variants: vec![],
-                        fields: vec![
-                            (format!("{name}.cap"), tcx.types.usize),
-                            (format!("{name}.len"), tcx.types.usize),
-                            (format!("{name}.byte"), tcx.types.u8),
-                        ],
-                        field_slots: vec![Some(0), Some(1), Some(2)],
-                        nested_fields: HashMap::new(),
-                        tagged_fields: HashMap::new(),
-                        slice_len_slots: HashMap::new(),
-                        vec_len_slots: HashMap::new(),
-                        field_variants: HashMap::new(),
-                    })
-                }
-                _ if preserve && idx == 0 && ty.to_string() == "&[u8]" => {
-                    Some(Projection {
-                        shared: true,
-                        record: true,
-                        variants: vec![],
-                        fields: vec![
-                            (format!("{name}.len"), tcx.types.usize),
-                            (format!("{name}.byte"), tcx.types.u8),
-                        ],
-                        field_slots: vec![Some(0), Some(1)],
-                        nested_fields: HashMap::new(),
-                        tagged_fields: HashMap::new(),
-                        slice_len_slots: HashMap::new(),
-                        vec_len_slots: HashMap::new(),
-                        field_variants: HashMap::new(),
-                    })
-                }
-                TyKind::Ref(_, inner, mode) if !mode.is_mut() && matches!(inner.kind(),
-                    TyKind::Slice(element) if *element == tcx.types.u8) => {
+                _ if preserve && idx == 0 && byte_cursor(*ty) => Some(Projection {
+                    shared: false,
+                    record: true,
+                    variants: vec![],
+                    fields: vec![
+                        (format!("{name}.cap"), tcx.types.usize),
+                        (format!("{name}.len"), tcx.types.usize),
+                        (format!("{name}.byte"), tcx.types.u8),
+                    ],
+                    field_slots: vec![Some(0), Some(1), Some(2)],
+                    nested_fields: HashMap::new(),
+                    tagged_fields: HashMap::new(),
+                    slice_len_slots: HashMap::new(),
+                    vec_len_slots: HashMap::new(),
+                    field_variants: HashMap::new(),
+                }),
+                _ if preserve && idx == 0 && byte_slice(*ty, false) => Some(Projection {
+                    shared: true,
+                    record: true,
+                    variants: vec![],
+                    fields: vec![
+                        (format!("{name}.len"), tcx.types.usize),
+                        (format!("{name}.byte"), tcx.types.u8),
+                    ],
+                    field_slots: vec![Some(0), Some(1)],
+                    nested_fields: HashMap::new(),
+                    tagged_fields: HashMap::new(),
+                    slice_len_slots: HashMap::new(),
+                    vec_len_slots: HashMap::new(),
+                    field_variants: HashMap::new(),
+                }),
+                TyKind::Ref(_, inner, mode)
+                    if !mode.is_mut()
+                        && matches!(inner.kind(),
+                    TyKind::Slice(element) if *element == tcx.types.u8) =>
+                {
                     let offsets = slice_offsets(tcx, &body);
                     let mut fields = vec![(format!("{name}.len"), tcx.types.usize)];
                     fields.extend(offsets.iter().map(|i| (format!("{name}[{i}]"), tcx.types.u8)));
@@ -7615,7 +7657,7 @@ fn extract_function<'tcx>(
                 ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
                 (
                     "mir",
-                    lowering::stage(tcx, &body, MIR_STAGE, effects::GraphMode::Preservation)
+                    lowering::stage(tcx, &body, MIR_STAGE, lowering::graph_mode())
                         .unwrap_or(Json::Null),
                 ),
             ])
@@ -7840,6 +7882,9 @@ impl ExtractCallbacks {
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_VERIFY_INSTANCES").is_some() {
             payload_fields.push(("instance_ids", coverage::instance_ids(tcx)));
         }
+        if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LLVM").is_some() {
+            payload_fields.push(("codegen_outputs", lowering::outputs(tcx)));
+        }
         if !missing_error_sources.is_empty() {
             payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));
         }
@@ -7916,11 +7961,10 @@ fn main() {
     let primary_units = env::var_os("CPP_CONTRACTS_RUST_PRIMARY_UNITS").is_some();
     let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
     let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
-    let is_verified_dep = !is_primary
-        && !coverage
-        && verify_deps
-            .as_deref()
-            .is_some_and(|list| list.split(',').any(|d| d.trim() == crate_name));
+    let requested_package = verify_deps.as_deref().and_then(|list| {
+        list.split(',').find(|dep| !dep.is_empty() && dep.replace('-', "_") == crate_name)
+    });
+    let is_verified_dep = !is_primary && !coverage && requested_package.is_some();
 
     if out_env.is_none()
         || is_probe_invocation(rustc_args)
@@ -7959,7 +8003,23 @@ fn main() {
             let dir = verify_deps_dir
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(out_env.as_deref().unwrap()).parent().unwrap().to_path_buf());
-            dir.join(format!("dep-{crate_name}.json"))
+            let package = env::var("CARGO_PKG_NAME").unwrap_or_default();
+            if requested_package != Some(package.as_str()) {
+                eprintln!("dependency crate {crate_name} belongs to unexpected package {package}");
+                process::exit(2);
+            }
+            // Cargo can compile the same crate for both a host tool and
+            // the parent. Retain each invocation until the parent reports
+            // the exact provider hash that it loaded.
+            let unit = rustc_args.iter().find_map(|arg| arg.strip_prefix("metadata="))
+                .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_hexdigit()))
+                .expect("expected Cargo metadata disambiguator");
+            let claim = dir.join(format!("dep-{crate_name}-{unit}.claim"));
+            if let Err(e) = fs::File::create_new(&claim) {
+                eprintln!("cannot uniquely identify dependency {crate_name} unit {unit}: {e}");
+                process::exit(2);
+            }
+            dir.join(format!("dep-{crate_name}")).join(format!("{unit}.json"))
         } else if coverage || joint || primary_units {
             // Release can compile a proc macro twice (host dependency and
             // selected library). A single per-crate path would drop one build.

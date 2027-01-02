@@ -341,26 +341,37 @@ pub struct FeaturesArgs {
     pub command: FeaturesCommand,
 }
 
+#[derive(Debug, Args)]
+pub struct ReconcileArgs {
+    /// Declared Rust profile name
+    #[arg(long)]
+    pub profile: String,
+
+    /// Raw verification reports, one per shard in increasing order
+    #[arg(long = "report", required = true)]
+    pub reports: Vec<PathBuf>,
+
+    /// Re-extract source and check the complete proof receipts
+    #[arg(long)]
+    pub replay: bool,
+
+    /// Cargo artifact directory used to generate the submitted reports
+    #[arg(long, requires = "replay")]
+    pub target_dir: Option<PathBuf>,
+
+    /// Apply absolute scorecard limits independently to each retained feature request.
+    #[arg(long, requires = "replay")]
+    pub rust_limits: Option<PathBuf>,
+
+    /// Require complete proofs and dependency closure in each cell and proved feature equivalence.
+    #[arg(long, requires = "replay")]
+    pub require_complete: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum FeaturesCommand {
     /// Reconcile a complete set of Cargo feature shards against the workspace
-    Reconcile {
-        /// Declared Rust profile name
-        #[arg(long)]
-        profile: String,
-
-        /// Raw verification reports, one per shard in increasing order
-        #[arg(long = "report", required = true)]
-        reports: Vec<PathBuf>,
-
-        /// Re-extract source and check the complete proof receipts
-        #[arg(long)]
-        replay: bool,
-
-        /// Cargo artifact directory used to generate the submitted reports
-        #[arg(long, requires = "replay")]
-        target_dir: Option<PathBuf>,
-    },
+    Reconcile(ReconcileArgs),
 
     /// Compute the 5-edge Feature Interference Matrix (AST cfg-support + Cargo unification)
     Analyze {
@@ -618,6 +629,10 @@ pub struct InventoryArgs {
     #[arg(long)]
     pub workspace_coverage: Option<PathBuf>,
 
+    /// Print the compiler target IDs from this workspace extraction as JSON.
+    #[arg(long, requires = "workspace_coverage")]
+    pub rust_identities: bool,
+
     /// Output format override (human, json)
     #[arg(long, value_enum)]
     pub format: Option<OutputFormat>,
@@ -732,7 +747,7 @@ pub struct CheckArgs {
     pub format: Option<OutputFormat>,
 }
 
-#[derive(Debug, Args, Default)]
+#[derive(Debug, Args, Default, Clone)]
 pub struct VerifyArgs {
     /// Verification suite or domain (`all`, `verification`, `lifetime`, `async`, `preservation`, or specific domain)
     #[arg(long, default_value = "all")]
@@ -824,6 +839,13 @@ pub struct VerifyArgs {
     #[arg(long, value_delimiter = ',')]
     pub verify_dep: Vec<String>,
 
+    /// Verify a named [rust_dependencies.<group>] selection from contracts.toml.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["profile", "package",
+        "verify_dep", "features", "no_default_features", "cargo_check", "library_inventory",
+        "target", "cfg", "shard", "feature_plan", "spec", "all_targets", "bins", "examples",
+        "benches", "include_proc_macros"])]
+    pub dependency_group: Option<String>,
+
     /// Optional shared Cargo target directory reused across feature cells/profiles (#527 G-1)
     #[arg(long)]
     pub target_dir: Option<PathBuf>,
@@ -879,6 +901,14 @@ pub struct VerifyArgs {
 
 #[derive(Debug, Args)]
 pub struct MutateArgs {
+    /// Build the ordinary Cargo package, then check the declared cfg variant.
+    #[arg(long, conflicts_with_all = ["suite", "target", "seed"])]
+    pub rust_group: Option<String>,
+
+    /// Require an earlier Rust control report to equal fresh compiler replay.
+    #[arg(long, requires = "rust_group")]
+    pub replay: Option<PathBuf>,
+
     /// Mutation suite name
     #[arg(long, default_value = "all")]
     pub suite: String,
@@ -1142,9 +1172,21 @@ pub struct ScorecardArgs {
     #[arg(long, requires = "rust_target_dir", conflicts_with = "budget")]
     pub rust_cache_report: Option<PathBuf>,
 
+    /// Fail if any measured clean or warm Rust replay misses a configured budget.
+    #[arg(long, requires = "rust_cache_report")]
+    pub require_rust_budgets: bool,
+
+    /// Require all Rust dimensions, trust, closure, artifacts, measured budgets and baseline comparison.
+    #[arg(long, requires_all = ["rust_cache_report", "baseline", "fail_on_regression"])]
+    pub require_rust_complete: bool,
+
     /// Emit a compact JSON baseline after replay, keeping every denominator and inventory digest.
-    #[arg(long, conflicts_with_all = ["baseline", "fail_on_regression"])]
+    #[arg(long, conflicts_with_all = ["baseline", "fail_on_regression", "rust_limits"])]
     pub compact_rust_baseline: bool,
+
+    /// Apply absolute per-profile Rust proof limits from JSON after live replay.
+    #[arg(long)]
+    pub rust_limits: Option<PathBuf>,
 
     /// Path(s) to verification JSON report (`verify-summary.json`, `cpp-full-verification-report.json`, `gate.json`, or Rust `contracts-verification-report`; may be repeated for multi-profile aggregation)
     #[arg(long, required = true)]
@@ -1154,7 +1196,7 @@ pub struct ScorecardArgs {
     #[arg(long)]
     pub matrix: Vec<PathBuf>,
 
-    /// Optional path(s) to offline `--verify-dep` dependency verification JSON report(s) (may be repeated)
+    /// One verification JSON report per declared Rust dependency group (repeatable).
     #[arg(long = "dep-verify")]
     pub dep_verify: Vec<PathBuf>,
 

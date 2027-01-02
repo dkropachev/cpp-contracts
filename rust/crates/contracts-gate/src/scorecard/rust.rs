@@ -129,6 +129,19 @@ impl Counts {
 }
 
 impl Dimensions<Counts> {
+    /// Combine disjoint compiler target sets belonging to one projected
+    /// feature request. Dependency proofs stay scoped to their original cell.
+    pub fn include(&mut self, build: &Self) {
+        for ((_, source), total) in build.entries().into_iter().zip([
+            &mut self.safety, &mut self.functional, &mut self.progress,
+            &mut self.specification_adequacy, &mut self.executable_preservation,
+        ]) {
+            total.proved += source.proved;
+            total.conditional += source.conditional;
+            total.outstanding += source.outstanding;
+        }
+    }
+
     fn record(&mut self, row: &Dimensions<Obligation>) {
         self.safety.record(&row.safety);
         self.functional.record(&row.functional);
@@ -583,6 +596,8 @@ pub struct FeatureCoverage {
     pub unsafe_assumptions: BTreeMap<String, String>,
     pub targets_sha256: String,
     pub counts: Dimensions<Counts>,
+    /// Physical invocation totals in the matching compiler inventory order.
+    pub build_counts: Vec<Dimensions<Counts>>,
     pub specifications: SpecRichnessSummary,
     pub dependencies: DependencyCounts,
 }
@@ -612,7 +627,9 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
         let mut counts = Dimensions::default();
         let mut specifications = SpecRichnessSummary::default();
         let mut unsafe_assumptions = BTreeMap::new();
+        let mut build_counts = Vec::new();
         for build in cell {
+            let mut build_totals = Dimensions::default();
             let n = build.target_ids.len();
             if !build.dependencies.is_empty()
                 || n == 0
@@ -643,12 +660,15 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
                     unsafe_assumptions.insert(id.clone(), ub.id.clone());
                 }
                 counts.record(&row.dimensions);
+                build_totals.record(&row.dimensions);
                 row.specification.record(&mut specifications);
                 targets.insert(id.clone(), row);
             }
+            build_counts.push(build_totals);
         }
         result.push(FeatureCoverage {
             request,
+            build_counts,
             unsafe_assumptions,
             target_count: targets.len(),
             targets_sha256: canonical_json_sha256(&targets)?,
@@ -668,6 +688,7 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
 pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<String>), GateError> {
     let mut crates = BTreeMap::<String, (usize, usize)>::new();
     let mut imports = BTreeSet::new();
+    let mut separate = BTreeSet::new();
     let mut receipts = BTreeSet::new();
     for value in reports {
         let report = VerificationReceipt::deserialize(value)?;
@@ -684,6 +705,9 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
         }
         let mut names = BTreeSet::new();
         let mut seen = BTreeSet::new();
+        let loaded: BTreeSet<_> = report.rust_builds.iter()
+            .flat_map(|build| build.resolved_providers.iter().map(|(name, _)| name.clone()))
+            .collect();
         let mut verdicts = report.verdicts.iter();
         let mut consume = |ids: &[String]| -> Result<(usize, usize), GateError> {
             let mut conditional = 0;
@@ -723,6 +747,28 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
                 {
                     return Err(invalid("missing or duplicate dependency compiler evidence"));
                 }
+                if dep.compiled_only {
+                    if build.cargo_check || dep.instance_ids.is_none()
+                        || loaded.contains(&dep.crate_name)
+                    {
+                        return Err(invalid(format!(
+                            "invalid compiled-only provider {} for {}", dep.provider, dep.crate_name
+                        )));
+                    }
+                    let (conditional, outstanding) = consume(&dep.target_ids)?;
+                    if outstanding != 0 {
+                        return Err(invalid(format!(
+                            "incomplete compiled-only dependency {}", dep.crate_name
+                        )));
+                    }
+                    if conditional != 0 {
+                        separate.insert(format!(
+                            "{} (compiled only, {conditional} conditional, provider {})",
+                            dep.crate_name, dep.provider
+                        ));
+                    }
+                    continue;
+                }
                 if !build
                     .resolved_providers
                     .contains(&(dep.crate_name.clone(), dep.provider.clone()))
@@ -757,6 +803,7 @@ pub(super) fn imported_dependencies(reports: &[Value]) -> Result<(usize, Vec<Str
         .map(|(name, (conditional, outstanding))| {
             format!("{name} ({conditional} conditional, {outstanding} outstanding)")
         })
+        .chain(separate)
         .collect();
     Ok((verified, residual))
 }

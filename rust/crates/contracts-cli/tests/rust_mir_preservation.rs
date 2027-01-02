@@ -154,7 +154,7 @@ fn replay_is_fresh_and_rejects_changed_optimization() {
     assert_eq!(positive["complete"], true);
     assert_eq!(positive["executable_proved"], false);
     assert_eq!(positive["progress_discharged_by_safety"], false);
-    for name in ["dev", "release"] {
+    for name in ["rust-dev", "rust-release"] {
         let profile = &positive["profiles"][name];
         check_profile(profile, 2);
         reject_dead_locals(profile);
@@ -178,7 +178,10 @@ fn replay_is_fresh_and_rejects_changed_optimization() {
         .unwrap();
     assert_eq!(stale.status.code(), Some(2));
     let message = String::from_utf8_lossy(&stale.stderr);
-    assert!(message.contains("stale MIR obligation dev/"), "{message}");
+    assert!(
+        message.contains("stale MIR obligation rust-dev/"),
+        "{message}"
+    );
     eprintln!("optimization replay rejected: {message}");
 }
 
@@ -188,7 +191,7 @@ fn branch_cleanup_and_mutated_live_mir() {
     let actual = run(cmd.args(["--features", "cleanup"]), 1);
     assert_eq!(actual["complete"], false); // External functions and shims.
     let runner = AnTTRunner::discover().unwrap();
-    for name in ["dev", "release"] {
+    for name in ["rust-dev", "rust-release"] {
         let profile = &actual["profiles"][name];
         check_profile(profile, 4);
         let build = profile["build_sha256"].as_str().unwrap();
@@ -254,7 +257,7 @@ fn missing_and_inlined_bodies_remain_in_the_inventory() {
         cmd.args(["--profiles", "rust-release", "--features", "unmatched"]),
         1,
     );
-    let profile = &report["profiles"]["release"];
+    let profile = &report["profiles"]["rust-release"];
     let definitions = profile["definitions"].as_object().unwrap();
     assert_eq!(definitions.len(), 4);
     assert!(definitions.values().any(|v| v == "elimination-unproved"));
@@ -265,4 +268,82 @@ fn missing_and_inlined_bodies_remain_in_the_inventory() {
         .iter()
         .any(|r| !r["inlined"].as_array().unwrap().is_empty()));
     assert_eq!(profile["complete"], false);
+}
+
+// A release-only Cargo feature adds unproved definitions. Checking the
+// default build instead would give an incorrect complete verdict.
+#[test]
+fn mir_uses_declared_profiles_and_rejects_stale_feature_evidence() {
+    let Some(mut cmd) = command() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("contracts.toml");
+    let write_profile = |features: &str, target: &str| {
+        fs::write(
+            &config,
+            format!(
+                r#"schema_version=1
+[project]
+name="mir-preservation"
+language="rust"
+source_roots=["src"]
+exclude_prefixes=["target"]
+[toolchain]
+image="local/proof"
+lock_file="toolchain.lock.json"
+antt_kernel="both"
+allow_axioms=false
+allow_holes=false
+[boundaries]
+registry="boundaries.toml"
+[profiles.shipping]
+cargo_profile="release"
+cfgs=["proof_cfg"]
+rustflags=["-Cdebuginfo=0"]
+features=[{features}]
+target_triple="{target}"
+"#
+            ),
+        )
+        .unwrap();
+    };
+    let target = "x86_64-unknown-linux-gnu";
+    write_profile("", target);
+    cmd.arg("--config")
+        .arg(&config)
+        .args(["--profiles", "shipping"]);
+    let original = run(&mut cmd, 0);
+    let compiler = &original["profiles"]["shipping"]["build"]["compiler"];
+    assert_eq!(compiler["cargo_profile"], "release");
+    let args = compiler["rustc_args"].as_array().unwrap();
+    for flag in ["proof_cfg", "-Cdebuginfo=0"] {
+        assert!(args.iter().any(|arg| arg == flag), "{args:?}");
+    }
+    write_profile("\"unmatched\"", target);
+    let configured = run(&mut cmd, 1);
+    let profile = &configured["profiles"]["shipping"];
+    assert_eq!(profile["definitions"].as_object().unwrap().len(), 4);
+    assert_eq!(
+        profile["build"]["compiler"]["requested_features"],
+        serde_json::json!(["unmatched"])
+    );
+    write_profile("", target);
+    let mut explicit = command().unwrap();
+    explicit.arg("--config").arg(&config).args([
+        "--profiles",
+        "shipping",
+        "--features",
+        "unmatched",
+    ]);
+    assert_eq!(run(&mut explicit, 1), configured);
+    let receipt = dir.path().join("receipt.json");
+    fs::write(&receipt, serde_json::to_vec(&original).unwrap()).unwrap();
+    cmd.arg("--expected-mir").arg(&receipt);
+    write_profile("\"unmatched\"", target);
+    let stale = cmd.output().unwrap();
+    assert_eq!(stale.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale MIR"));
+    write_profile("", "aarch64-unknown-linux-gnu");
+    let wrong = cmd.output().unwrap();
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("target differs from shipping"));
 }

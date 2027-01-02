@@ -2,7 +2,7 @@
 //! and upward discovery refusing symlinks.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -44,6 +44,14 @@ pub struct ContractsConfig {
     pub boundaries: BoundariesConfig,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rust_dependencies: BTreeMap<String, RustDependencyGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rust_artifacts: BTreeMap<String, RustArtifactConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rust_mutations: BTreeMap<String, RustMutationGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_checks: Option<RustChecks>,
     #[serde(default)]
     pub features: Option<FeaturesConfig>,
     #[serde(default)]
@@ -58,6 +66,166 @@ pub struct ContractsConfig {
     pub proc_macros: Option<ProcMacrosConfig>,
     #[serde(default)]
     pub lints: Option<LintsConfig>,
+}
+
+/// Negative controls selected by a single Cargo cfg. The checked IDs refer
+/// to the independently compiled variant, never to display names.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustMutationGroup {
+    pub package: String,
+    pub profile: String,
+    pub cfg: String,
+    #[serde(default)]
+    pub functional: Vec<String>,
+    #[serde(default)]
+    pub progress: Vec<String>,
+    #[serde(default)]
+    pub undeclared: Vec<String>,
+}
+
+impl RustMutationGroup {
+    fn validate(&self, name: &str, config: &ContractsConfig) -> Result<(), SchemaError> {
+        let valid_id = |id: &String| {
+            id.strip_prefix("rustc:")
+                .is_some_and(crate::is_valid_sha256_hex)
+        };
+        let mut source = BTreeSet::new();
+        let mut progress = BTreeSet::new();
+        if config.project.language != ProjectLanguage::Rust
+            || !valid_cargo_name(name)
+            || !valid_cargo_name(&self.package)
+            || config
+                .profiles
+                .get(&self.profile)
+                .is_none_or(|p| p.cfgs.contains(&self.cfg))
+            || !self.cfg.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !self.cfg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !self.functional.iter().chain(&self.undeclared)
+                .all(|id| valid_id(id) && source.insert(id))
+            || !self.progress.iter().all(|id| valid_id(id) && progress.insert(id))
+            || (source.is_empty() && progress.is_empty())
+        {
+            return Err(SchemaError::ConfigValidation(format!(
+                "rust_mutations.{name} requires a Rust package, profile, new cfg identifier and distinct rustc target IDs for the expected violations"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Minimum per-profile declaration and progress counts for all-target replay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustChecks {
+    #[serde(default)]
+    pub expectations: BTreeMap<String, RustPredicateTable>,
+    #[serde(default)]
+    pub feature_shards: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub deny_cleanup_only: bool,
+    #[serde(default)]
+    pub deny_unwind: bool,
+    #[serde(default)]
+    pub min_annotations: usize,
+    #[serde(default)]
+    pub min_postconditions: usize,
+    #[serde(default)]
+    pub min_protocol_claims: usize,
+    #[serde(default)]
+    pub min_proved_protocols: usize,
+    #[serde(default)]
+    pub min_proved_progress: usize,
+}
+
+/// Required shape of the exhaustive truth table in every Cargo profile.
+/// The verifier derives all input and result values from the current build.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustPredicateTable {
+    pub rows: usize,
+    pub integer_rank_parameters: Vec<String>,
+    pub zero_anchored: bool,
+}
+
+/// One library package in the artifact matrix. All configured profiles apply.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustArtifactConfig {
+    #[serde(default)]
+    pub min_object_proofs: BTreeMap<String, usize>,
+}
+
+fn valid_cargo_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// A Cargo selection whose dependency receipts are required during source replay.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustDependencyGroup {
+    pub package: String,
+    pub profile: String,
+    pub dependencies: Vec<String>,
+    /// Compile and verify these selected dependencies without treating
+    /// their proofs as imports into the parent rustc invocation.
+    #[serde(default)]
+    pub compiled_only: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub no_default_features: bool,
+}
+
+impl RustDependencyGroup {
+    fn validate(&self, name: &str, config: &ContractsConfig) -> Result<(), SchemaError> {
+        let invalid = |reason: &str| {
+            SchemaError::ConfigValidation(format!("rust_dependencies.{name}: {reason}"))
+        };
+        if config.project.language != ProjectLanguage::Rust || !valid_cargo_name(name) {
+            return Err(invalid(
+                "expected a named dependency group in a Rust project",
+            ));
+        }
+        if !config.profiles.contains_key(&self.profile) || !valid_cargo_name(&self.package) {
+            return Err(invalid(
+                "expected a configured profile and Cargo parent package",
+            ));
+        }
+        let mut crates = BTreeSet::new();
+        if self.dependencies.is_empty()
+            || self
+                .dependencies
+                .iter()
+                .any(|dep| !valid_cargo_name(dep) || !crates.insert(dep.replace('-', "_")))
+        {
+            return Err(invalid(
+                "expected distinct, nonempty Cargo dependency names",
+            ));
+        }
+        let mut separate = BTreeSet::new();
+        if self.compiled_only.iter().any(|dep| {
+            !self.dependencies.contains(dep) || !separate.insert(dep)
+        }) {
+            return Err(invalid(
+                "compiled_only must be a distinct subset of dependencies",
+            ));
+        }
+        let mut features = BTreeSet::new();
+        if self.features.iter().any(|f| {
+            f.is_empty()
+                || f.starts_with('-')
+                || f.contains([',', '/'])
+                || f.chars().any(|c| c.is_whitespace() || c.is_control())
+                || !features.insert(f)
+        }) {
+            return Err(invalid("expected distinct package-local Cargo features"));
+        }
+        Ok(())
+    }
 }
 
 /// Optional `[lints]` configuration for generic source-linked checks (WS-6).
@@ -531,6 +699,69 @@ impl ContractsConfig {
             }
         }
 
+        if let Some(policy) = &self.rust_checks {
+            if self.project.language != ProjectLanguage::Rust {
+                return Err(SchemaError::ConfigValidation(
+                    "rust_checks requires a Rust project".into(),
+                ));
+            }
+            if !policy.feature_shards.is_empty()
+                && (!policy.feature_shards.keys().eq(self.profiles.keys())
+                    || policy.feature_shards.values().any(|n| *n == 0))
+            {
+                return Err(SchemaError::ConfigValidation(
+                    "rust_checks.feature_shards needs a positive count for each declared profile"
+                        .into(),
+                ));
+            }
+            for (id, table) in &policy.expectations {
+                let mut seen = BTreeSet::new();
+                if id.trim().is_empty()
+                    || table.rows == 0
+                    || table.integer_rank_parameters.len() > 4
+                    || table
+                        .integer_rank_parameters
+                        .iter()
+                        .any(|name| name.trim().is_empty() || !seen.insert(name))
+                {
+                    return Err(SchemaError::ConfigValidation(format!(
+                        "rust_checks.expectations.{id} requires an ID, positive rows and at most four distinct integer parameter names"
+                    )));
+                }
+            }
+        }
+        for (package, artifact) in &self.rust_artifacts {
+            if self.project.language != ProjectLanguage::Rust
+                || !valid_cargo_name(package)
+                || artifact
+                    .min_object_proofs
+                    .keys()
+                    .any(|p| !self.profiles.contains_key(p))
+            {
+                return Err(SchemaError::ConfigValidation(format!(
+                    "rust_artifacts.{package}: expected a Rust package and declared profiles"
+                )));
+            }
+        }
+        for (name, group) in &self.rust_mutations {
+            group.validate(name, self)?;
+        }
+        let mut selections = BTreeSet::new();
+        for (name, group) in &self.rust_dependencies {
+            group.validate(name, self)?;
+            if !selections.insert((
+                &group.profile,
+                &group.package,
+                group.no_default_features,
+                group.features.iter().collect::<BTreeSet<_>>(),
+                group.dependencies.iter().collect::<BTreeSet<_>>(),
+            )) {
+                return Err(SchemaError::ConfigValidation(format!(
+                    "rust_dependencies.{name}: duplicate dependency selection"
+                )));
+            }
+        }
+
         // [features]
         if let Some(ref f) = self.features {
             if f.packages.iter().any(|p| p.trim().is_empty()) {
@@ -883,5 +1114,120 @@ deny_anti_masking = true
         let lints = cfg.lints.expect("lints section present");
         assert!(lints.check_error_sources);
         assert!(lints.deny_anti_masking);
+    }
+}
+
+#[cfg(test)]
+mod dependency_tests {
+    use super::*;
+
+    const PROJECT: &str = r#"
+schema_version = 1
+[project]
+name = "demo"
+language = "rust"
+source_roots = ["src"]
+[toolchain]
+image = "ghcr.io/example/contracts:v1"
+lock_file = "contracts/toolchain.lock"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+[boundaries]
+registry = "contracts/boundaries.toml"
+[profiles.debug]
+cargo_profile = "dev"
+"#;
+    const GROUP: &str = r#"
+[rust_dependencies.io]
+profile = "debug"
+package = "client"
+dependencies = ["data-stream", "transport"]
+features = ["fast", "async"]
+no_default_features = true
+"#;
+
+    #[test]
+    fn compiled_only_selects_a_distinct_subset_of_declared_dependencies() {
+        let parse = |names: &str| parse_config_str(&format!(
+            "{PROJECT}{GROUP}compiled_only = [{names}]"
+        ));
+        assert!(parse(r#""data-stream""#).is_ok());
+        assert!(parse(r#""absent""#).is_err());
+        assert!(parse(r#""transport", "transport""#).is_err());
+    }
+
+    #[test]
+    fn shard_counts_cover_every_profile() {
+        let source = format!("{PROJECT}\n[rust_checks]\nfeature_shards.debug = 2");
+        assert!(parse_config_str(&source).is_ok());
+        assert!(parse_config_str(&source.replace("= 2", "= 0")).is_err());
+        assert!(
+            parse_config_str(&(source + "\n[profiles.release]\ncargo_profile = \"release\""))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mutation_groups_require_compiler_identities_and_an_independent_cfg() {
+        let id = format!("rustc:{}", "1".repeat(64));
+        let group = format!(
+            "{PROJECT}\n[rust_mutations.failure]\npackage = \"demo\"\nprofile = \"debug\"\ncfg = \"broken\"\n"
+        );
+        assert!(parse_config_str(&group).is_err());
+        let cfg = format!("{group}functional = [\"{id}\"]");
+        assert!(parse_config_str(&cfg).is_ok());
+        assert!(parse_config_str(&cfg.replace(&id, "demo::run")).is_err());
+        assert!(parse_config_str(&cfg.replace("broken", "--cfg")).is_err());
+        assert!(parse_config_str(&format!("{cfg}\nundeclared = [\"{id}\"]")).is_err());
+        assert!(parse_config_str(&format!("{cfg}\nprogress = [\"{id}\"]")).is_ok());
+        assert!(parse_config_str(&cfg.replace(
+            "[profiles.debug]", "[profiles.debug]\ncfgs = [\"broken\"]"
+        )).is_err());
+    }
+
+    #[test]
+    fn predicate_tables_require_a_positive_count_and_distinct_rank_parameters() {
+        let source = format!(
+            "{PROJECT}\n[rust_checks.expectations.before]\nrows = 3\ninteger_rank_parameters = [\"a\", \"b\"]\nzero_anchored = false"
+        );
+        assert!(parse_config_str(&source).is_ok());
+        assert!(parse_config_str(&source.replace("rows = 3", "rows = 0")).is_err());
+        assert!(parse_config_str(&source.replace("\"a\"", "\"b\"")).is_err());
+        assert!(parse_config_str(&source.replace("zero_anchored", "wrong")).is_err());
+    }
+
+    #[test]
+    fn artifact_thresholds_require_a_configured_profile() {
+        let source = format!("{PROJECT}\n[rust_artifacts.client]\nmin_object_proofs.debug = 1");
+        assert!(parse_config_str(&source).is_ok());
+        assert!(parse_config_str(&source.replace("proofs.debug", "proofs.test")).is_err());
+        assert!(parse_config_str(&source.replace("client", "--all")).is_err());
+        assert!(parse_config_str(&source.replace("rust\"", "cpp\"")).is_err());
+    }
+
+    #[test]
+    fn dependency_groups_require_distinct_cargo_requests() {
+        let source = format!("{PROJECT}{GROUP}");
+        let config = parse_config_str(&source).unwrap();
+        let group = &config.rust_dependencies["io"];
+        assert!(group.no_default_features);
+        assert_eq!(group.features, ["fast", "async"]);
+        for bad in [
+            source.replace("language = \"rust\"", "language = \"cpp\""),
+            source.replace("\"debug\"", "\"unknown\""),
+            source.replace("data-stream", "--flag"),
+            source.replace("transport", "data_stream"),
+            source.replace("[\"data-stream\", \"transport\"]", "[]"),
+            source.replace("fast", "other/flag"),
+            source.replace("async", "fast"),
+            source.replace("features =", "feature ="),
+            source.clone()
+                + &GROUP
+                    .replace(".io]", ".duplicate]")
+                    .replace("\"fast\", \"async\"", "\"async\", \"fast\""),
+        ] {
+            assert!(parse_config_str(&bad).is_err(), "{bad}");
+        }
     }
 }

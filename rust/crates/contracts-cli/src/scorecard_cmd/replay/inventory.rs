@@ -65,6 +65,7 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
         || a.no_default_features != b.no_default_features
         || a.dependencies != b.dependencies
         || a.resolved_providers != b.resolved_providers
+        || a.direct_contracts != b.direct_contracts
         || a.compiler_sha256 != b.compiler_sha256
     {
         differences.push(json!({
