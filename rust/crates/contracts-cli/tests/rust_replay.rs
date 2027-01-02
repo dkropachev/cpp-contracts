@@ -1161,6 +1161,54 @@ pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
     )
     .unwrap();
     compile(1);
+    // No [rust_checks] table is present. A false contract still precludes a
+    // comparison baseline, while the ordinary scorecard below explains it.
+    let baseline = root.join("baseline.json");
+    let previous = fs::read(&baseline).unwrap();
+    // The timing destination precedes the proof gate and would otherwise
+    // overwrite the baseline even if the following run fails verification.
+    let alias = invoke(
+        root,
+        &[
+            "scorecard",
+            "--verify",
+            "dev.json",
+            "--verify",
+            "ship.json",
+            "--rust-target-dir",
+            target,
+            "--rust-cache-report",
+            "./baseline.json",
+            "--compact-rust-baseline",
+            "--output",
+            baseline.to_str().unwrap(),
+        ],
+    );
+    let diagnostic = String::from_utf8_lossy(&alias.stderr);
+    assert_eq!(alias.status.code(), Some(2), "{diagnostic}");
+    assert!(diagnostic.contains("overlaps"), "{diagnostic}");
+    assert!(alias.stdout.is_empty());
+    assert_eq!(fs::read(&baseline).unwrap(), previous);
+    let output = invoke(
+        root,
+        &[
+            "scorecard",
+            "--verify",
+            "dev.json",
+            "--verify",
+            "ship.json",
+            "--rust-target-dir",
+            target,
+            "--compact-rust-baseline",
+            "--output",
+            "baseline.json",
+        ],
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{diagnostic}");
+    assert!(diagnostic.contains("source proof is violated"), "{diagnostic}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(baseline).unwrap(), previous);
     let result = run(
         r#"[{"dimension":"safety","per_build":true,"max_assumptions":0},
         {"dimension":"functional","max_errors":0}]"#,

@@ -5,6 +5,7 @@ use crate::cli::VerifyArgs;
 use crate::verify_cmd::{resolve_toolchain, rust_checks, verify_rust_manifest};
 use contracts_antt::AnTTRunner;
 use contracts_incremental::{evaluate_budgets, BudgetEvaluation, BudgetThresholds};
+use contracts_schema::{config::RustChecks, ProofStatus};
 use contracts_verify::{VerificationEngine, VerificationReceipt};
 
 mod inventory;
@@ -98,6 +99,39 @@ fn replay_dependencies(
     Ok(checked)
 }
 
+fn check_workspace(
+    submitted: &VerificationReceipt,
+    live: &VerificationReceipt,
+    policy: &RustChecks,
+    failures: &mut Vec<String>,
+) -> Result<(), String> {
+    compare(submitted, live)?;
+    failures.extend(rust_checks::workspace_failures(live, policy));
+    // The receipt counter covers source errors only. A progress checker may
+    // fail independently, including on an already unproved source target.
+    let mut tool_error = live.tool_error_count != 0;
+    for row in &live.verdicts {
+        if row.proof_status == ProofStatus::ToolError
+            || row.progress.outcome == ProofStatus::ToolError
+        {
+            tool_error = true;
+            failures.push(format!(
+                "{} {} {} source={} progress={} {}",
+                live.profile,
+                row.target_id,
+                row.qualified_name,
+                row.proof_status,
+                row.progress.outcome,
+                row.diagnostic.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+    if tool_error {
+        return Err(format!("workspace tool error in {}", live.profile));
+    }
+    Ok(())
+}
+
 pub(super) fn check(
     cli: &Cli,
     verify: &mut Value,
@@ -149,6 +183,9 @@ pub(super) fn check(
         }
         Ok(engine)
     };
+    // The table adds project thresholds. Without it, failed source proofs
+    // must still block publication of a comparison baseline.
+    let policy = config.rust_checks.as_ref().cloned().unwrap_or_default();
     let mut measurements = BTreeMap::new();
     let mut budgets = BTreeMap::new();
     for name in config.profiles.keys() {
@@ -197,10 +234,7 @@ pub(super) fn check(
             )
         };
         let (live, cold) = run()?;
-        compare(&submitted, &live)?;
-        if let Some(policy) = &config.rust_checks {
-            failures.extend(rust_checks::workspace_failures(&live, policy));
-        }
+        check_workspace(&submitted, &live, &policy, failures)?;
         if require_memory {
             for build in &live.rust_builds {
                 let report = build.memory.as_ref().ok_or("missing Rust memory evidence")?;
@@ -302,6 +336,48 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_source_and_progress_tool_errors_abort_workspace_replay() {
+        use ProofStatus::{ToolError, Unproved, Violated};
+        // Negative receipts carry no proof. Matching a failure on replay
+        // must not turn a checker malfunction into an ordinary verdict.
+        for (source, progress) in [
+            (ToolError, Unproved),
+            (Unproved, ToolError),
+            (Violated, Unproved),
+        ] {
+            let row = serde_json::from_value(json!({
+                "target_id": "test-target",
+                "qualified_name": "example::entry",
+                "source_file": "src/lib.rs",
+                "domain": "exits",
+                "family": "verification",
+                "annotation_status": "ready",
+                "proof_status": source,
+                "theorem_names": [],
+                "active_boundaries": [],
+                "progress": { "outcome": progress, "discharged_by_safety": false },
+                "diagnostic": "failure details",
+            }))
+            .unwrap();
+            let live = VerificationReceipt::build("rust-source", "development", vec![row]).unwrap();
+            live.verify_integrity().unwrap();
+            let mut failures = vec!["earlier policy failure".to_string()];
+            let result = check_workspace(&live, &live, &RustChecks::default(), &mut failures);
+            assert_eq!(failures[0], "earlier policy failure");
+            if source == Violated {
+                assert!(result.is_ok());
+                assert!(failures[1].contains("source proof is violated"));
+            } else {
+                assert!(result.unwrap_err().contains("workspace tool error"));
+                let detail = failures.last().unwrap();
+                assert!(detail.contains("test-target example::entry"));
+                assert!(detail.contains(&format!("source={source} progress={progress}")));
+                assert!(detail.contains("failure details"));
+            }
+        }
+    }
 
     #[test]
     fn compact_baseline_cannot_run_regressions_or_release_checks() {

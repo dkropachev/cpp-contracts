@@ -597,7 +597,18 @@ aggregate scorecard without profile records cannot serve as a Rust baseline.
 Regenerate the comparison data at the trusted integration revision.
 
 `--compact-rust-baseline` emits comparison-only JSON retaining the per-build
-totals and target digest. Independent human approval of a requirement must
+totals and target digest. A failed workspace proof blocks publication even
+when the manifest omits `[rust_checks]`. A regular scorecard still reports
+the affected targets and exits with code 1. If the source or progress
+checker reports a tool error, replay exits with code 2 and leaves both
+the scorecard and cache report destinations untouched.
+
+Keep `--rust-cache-report` and `--output` separate from each other and
+from every input file supplied to the scorecard. The CLI checks these
+paths before replay, including equivalent relative and absolute paths,
+and hard links on Unix. Symlinks and parent traversal are rejected.
+
+Independent human approval of a requirement must
 come from the trusted integration baseline. A source receipt cannot approve
 its own premises, establish unconditional progress or certify a release.
 

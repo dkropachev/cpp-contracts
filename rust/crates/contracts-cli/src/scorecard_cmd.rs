@@ -2,6 +2,7 @@
 //! scorecard, `docs/verification-metrics.md`).
 
 pub(crate) mod limits;
+mod paths;
 mod replay;
 
 use contracts_boundaries::load_registry;
@@ -176,6 +177,10 @@ fn run_checked(
             err,
             "contracts scorecard: at least one --verify report is required"
         );
+        return ExitCode::ToolOrIntegrityError;
+    }
+    if let Err(e) = paths::check(cli, args) {
+        let _ = writeln!(err, "contracts scorecard: {e}");
         return ExitCode::ToolOrIntegrityError;
     }
     let verify_vals = match read_json_vec(&args.verify, "verify report") {
