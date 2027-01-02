@@ -459,11 +459,7 @@ pub fn via_forwarding(flag: bool) -> bool { flag }
     assert!(error.contains("shard 1/1"), "{error}");
 }
 
-#[test]
-#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
-fn dependency_credit_requires_the_same_parent_profile_and_loaded_provider() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+fn create_dependency_workspace(root: &Path) {
     create_workspace(root);
     let library = root.join("issuer");
     fs::create_dir_all(library.join("src")).unwrap();
@@ -507,6 +503,183 @@ pub fn forward(flag: bool) -> bool { std::hint::black_box(flag) }
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn failed_dependencies_preserve_diagnostics_and_block_baseline_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_dependency_workspace(root);
+    // The caller's external premise cannot discharge a dependency that may panic.
+    let library = root.join("issuer/src/lib.rs");
+    fs::write(
+        &library,
+        fs::read_to_string(&library).unwrap().replace(
+            "accept(flag: bool) -> bool { flag }",
+            "accept(flag: bool) -> bool { assert!(flag); flag }",
+        ),
+    )
+    .unwrap();
+    let lib = root.join("src/lib.rs");
+    fs::write(
+        &lib,
+        fs::read_to_string(&lib).unwrap()
+            + "\n#[contract(ensures(true))]\npub fn check(flag: bool) -> bool { issuer::accept(flag) }\n",
+    )
+    .unwrap();
+    let config = root.join("contracts.toml");
+    let project = fs::read_to_string(&config).unwrap()
+        + r#"
+[rust_dependencies.first]
+profile="instrumented"
+package="envelope"
+dependencies=["issuer"]
+[rust_dependencies.second]
+profile="shipping"
+package="envelope"
+dependencies=["issuer"]
+"#;
+    fs::write(&config, &project).unwrap();
+    let mut expected = Vec::new();
+    for (name, profile) in [("first", "instrumented"), ("second", "shipping")] {
+        let input = format!("{name}.json");
+        let receipt = format!("{name}-dep.json");
+        let verify = |path: &str, selection: &[&str]| {
+            let mut args = vec![
+                "verify",
+                "--manifest-path",
+                "Cargo.toml",
+                "--target-dir",
+                "target",
+                "--output",
+                path,
+                "--json",
+            ];
+            args.extend_from_slice(selection);
+            invoke(root, &args)
+        };
+        let source = verify(
+            &input,
+            &[
+                "--profile",
+                profile,
+                "--all-targets",
+                "--check-error-sources",
+            ],
+        );
+        assert!(
+            source.status.success(),
+            "{}",
+            String::from_utf8_lossy(&source.stderr)
+        );
+        let dep = verify(&receipt, &["--dependency-group", name]);
+        assert_eq!(
+            dep.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&dep.stderr)
+        );
+        let checked: VerificationReceipt = serde_json::from_slice(&dep.stdout).unwrap();
+        checked.verify_integrity().unwrap();
+        assert_eq!(checked.violated_count, 1);
+        let row = checked
+            .verdicts
+            .iter()
+            .find(|v| v.proof_status == contracts_schema::ProofStatus::Violated)
+            .unwrap();
+        assert!(row
+            .diagnostic
+            .as_ref()
+            .unwrap()
+            .contains("unwind violation"));
+        expected.push((name, profile, checked.receipt_sha256, row.clone()));
+    }
+    fs::write(
+        &config,
+        project + "\n[rust_checks]\nmin_proved_protocols=1\n",
+    )
+    .unwrap();
+    let replay = |first, second, compact, expected_exit| {
+        let mut args = vec![
+            "scorecard",
+            "--rust-target-dir",
+            "target",
+            "--verify",
+            "first.json",
+            "--verify",
+            "second.json",
+            "--dep-verify",
+            second,
+            "--dep-verify",
+            first,
+            "--format",
+            "json",
+            "--output",
+            "candidate.json",
+        ];
+        if compact {
+            args.push("--compact-rust-baseline");
+        }
+        let output = invoke(root, &args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected_exit), "{error}");
+        assert!(output.stdout.is_empty());
+        assert!(!root.join("candidate.json").exists());
+        let diagnostics: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(diagnostics["exit_code"], expected_exit);
+        assert!(error.contains("conditional protocol proofs"), "{error}");
+        diagnostics
+    };
+    let diagnostics = replay("first-dep.json", "second-dep.json", true, 1);
+    let failures = diagnostics["dependency_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), expected.len(), "{diagnostics}");
+    for (failure, (name, profile, receipt, row)) in failures.iter().zip(expected) {
+        assert_eq!(failure["group"], name);
+        assert_eq!(failure["profile"], profile);
+        assert_eq!(failure["receipt_sha256"], receipt);
+        assert_eq!(failure["target_id"], row.target_id);
+        assert_eq!(failure["qualified_name"], row.qualified_name);
+        assert_eq!(failure["proof_status"], "violated");
+        assert_eq!(failure["diagnostic"], row.diagnostic.unwrap());
+    }
+    let normal = replay("first-dep.json", "second-dep.json", false, 1);
+    assert_eq!(
+        normal["dependency_failures"],
+        diagnostics["dependency_failures"]
+    );
+
+    // Substitute an unrelated report in each position. Keep the other group's
+    // checked failure and prioritize the integrity error regardless of order.
+    for (first, second, changed, retained) in [
+        ("first-dep.json", "second.json", "second", "first"),
+        ("first.json", "second-dep.json", "first", "second"),
+    ] {
+        let mixed = replay(first, second, true, 2);
+        assert_eq!(mixed["dependency_failures"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed["dependency_failures"][0]["group"], retained);
+        assert!(mixed["reasons"].to_string().contains(&format!(
+            "no matching report for rust_dependencies.{changed}"
+        )));
+    }
+    let duplicate = replay("first-dep.json", "first-dep.json", true, 2);
+    assert!(duplicate["reasons"]
+        .to_string()
+        .contains("duplicate dependency report"));
+    assert!(duplicate["dependency_failures"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn dependency_credit_requires_the_same_parent_profile_and_loaded_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_dependency_workspace(root);
+    let lib = root.join("src/lib.rs");
+    let manifest = root.join("Cargo.toml");
     let target_dir = root.join("target");
     let target = target_dir.to_str().unwrap();
     let verify = |profile, path, flags: &[&str]| {
@@ -991,6 +1164,54 @@ pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
     )
     .unwrap();
     compile(1);
+    // No [rust_checks] table is present. A false contract still precludes a
+    // comparison baseline, while the ordinary scorecard below explains it.
+    let baseline = root.join("baseline.json");
+    let previous = fs::read(&baseline).unwrap();
+    // The timing destination precedes the proof gate and would otherwise
+    // overwrite the baseline even if the following run fails verification.
+    let alias = invoke(
+        root,
+        &[
+            "scorecard",
+            "--verify",
+            "dev.json",
+            "--verify",
+            "ship.json",
+            "--rust-target-dir",
+            target,
+            "--rust-cache-report",
+            "./baseline.json",
+            "--compact-rust-baseline",
+            "--output",
+            baseline.to_str().unwrap(),
+        ],
+    );
+    let diagnostic = String::from_utf8_lossy(&alias.stderr);
+    assert_eq!(alias.status.code(), Some(2), "{diagnostic}");
+    assert!(diagnostic.contains("overlaps"), "{diagnostic}");
+    assert!(alias.stdout.is_empty());
+    assert_eq!(fs::read(&baseline).unwrap(), previous);
+    let output = invoke(
+        root,
+        &[
+            "scorecard",
+            "--verify",
+            "dev.json",
+            "--verify",
+            "ship.json",
+            "--rust-target-dir",
+            target,
+            "--compact-rust-baseline",
+            "--output",
+            "baseline.json",
+        ],
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{diagnostic}");
+    assert!(diagnostic.contains("source proof is violated"), "{diagnostic}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(baseline).unwrap(), previous);
     let result = run(
         r#"[{"dimension":"safety","per_build":true,"max_assumptions":0},
         {"dimension":"functional","max_errors":0}]"#,

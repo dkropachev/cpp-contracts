@@ -85,11 +85,6 @@ where
         {
             Some("mutate")
         }
-        Commands::Scorecard(args)
-            if args.format.unwrap_or(parsed.format) == cli::OutputFormat::Json =>
-        {
-            Some("scorecard")
-        }
         Commands::Features(args)
             if parsed.format == cli::OutputFormat::Json
                 && matches!(args.command, cli::FeaturesCommand::Reconcile(_)) =>

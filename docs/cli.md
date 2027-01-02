@@ -617,7 +617,24 @@ aggregate scorecard without profile records cannot serve as a Rust baseline.
 Regenerate the comparison data at the trusted integration revision.
 
 `--compact-rust-baseline` emits comparison-only JSON retaining the per-build
-totals and target digest. Independent human approval of a requirement must
+totals and target digest. Both this option and `--require-rust-complete`
+require successful workspace source proofs even when the manifest omits
+`[rust_checks]`.
+Configuring that table also enforces source proofs on ordinary scorecards.
+
+Without the table, ordinary scorecards retain unproved and unsupported
+targets as outstanding obligations. Independent checks such as memory and
+specialization can still pass. A source or progress violation always fails
+the gate with code 1. If either checker reports a tool error, replay exits
+with code 2 and leaves both the scorecard and cache report destinations
+untouched.
+
+Keep `--rust-cache-report` and `--output` separate from each other and
+from every input file supplied to the scorecard. The CLI checks these
+paths before replay, including equivalent relative and absolute paths,
+and hard links on Unix. Symlinks and parent traversal are rejected.
+
+Independent human approval of a requirement must
 come from the trusted integration baseline. A source receipt cannot approve
 its own premises, establish unconditional progress or certify a release.
 
@@ -645,6 +662,20 @@ For example, a benchmark with its own crate name remains a parent build.
 Missing dependencies or duplicate reports fail the check. Conditional
 dependency coverage retains its premises and cannot discharge a workspace
 call by name.
+
+If a replayed dependency group fails verification, the command exits with
+code 1 and writes neither a scorecard nor a compact baseline. A tool error,
+duplicate report, invalid seal or mismatch with a fresh build takes precedence
+and exits with code 2. Neither case overwrites an existing scorecard.
+
+With `--format json`, read the single diagnostic object on stderr.
+`reasons` includes earlier workspace and policy failures even when aggregation
+stops. Each entry in `dependency_failures` identifies the matched group,
+parent package, profile and receipt digest. For each failed target it also
+includes the compiler target ID, qualified name, source file, proof status,
+reason and verifier diagnostic. Only reports that match fresh compiler
+evidence supply these entries. The separate `--rust-cache-report` can
+retain valid timing measurements even when proof obligations fail.
 
 The report marks a separately compiled dependency with `compiled_only`.
 Its targets and proof obligations stay in the receipt. The CLI verifies

@@ -189,6 +189,16 @@ fn replay(root: &Path, mut receipt: VerificationReceipt, expected: Option<&str>)
             .unwrap();
         let summary = &builds.values().next().unwrap()["memory"];
         assert_eq!(summary["unresolved"], 0);
+        // Independent memory success leaves every unproved source visible.
+        assert!(receipt.unproved_count > 0);
+        let profile = &score["rust_profiles"]["checked"];
+        assert_eq!(
+            profile["counts"]["safety"]["outstanding"],
+            receipt.unproved_count
+        );
+        for row in &receipt.verdicts {
+            assert!(profile["targets"].get(&row.target_id).is_some());
+        }
     }
 }
 
@@ -393,6 +403,32 @@ fn typed_memory_and_cleanup_require_live_unmodified_paths() {
     stripped.rust_builds[0].memory = None;
     replay(root, stripped, Some("memory evidence"));
     replay(root, scalar, None);
+
+    // The very same evidence cannot replace a comparison baseline.
+    let baseline = root.join("baseline.json");
+    fs::write(&baseline, "previous baseline").unwrap();
+    let blocked = command(root)
+        .args([
+            "scorecard",
+            "--verify",
+            "submitted.json",
+            "--require-rust-memory",
+            "--rust-target-dir",
+            "target",
+            "--compact-rust-baseline",
+            "--output",
+            "baseline.json",
+        ])
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(1), "{diagnostic}");
+    assert!(
+        diagnostic.contains("source proof is unproved"),
+        "{diagnostic}"
+    );
+    assert!(blocked.stdout.is_empty());
+    assert_eq!(fs::read_to_string(baseline).unwrap(), "previous baseline");
 }
 
 // Keep the functional postcondition true while adding an unsupported

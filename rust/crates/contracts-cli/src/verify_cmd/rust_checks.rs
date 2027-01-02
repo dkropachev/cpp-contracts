@@ -5,17 +5,29 @@ use contracts_schema::config::RustChecks;
 
 pub(crate) fn proof_failures(receipt: &VerificationReceipt, policy: &RustChecks) -> Vec<String> {
     let mut failures = Vec::new();
+    check_proofs(receipt, policy, |target, reason| {
+        failures.push(match target {
+            Some(id) => format!("{} {id} {reason}", receipt.profile),
+            None => format!("{} {reason}", receipt.profile),
+        });
+    });
+    failures
+}
+
+/// Keep the compiler identity separate from diagnostic text for scorecard replay.
+pub(crate) fn check_proofs(
+    receipt: &VerificationReceipt,
+    policy: &RustChecks,
+    mut failed: impl FnMut(Option<&str>, String),
+) {
     if receipt.verdicts.is_empty() {
-        failures.push(format!("{} has no compiler targets", receipt.profile));
+        failed(None, "has no compiler targets".into());
     }
     if policy.deny_unwind {
         for build in &receipt.rust_builds {
             for (id, annotation) in build.target_ids.iter().zip(&build.annotations) {
                 if annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind") {
-                    failures.push(format!(
-                        "{} {id} exits(unwind) is forbidden",
-                        receipt.profile
-                    ));
+                    failed(Some(id), "exits(unwind) is forbidden".into());
                 }
             }
         }
@@ -27,12 +39,12 @@ pub(crate) fn proof_failures(receipt: &VerificationReceipt, policy: &RustChecks)
         .flat_map(|d| &d.target_ids)
         .collect();
     for row in &receipt.verdicts {
-        let failed = |reason| format!("{} {} {reason}", receipt.profile, row.target_id);
+        let mut reject = |reason| failed(Some(&row.target_id), reason);
         if !matches!(
             row.proof_status,
             ProofStatus::Proved | ProofStatus::Conditional
         ) {
-            failures.push(failed(format!("source proof is {}", row.proof_status)));
+            reject(format!("source proof is {}", row.proof_status));
             continue;
         }
         if matches!(
@@ -40,10 +52,10 @@ pub(crate) fn proof_failures(receipt: &VerificationReceipt, policy: &RustChecks)
             ProofStatus::Violated | ProofStatus::ToolError
         ) || row.progress.discharged_by_safety
         {
-            failures.push(failed(format!(
+            reject(format!(
                 "invalid progress evidence ({})",
                 row.progress.outcome
-            )));
+            ));
         }
         if policy.deny_cleanup_only
             && !imports.contains(&row.target_id)
@@ -54,7 +66,7 @@ pub(crate) fn proof_failures(receipt: &VerificationReceipt, policy: &RustChecks)
                 )
             })
         {
-            failures.push(failed("cleanup-only unwind boundary is forbidden".into()));
+            reject("cleanup-only unwind boundary is forbidden".into());
         }
         let checks = row.antt_receipt.iter().chain(&row.conjunct_receipts);
         if row.antt_receipt.is_none()
@@ -72,12 +84,9 @@ pub(crate) fn proof_failures(receipt: &VerificationReceipt, policy: &RustChecks)
                     .any(|r| r.dual_kernel.shown_theorems.contains(name))
             })
         {
-            failures.push(failed(
-                "missing a passing dual-kernel receipt for every theorem".into(),
-            ));
+            reject("missing a passing dual-kernel receipt for every theorem".into());
         }
     }
-    failures
 }
 
 pub(crate) fn workspace_failures(

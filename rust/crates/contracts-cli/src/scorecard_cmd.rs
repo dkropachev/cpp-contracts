@@ -2,6 +2,7 @@
 //! scorecard, `docs/verification-metrics.md`).
 
 pub(crate) mod limits;
+mod paths;
 mod replay;
 
 use contracts_boundaries::load_registry;
@@ -113,14 +114,73 @@ fn load_baseline(path: &Path, rust: bool) -> Result<VerificationScorecard, Strin
     Ok(base)
 }
 
+#[derive(Default)]
+struct Diagnostics {
+    failures: Vec<String>,
+    dependency_failures: Vec<Value>,
+}
+
 pub fn run<W1: Write, W2: Write>(
     cli: &Cli,
     args: &ScorecardArgs,
     out: &mut W1,
     err: &mut W2,
 ) -> ExitCode {
+    // Keep all earlier policy failures even when a later replay or aggregation
+    // error prevents rendering a scorecard.
+    let mut diagnostics = Diagnostics::default();
+    let mut messages = Vec::new();
+    let code = run_checked(cli, args, out, &mut messages, &mut diagnostics);
+    for failure in diagnostics.failures {
+        let _ = writeln!(messages, "contracts scorecard: {failure}");
+    }
+    if !messages.is_empty() {
+        if args.format.unwrap_or(cli.format) == OutputFormat::Json {
+            let report = json!({
+                "command": "scorecard",
+                "exit_code": code.as_i32(),
+                "reasons": String::from_utf8_lossy(&messages).lines().collect::<Vec<_>>(),
+                "dependency_failures": diagnostics.dependency_failures,
+            });
+            let _ = writeln!(err, "{report}");
+        } else {
+            let _ = err.write_all(&messages);
+        }
+    }
+    code
+}
+
+fn run_checked(
+    cli: &Cli,
+    args: &ScorecardArgs,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    diagnostics: &mut Diagnostics,
+) -> ExitCode {
+    let fmt = args.format.unwrap_or(cli.format);
+    if args.compact_rust_baseline && fmt != OutputFormat::Json {
+        let _ = writeln!(
+            err,
+            "contracts scorecard: --compact-rust-baseline requires JSON"
+        );
+        return ExitCode::ToolOrIntegrityError;
+    }
+    if args.fail_on_regression && args.baseline.is_none() {
+        let _ = writeln!(
+            err,
+            "contracts scorecard: --fail-on-regression requires --baseline"
+        );
+        return ExitCode::ToolOrIntegrityError;
+    }
     if args.verify.is_empty() {
-        let _ = writeln!(err, "contracts scorecard: at least one --verify report is required");
+        let _ = writeln!(
+            err,
+            "contracts scorecard: at least one --verify report is required"
+        );
+        return ExitCode::ToolOrIntegrityError;
+    }
+    if let Err(e) = paths::check(cli, args) {
+        let _ = writeln!(err, "contracts scorecard: {e}");
         return ExitCode::ToolOrIntegrityError;
     }
     let verify_vals = match read_json_vec(&args.verify, "verify report") {
@@ -281,7 +341,6 @@ pub fn run<W1: Write, W2: Write>(
             return ExitCode::ToolOrIntegrityError;
         }
     };
-    let mut failures = Vec::new();
     let mut budget_checks = BTreeMap::new();
     let rust_matrix = matrix_val.as_ref().is_some_and(|m| {
         matches!(
@@ -297,24 +356,8 @@ pub fn run<W1: Write, W2: Write>(
         || limits.is_some()
         || rust_matrix
     {
-        match replay::check(
-            cli,
-            &mut verify_val,
-            args,
-            matrix_val.as_ref(),
-            &mut failures,
-        ) {
+        match replay::check(cli, &mut verify_val, args, matrix_val.as_ref(), diagnostics) {
             Ok(budgets) if args.rust_cache_report.is_some() => {
-                if args.require_rust_budgets || args.require_rust_complete {
-                    for (profile, budget) in &budgets {
-                        if !budget.passed {
-                            failures.push(format!(
-                                "{profile} budget failed: {}",
-                                budget.violations.join(", ")
-                            ));
-                        }
-                    }
-                }
                 verify_val["budgets"] = json!(budgets.values().collect::<Vec<_>>());
                 budget_checks.extend(budgets.into_iter().map(|(name, b)| (name, b.checks)));
             }
@@ -335,12 +378,20 @@ pub fn run<W1: Write, W2: Write>(
         language,
     ) {
         Ok(c) => c,
+        Err(e @ contracts_gate::GateError::FailedRustDependencyProofs(_)) => {
+            let _ = writeln!(err, "contracts scorecard: {e}");
+            return ExitCode::GateFailed;
+        }
         Err(e) => {
             let _ = writeln!(err, "contracts scorecard: {e}");
             return ExitCode::ToolOrIntegrityError;
         }
     };
 
+    let failures = &mut diagnostics.failures;
+    if !diagnostics.dependency_failures.is_empty() {
+        return ExitCode::GateFailed;
+    }
     if args.rust_cache_report.is_some() {
         card.integrity.replay_equivalent = Some(true);
         card.fingerprint.clear();
@@ -355,22 +406,6 @@ pub fn run<W1: Write, W2: Write>(
 
     let comparison = baseline.as_ref().map(|base| compare_scorecards(&card, base));
 
-    let fmt = args.format.unwrap_or(cli.format);
-    let card = if args.compact_rust_baseline {
-        if !matches!(fmt, OutputFormat::Json) {
-            let _ = writeln!(err, "contracts scorecard: --compact-rust-baseline requires JSON");
-            return ExitCode::ToolOrIntegrityError;
-        }
-        match contracts_gate::scorecard::rust::compact_baseline(card) {
-            Ok(card) => card,
-            Err(e) => {
-                let _ = writeln!(err, "contracts scorecard: {e}");
-                return ExitCode::ToolOrIntegrityError;
-            }
-        }
-    } else {
-        card
-    };
     let checks = limits
         .as_ref()
         .map(|limits| limits::evaluate(&card.rust_profiles, limits));
@@ -383,6 +418,29 @@ pub fn run<W1: Write, W2: Write>(
     if args.require_rust_complete {
         failures.extend(limits::release_failures(&card));
     }
+    let regression = comparison
+        .as_ref()
+        .filter(|cmp| args.fail_on_regression && !cmp.passed);
+    if let Some(cmp) = regression {
+        failures.extend(cmp.regressions.iter().cloned());
+    }
+    let failed = regression.is_some() || !failures.is_empty();
+    let card = if args.compact_rust_baseline {
+        // A regular scorecard can explain a policy failure. A comparison
+        // baseline must never be published from a failed run.
+        if failed {
+            return ExitCode::GateFailed;
+        }
+        match contracts_gate::scorecard::rust::compact_baseline(card) {
+            Ok(card) => card,
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        card
+    };
     let mut rendered = match fmt {
         OutputFormat::Json if checks.is_some() => {
             let mut report = json!({"scorecard":card, "limit_checks": checks});
@@ -443,30 +501,10 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::ToolOrIntegrityError;
     }
 
-    for reason in &failures {
-        let _ = writeln!(err, "contracts scorecard: {reason}");
-    }
-    if args.fail_on_regression {
-        if let Some(ref cmp) = comparison {
-            if !cmp.passed {
-                for reason in &cmp.regressions {
-                    let _ = writeln!(err, "contracts scorecard: {reason}");
-                }
-                return ExitCode::GateFailed;
-            }
-        } else {
-            let _ = writeln!(
-                err,
-                "contracts scorecard: --fail-on-regression requires --baseline"
-            );
-            return ExitCode::ToolOrIntegrityError;
-        }
-    }
-
-    if failures.is_empty() {
-        ExitCode::Pass
-    } else {
+    if failed {
         ExitCode::GateFailed
+    } else {
+        ExitCode::Pass
     }
 }
 
@@ -474,6 +512,37 @@ pub fn run<W1: Write, W2: Write>(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn regression_requires_a_baseline_before_writing_output() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("scorecard.json");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = crate::run_with_io(
+            [
+                "contracts",
+                "scorecard",
+                "--verify",
+                "unused.json",
+                "--fail-on-regression",
+                "--output",
+                dest.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::ToolOrIntegrityError);
+        let diagnostics: Value = serde_json::from_slice(&err).unwrap();
+        assert!(diagnostics["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("requires --baseline"));
+        assert!(out.is_empty());
+        assert!(!dest.exists());
+    }
 
     #[test]
     fn scorecard_cli_ingests_vc_benchmark_and_gates_refutation_rate_regression() {
