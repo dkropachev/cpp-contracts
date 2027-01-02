@@ -1,6 +1,9 @@
 //! A poll returning Pending must restore an active variant. A subsequent
 //! poll is permitted only after Pending. This is a partial correctness
 //! property of normal control flow, independent of progress and unwind.
+mod forward;
+pub(super) use forward::compose;
+
 use super::*;
 use crate::{
     engine::{AnTTExecutor, VerificationEngine},
@@ -242,21 +245,20 @@ pub data Observation : Type 0 where
     }
 }
 
-pub(super) fn attach<E: AnTTExecutor>(
+fn state_project(
     raw: &RawRustFunction,
-    v: &mut TargetVerdict,
-    engine: &VerificationEngine<E>,
-) -> Result<(), VerifyError> {
+    target: &str,
+) -> Result<Option<(Machine, AnTTProjectInput)>, VerifyError> {
     let mir = &raw.mir_safety;
     let Some(facts) = mir.get("poll_state") else {
-        return Ok(());
+        return Ok(None);
     };
     if raw.is_unsafe
         || mir["has_unsafe_syntax"] != false
         || !mir["mir_sha256"].as_str().is_some_and(is_valid_sha256_hex)
         || mir["provider_hash"].as_str().is_none_or(str::is_empty)
     {
-        return Ok(());
+        return Ok(None);
     }
     let machine: Machine = serde_json::from_value(facts.clone())
         .map_err(|e| VerifyError::RustMir(format!("invalid poll state evidence: {e}")))?;
@@ -265,11 +267,11 @@ pub(super) fn attach<E: AnTTExecutor>(
     if mir["block_count"] != cfg.len() || !machine.agrees(&cfg) {
         return Err(VerifyError::IntegrityViolation(format!(
             "incomplete poll state graph for {}",
-            v.target_id
+            target
         )));
     }
     let digest = canonical_json_sha256(&(
-        &v.target_id,
+        &target,
         &raw.def_hash,
         &mir["provider_hash"],
         &mir["mir_sha256"],
@@ -277,6 +279,17 @@ pub(super) fn attach<E: AnTTExecutor>(
         cfg,
     ))?;
     let Some(project) = machine.project(&digest) else {
+        return Ok(None);
+    };
+    Ok(Some((machine, project)))
+}
+
+pub(super) fn attach<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    v: &mut TargetVerdict,
+    engine: &VerificationEngine<E>,
+) -> Result<(), VerifyError> {
+    let Some((machine, project)) = state_project(raw, &v.target_id)? else {
         return Ok(());
     };
     let receipt = engine.executor().execute(&project)?;

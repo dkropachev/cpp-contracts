@@ -23,11 +23,7 @@ impl Future for Queue {
 }
 "#;
 
-#[test]
-#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
-fn check_poll_restoration_without_authorizing_repoll() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+fn prepare(root: &Path, machine: &str) -> std::path::PathBuf {
     create_workspace(root);
     let dep = root.join("queue");
     fs::create_dir_all(dep.join("src")).unwrap();
@@ -43,7 +39,7 @@ fn check_poll_restoration_without_authorizing_repoll() {
     )
     .unwrap();
     let source = dep.join("src/lib.rs");
-    fs::write(&source, MACHINE).unwrap();
+    fs::write(&source, machine).unwrap();
     let lib = root.join("src/lib.rs");
     fs::write(
         &lib,
@@ -59,48 +55,62 @@ fn check_poll_restoration_without_authorizing_repoll() {
         .status()
         .unwrap()
         .success());
-    let verify = |profile: &str, filename: &str, group: bool| {
-        let mut args = vec![
-            "verify",
-            "--manifest-path",
-            "Cargo.toml",
-            "--target-dir",
+    source
+}
+
+fn verify_report(root: &Path, profile: &str, filename: &str, group: bool) -> VerificationReceipt {
+    let mut args = vec![
+        "verify",
+        "--manifest-path",
+        "Cargo.toml",
+        "--target-dir",
+        "target",
+        "--cache-dir",
+        "proofs",
+        "--output",
+        filename,
+        "--json",
+    ];
+    if group {
+        args.extend(["--dependency-group", "slot"]);
+    } else {
+        args.extend(["--profile", profile, "--all-targets"]);
+    }
+    let report: VerificationReceipt =
+        serde_json::from_value(contracts(root, &args).unwrap()).unwrap();
+    report.verify_integrity().unwrap();
+    report
+}
+
+fn replay_report(root: &Path) -> Result<Value, String> {
+    contracts(
+        root,
+        &[
+            "scorecard",
+            "--rust-target-dir",
             "target",
-            "--cache-dir",
-            "proofs",
-            "--output",
-            filename,
-            "--json",
-        ];
-        if group {
-            args.extend(["--dependency-group", "slot"]);
-        } else {
-            args.extend(["--profile", profile, "--all-targets"]);
-        }
-        let report: VerificationReceipt =
-            serde_json::from_value(contracts(root, &args).unwrap()).unwrap();
-        report.verify_integrity().unwrap();
-        report
-    };
+            "--verify",
+            "dev.json",
+            "--verify",
+            "release.json",
+            "--dep-verify",
+            "dep.json",
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn check_poll_restoration_without_authorizing_repoll() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = prepare(root, MACHINE);
+    let verify =
+        |profile: &str, filename: &str, group: bool| verify_report(root, profile, filename, group);
+    let replay = || replay_report(root);
     verify("instrumented", "dev.json", false);
     verify("shipping", "release.json", false);
     let mut original = verify("instrumented", "dep.json", true);
-    let replay = || {
-        contracts(
-            root,
-            &[
-                "scorecard",
-                "--rust-target-dir",
-                "target",
-                "--verify",
-                "dev.json",
-                "--verify",
-                "release.json",
-                "--dep-verify",
-                "dep.json",
-            ],
-        )
-    };
     let derived = |v: &contracts_verify::TargetVerdict| {
         v.theorem_names
             .iter()
@@ -178,4 +188,115 @@ fn check_poll_restoration_without_authorizing_repoll() {
     fs::write(&source, MACHINE).unwrap();
     let restored = verify("instrumented", "restored.json", true);
     assert!(restored.verdicts.iter().any(derived));
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn compose_the_verified_field_poll_with_a_forwarding_wrapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let machine = MACHINE
+        .replace("type Output = u32;", "type Output = Result<u32, (u8, u8)>;")
+        .replace("Poll<u32>", "Poll<Self::Output>")
+        .replace("Poll::Ready(n)", "Poll::Ready(Ok(n))");
+    let wrappers = r#"
+pub struct Direct(pub Queue);
+impl Future for Direct {
+    type Output = <Queue as Future>::Output;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+pub struct Adapt(pub u8, pub Queue);
+impl Future for Adapt {
+    type Output = Result<u32,u8>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.1).poll(cx).map_err(|(e, _)| e)
+    }
+}
+"#;
+    let program = machine + wrappers;
+    let source = prepare(root, &program);
+    verify_report(root, "instrumented", "dev.json", false);
+    verify_report(root, "shipping", "release.json", false);
+    let mut original = verify_report(root, "", "dep.json", true);
+    let forwarded = |v: &&contracts_verify::TargetVerdict| {
+        v.theorem_names
+            .iter()
+            .any(|n| n.starts_with("obligations.poll_forward_"))
+    };
+    let checked: Vec<_> = original.verdicts.iter().filter(forwarded).collect();
+    assert_eq!(
+        checked.len(),
+        2,
+        "{:?}",
+        original
+            .verdicts
+            .iter()
+            .map(|v| &v.diagnostic)
+            .collect::<Vec<_>>()
+    );
+    for v in &checked {
+        assert_eq!(v.proof_status, ProofStatus::Conditional);
+        assert_eq!(v.progress.outcome, ProofStatus::Unproved);
+        assert!(v
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "mir-exits-unwind-cleanup-only"));
+        assert!(v.conjunct_receipts.iter().any(|r| r
+            .dual_kernel
+            .shown_theorems
+            .iter()
+            .any(|n| n.starts_with("obligations.poll_forward_"))
+            && r.dual_kernel.terminal_passed
+            && !r.allow_axioms_used
+            && !r.allow_holes_used
+            && r.dual_kernel.axioms_none_count == 1));
+    }
+    let mapped = checked
+        .iter()
+        .find(|v| v.diagnostic.as_deref().unwrap().contains("Poll::map_err"))
+        .unwrap();
+    let id = mapped.target_id.clone();
+    assert!(mapped.diagnostic.as_deref().unwrap().contains("field 1"));
+    replay_report(root).unwrap();
+    let entry = original
+        .verdicts
+        .iter_mut()
+        .find(|v| v.target_id == id)
+        .unwrap();
+    entry
+        .theorem_names
+        .retain(|n| !n.starts_with("obligations.poll_forward_"));
+    entry.conjunct_receipts.retain(|r| {
+        !r.dual_kernel
+            .shown_theorems
+            .iter()
+            .any(|n| n.starts_with("obligations.poll_forward_"))
+    });
+    original.receipt_sha256 = original.compute_sha256().unwrap();
+    original.verify_integrity().unwrap();
+    fs::write(
+        root.join("dep.json"),
+        serde_json::to_vec(&original).unwrap(),
+    )
+    .unwrap();
+    assert!(replay_report(root)
+        .unwrap_err()
+        .contains("rust_dependencies.slot"));
+    let call = "Pin::new(&mut self.1).poll(cx).map_err(|(e, _)| e)";
+    for (from, to, remaining) in [
+        (call, "let _ = Pin::new(&mut self.1).poll(cx); Poll::Pending", 1),
+        (call, "let _ = Pin::new(&mut self.1).poll(cx); Pin::new(&mut self.1).poll(cx).map_err(|(e, _)| e)", 1),
+        (call, "let r = Pin::new(&mut self.1).poll(cx); self.1 = Queue::Done; r.map_err(|(e, _)| e)", 1),
+        ("|(e, _)| e", "|(e, _)| { self.1 = Queue::Done; e }", 1),
+        ("*slot = Self::Item(17);", "", 0),
+    ] {
+        assert!(program.contains(from));
+        fs::write(&source, program.replace(from,to)).unwrap();
+        let changed = verify_report(root, "", "edited.json",true);
+        assert!(changed.verdicts.iter().any(|v|v.target_id==id));
+        assert_eq!(changed.verdicts.iter().filter(forwarded).count(), remaining, "{to}");
+        assert!(!changed.verdicts.iter().filter(forwarded).any(|v|v.target_id==id));
+    }
 }

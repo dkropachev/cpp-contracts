@@ -201,3 +201,37 @@ CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driv
   cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
     --test rust_replay -- --ignored poll_restoration
 ```
+
+### A wrapper that polls a field
+
+A dependency can implement `Future::poll` by pinning one of its fields and
+returning the result of polling that field with the caller's context. The
+compiler follows the receiver through the field borrow, pin construction,
+resolved poll call and return. It accepts a direct return or the standard
+`Poll<Result<_, _>>::map_err` with a closure that captures nothing.
+Extra calls, receiver writes, substituted contexts and ambiguous dispatch
+leave this proof open.
+
+The verifier compares every step with the normal successors and resolved
+calls. It looks up the inner implementation by compiler definition and
+provider in the same build, reconstructs its state theorem and checks the
+receipt against that project. Missing inner evidence leaves the wrapper
+without a forwarding theorem.
+
+For each observed inner exit, both kernels check whether a further poll is
+permitted by the returned tag exactly when the field is live. The mapped
+case takes a premise that the adapter preserves that permission on normal
+return. The theorem makes no claim about the error payload. The receipt
+records the additional `obligations.poll_forward_…` theorem on the wrapper.
+It retains the existing conditions on delegated calls, destruction and
+unwind. A caller must still establish that it starts with a live field,
+leaves the field alone between polls and stops polling after Ready.
+
+Run the live dependency test in the pinned toolchain image with the same
+compiler wrapper as above.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_replay -- --ignored compose_the_verified_field_poll
+```
