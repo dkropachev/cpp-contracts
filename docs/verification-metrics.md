@@ -225,14 +225,27 @@ individual rejection diagnostics. These records cover the regression
 workspace. A production scorecard still requires fresh extraction from
 the production checkout.
 
-Run the same check in the pinned image with the built compiler wrapper.
+The same artifact contains `rust-inventory/limits.json`. The limits test
+weakens a postcondition in one profile, then compares verification using
+the existing proof cache with a fresh run that bypasses the cache. The
+receipts must agree for the edited source. The report records the cache
+decisions, commands, configured thresholds, measured values and exit codes.
+
+With one of two functional obligations proved, the edited profile meets
+a 50% floor. It fails a 51% floor and a ceiling of zero outstanding
+obligations in separate runs, even when compared with an identical
+baseline. Restoring the postcondition raises coverage to two of two.
+These comparisons test the threshold rules. They grant no specification
+approval or executable proof.
+
+Run both checks in the pinned image with the built compiler wrapper.
 
 ```sh
 mkdir -p build/rust-inventory
 CONTRACTS_RUST_INVENTORY_EVIDENCE="$PWD/build/rust-inventory" \
 CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
   cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
-    --test rust_replay -- --ignored compiled_profiles_reconcile
+    --test rust_replay -- --ignored compiled_profiles_reconcile absolute_limits_on_live_builds
 ```
 
 ### Reading a target
