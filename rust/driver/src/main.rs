@@ -16,6 +16,7 @@ mod derive_methods;
 mod cursor;
 mod counted;
 mod rank;
+mod finite;
 mod suspension;
 mod frame;
 mod guarded_call;
@@ -6675,6 +6676,12 @@ fn extract_mir_safety<'tcx>(
         ("mem_forget_paths", Json::Arr(mem_forget_paths)),
         ("has_uninhabited_param", Json::Bool(has_uninhabited_param)),
         ("block_count", Json::Uint(reachable.len() as u128)),
+        ("finite_returns", if !is_coroutine_body && is_acyclic && !has_unsafe_block
+            && has_normal_return && closure_entries.is_empty() && coroutine_body_entries.is_empty()
+            && normal_drops.is_empty() && asserts.is_empty()
+            && (termination_cfg.len() != reachable.len() || !termination_calls.is_empty()) {
+            finite::extract(tcx, body).unwrap_or(Json::Null)
+        } else { Json::Null }),
         ("termination_cfg", if termination_cfg.len() == reachable.len() {
             Json::obj(vec![
                 ("blocks", Json::Arr(termination_cfg)),

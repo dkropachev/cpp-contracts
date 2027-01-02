@@ -1,5 +1,6 @@
 //! Termination of synchronous MIR. Every switch arm must return, regardless
 //! of the discriminant. Sharing a successor does not duplicate its proof.
+mod finite;
 use super::*;
 use contracts_frontend_rust::RustExtractionReport;
 use contracts_schema::is_valid_sha256_hex;
@@ -8,19 +9,21 @@ use std::fmt::Write;
 
 pub const THEOREM: &str = "obligations.mir_cfg_returns";
 
-const RULES: &str = "from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+const RULES: &str = "from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌
 
 pub data Flow : Type 0 where
   finished : ℕ → Flow
   jump : ℕ → Flow → Flow
   branch : ℕ → Flow → Flow → Flow
   invoke : ℕ → Flow → Flow → Flow
+  unsignedSub : ℕ → ℕ → Flow → Flow
   guardedSub : ℕ → ℕ → ℕ → Flow → Flow → Flow
 
 pub data Returns : Flow → Type 0 where
   atEnd : (b : ℕ) → Returns (finished b)
   atJump : (b : ℕ) → {x : Flow} → Returns x → Returns (jump b x)
   atCall : (b : ℕ) → {callee cont : Flow} → Returns callee → Returns cont → Returns (invoke b callee cont)
+  atUnsignedSub : (b limit : ℕ) → {x : Flow} → ((a z : ℕ) → a ≤ limit → z ≤ limit → (a - z) ≤ limit) → Returns x → Returns (unsignedSub b limit x)
   atGuardedSub : (b bound minuend : ℕ) → {x y : Flow} → ((v : ℕ) → v < bound → v ≤ minuend) → Returns x → Returns y → Returns (guardedSub b bound minuend x y)
   atBranch : (b : ℕ) → {x y : Flow} → Returns x → Returns y → Returns (branch b x y)
 
@@ -64,6 +67,9 @@ struct Graph {
     blocks: Vec<Vec<u32>>,
     calls: Vec<Call>,
     guarded_subtractions: Vec<GuardedSubtraction>,
+    // Only the finite graph can supply a checked intrinsic wrapper.
+    #[serde(skip)]
+    saturating: BTreeMap<u32, u128>,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +205,16 @@ impl Graph {
                     format!("guardedSub {id} {bound} {minuend} {prefix}bb{checked} {prefix}bb{other}"),
                     format!("atGuardedSub {id} {bound} {minuend} {prefix}safe {prefix}ret{checked} {prefix}ret{other}"),
                 )
+            } else if let Some(limit) = self.saturating.get(&id) {
+                let [next] = edges else { return None };
+                writeln!(
+                    text,
+                    "pub {prefix}fits{id} : (a z : ℕ) → a ≤ {limit} → z ≤ {limit} → (a - z) ≤ {limit}\n{prefix}fits{id} a z ha hz = omega\n"
+                ).unwrap();
+                (
+                    format!("unsignedSub {id} {limit} {prefix}bb{next}"),
+                    format!("atUnsignedSub {id} {limit} {prefix}fits{id} {prefix}ret{next}"),
+                )
             } else if let Some(callee) = calls.remove(&id) {
                 let [next] = edges else { return None };
                 let name = functions.get(callee)?;
@@ -302,7 +318,9 @@ pub(crate) fn calls(raw: &RawRustFunction, report: &RustExtractionReport) -> Opt
     {
         return None;
     }
-    source(raw, Some(report))
+    // A local call chain can end at a concrete generic or dependency
+    // instance. Keep this choice in one place for fresh and cached proofs.
+    source(raw, Some(report)).or_else(|| finite::source(raw))
 }
 
 // The static graph has no rows for asserts or exhaustive unreachable
@@ -339,6 +357,7 @@ fn transaction(raw: &RawRustFunction) -> Option<String> {
             .collect(),
         calls: vec![],
         guarded_subtractions: vec![],
+        saturating: BTreeMap::new(),
     };
     let digest = contracts_schema::canonical_json_sha256(&(
         &raw.def_hash,
@@ -360,9 +379,17 @@ pub(in crate::rust_mir) fn project(
     raw: &RawRustFunction,
     calls: Option<String>,
 ) -> Option<AnTTProjectInput> {
+    // Complete local call graphs must go through calls() above. Otherwise
+    // an earlier rank check without the report could generate a different
+    // project than the one replayed with the report.
     let text = calls
         .or_else(|| source(raw, None))
         .or_else(|| transaction(raw))
+        .or_else(|| {
+            raw.mir_safety["termination_cfg"]
+                .is_null()
+                .then(|| finite::source(raw))?
+        })
         .or_else(|| super::ranked::loops(raw))?;
     let mut project = AnTTProjectInput::new("obligations");
     project.add_file("src/Lib.antt", text);
