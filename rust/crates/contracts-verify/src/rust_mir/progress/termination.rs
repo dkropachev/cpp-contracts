@@ -9,8 +9,15 @@ use std::fmt::Write;
 
 pub const THEOREM: &str = "obligations.mir_cfg_returns";
 
-const RULES: &str = "from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌
-
+// Keep ordinary graph proofs independent of the checked arithmetic rules.
+fn rules(guards: bool) -> String {
+    let mut text = if guards {
+        String::from(include_str!("termination/masked.antt"))
+    } else {
+        String::from("from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌\n")
+    };
+    text.push_str(
+        "
 pub data Flow : Type 0 where
   finished : ℕ → Flow
   jump : ℕ → Flow → Flow
@@ -18,7 +25,16 @@ pub data Flow : Type 0 where
   invoke : ℕ → Flow → Flow → Flow
   unsignedSub : ℕ → ℕ → Flow → Flow
   guardedSub : ℕ → ℕ → ℕ → Flow → Flow → Flow
-
+",
+    );
+    if guards {
+        text.push_str(
+            "  shift : ℕ → ℕ → ℕ → Flow → Flow
+  maskNeg : ℕ → ℕ → ℕ → Flow → Flow
+",
+        );
+    }
+    text.push_str("
 pub data Returns : Flow → Type 0 where
   atEnd : (b : ℕ) → Returns (finished b)
   atJump : (b : ℕ) → {x : Flow} → Returns x → Returns (jump b x)
@@ -26,8 +42,15 @@ pub data Returns : Flow → Type 0 where
   atUnsignedSub : (b limit : ℕ) → {x : Flow} → ((a z : ℕ) → a ≤ limit → z ≤ limit → (a - z) ≤ limit) → Returns x → Returns (unsignedSub b limit x)
   atGuardedSub : (b bound minuend : ℕ) → {x y : Flow} → ((v : ℕ) → v < bound → v ≤ minuend) → Returns x → Returns y → Returns (guardedSub b bound minuend x y)
   atBranch : (b : ℕ) → {x y : Flow} → Returns x → Returns y → Returns (branch b x y)
-
-";
+");
+    if guards {
+        text.push_str("  atShift : (b n width : ℕ) → {x : Flow} → n < width → Returns x → Returns (shift b n width x)
+  atMaskNeg : (b m sign : ℕ) → {x : Flow} → ((v : ℕ) → Masked m v → v < sign) → Returns x → Returns (maskNeg b m sign x)
+");
+    }
+    text.push('\n');
+    text
+}
 
 // Each compiler row contains the block index and then all successors.
 // Visit from START_BLOCK to reject both dangling and unreachable rows.
@@ -70,6 +93,13 @@ struct Graph {
     // Only the finite graph can supply a checked intrinsic wrapper.
     #[serde(skip)]
     saturating: BTreeMap<u32, u128>,
+    #[serde(skip)]
+    guards: BTreeMap<u32, Guard>,
+}
+
+enum Guard {
+    Shift { amount: u32, width: u32 },
+    Negation { mask: u64, sign: u64 },
 }
 
 #[derive(Deserialize)]
@@ -205,6 +235,33 @@ impl Graph {
                     format!("guardedSub {id} {bound} {minuend} {prefix}bb{checked} {prefix}bb{other}"),
                     format!("atGuardedSub {id} {bound} {minuend} {prefix}safe {prefix}ret{checked} {prefix}ret{other}"),
                 )
+            } else if let Some(guard) = self.guards.get(&id) {
+                let [next] = edges else { return None };
+                let (value, bound, step, rule, proof) = match *guard {
+                    Guard::Shift { amount, width } => (
+                        u64::from(amount),
+                        u64::from(width),
+                        "shift",
+                        "atShift",
+                        format!("{prefix}fits{id}"),
+                    ),
+                    Guard::Negation { mask, sign } => (
+                        mask,
+                        sign,
+                        "maskNeg",
+                        "atMaskNeg",
+                        format!("(safeNeg {mask} {sign} {prefix}fits{id})"),
+                    ),
+                };
+                writeln!(
+                    text,
+                    "pub {prefix}fits{id} : {value} < {bound}\n{prefix}fits{id} = omega\n"
+                )
+                .ok()?;
+                (
+                    format!("{step} {id} {value} {bound} {prefix}bb{next}"),
+                    format!("{rule} {id} {value} {bound} {proof} {prefix}ret{next}"),
+                )
             } else if let Some(limit) = self.saturating.get(&id) {
                 let [next] = edges else { return None };
                 writeln!(
@@ -268,7 +325,7 @@ fn source(raw: &RawRustFunction, report: Option<&RustExtractionReport>) -> Optio
             }
         }
     }
-    let mut text = String::from(RULES);
+    let mut text = rules(false);
     let mut functions = BTreeMap::new();
     let mut active = BTreeSet::new();
     let mut stack = vec![(raw, root, false)];
@@ -358,14 +415,16 @@ fn transaction(raw: &RawRustFunction) -> Option<String> {
         calls: vec![],
         guarded_subtractions: vec![],
         saturating: BTreeMap::new(),
+        guards: BTreeMap::new(),
     };
     let digest = contracts_schema::canonical_json_sha256(&(
         &raw.def_hash,
         &mir["mir_sha256"],
         &mir["functional_facts"]["transaction"],
-    )).ok()?;
+    ))
+    .ok()?;
     let prefix = format!("f_{digest}_");
-    let mut text = String::from(RULES);
+    let mut text = rules(false);
     graph.emit(&mut text, &prefix, &BTreeMap::new())?;
     writeln!(
         text,

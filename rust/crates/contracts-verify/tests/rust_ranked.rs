@@ -266,6 +266,29 @@ cpp-contracts-macros = {{ path = {macros:?} }}
     finite_calls_need_all_branches_and_exact_callee_bodies(root, &pinned, &engine, &cache);
 }
 
+const CHECKED_OPERATIONS: &str = r#"
+#[contract(ensures(true))]
+pub fn rotate(x:u16) -> u16 { (x << 3) | (x >> 13) }
+#[contract(ensures(true))]
+pub fn bits(x:u64) -> i64 { -((x & 49) as i64) }
+#[contract(ensures(true))]
+pub fn combined(x:u8) -> i8 { -(((x >> 2) & 31) as i8) }
+#[contract(ensures(true))]
+pub fn forwarded_bits(x:u64) -> i64 { bits(x) }
+#[contract(ensures(true))]
+pub fn signed_mask(x:u8) -> i8 { -((x & 128) as i8) }
+#[contract(ensures(true))]
+pub fn variable(x:u16, n:u32) -> u16 { x << n }
+#[contract(ensures(true))]
+pub fn unchecked_tail(x:u8) -> u8 { let y = x >> 1; if y == 0 { loop {} } y }
+#[contract(ensures(true))]
+pub fn replaced(x:u16) -> i16 {
+    let mut n = (x & 31) as i16;
+    if x == 32 { n = i16::MIN; }
+    -n
+}
+"#;
+
 fn finite_calls_need_all_branches_and_exact_callee_bodies(
     root: &Path,
     pinned: &PinnedDriver,
@@ -357,11 +380,13 @@ pub fn diverges(x:u16, y:u16) -> u16 {
             .into_iter()
             .enumerate()
         {
-            fs::write(
-                &file,
-                source.replace("stop { n }", &format!("stop {{ {expr} }}")),
-            )
-            .unwrap();
+            let mut program = source.replace("stop { n }", &format!("stop {{ {expr} }}"));
+            // Check the arithmetic examples once per profile. The remaining
+            // builds mutate the unrelated generic callee.
+            if i == 0 {
+                program.push_str(CHECKED_OPERATIONS);
+            }
+            fs::write(&file, program).unwrap();
             let cfg = DriverConfig {
                 manifest_path: root.join("Cargo.toml"),
                 packages: vec!["descent".into()],
@@ -426,7 +451,22 @@ pub fn diverges(x:u16, y:u16) -> u16 {
                 ("allowed", false),
                 ("union_read", false),
                 ("unsafe_chain", false),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                [
+                    ("rotate", true),
+                    ("bits", true),
+                    ("combined", true),
+                    ("forwarded_bits", true),
+                    ("signed_mask", profile == "release"),
+                    ("variable", profile == "release"),
+                    ("replaced", profile == "release"),
+                    ("unchecked_tail", false),
+                ]
+                .into_iter()
+                .filter(|_| i == 0),
+            ) {
                 let v = actual
                     .verdicts
                     .iter()
@@ -453,6 +493,9 @@ pub fn diverges(x:u16, y:u16) -> u16 {
             let key = cache.compute_key(route, &report).unwrap();
             let valid = cache.lookup(&key).unwrap().unwrap();
             if i == 0 {
+                if profile == "dev" {
+                    check_guard_mutations(&report, engine, &name);
+                }
                 let remaining = report
                     .units
                     .iter()
@@ -557,6 +600,68 @@ pub fn diverges(x:u16, y:u16) -> u16 {
             .unwrap_err();
             assert!(error.to_string().contains("progress"), "{error}");
             cache.store(&key, &valid).unwrap();
+        }
+    }
+}
+
+fn check_guard_mutations(
+    report: &contracts_frontend_rust::RustExtractionReport,
+    engine: &VerificationEngine<AnTTRunner>,
+    profile: &str,
+) {
+    for (function, cases) in [
+        (
+            "descent::forwarded_bits",
+            &["omitted", "substituted", "inventory"][..],
+        ),
+        (
+            "descent::combined",
+            &["shift", "width", "negate", "edge", "omission", "count"][..],
+        ),
+    ] {
+        let target = report
+            .units
+            .iter()
+            .find(|u| report.extraction.functions[u.function_index].qualified_name == function)
+            .unwrap();
+        for &damage in cases {
+            let mut changed = report.clone();
+            let mir = &mut changed.extraction.functions[target.function_index].mir_safety;
+            let graph = &mut mir["finite_returns"][0];
+            let blocks = &mut graph["blocks"];
+            if function == "descent::forwarded_bits" {
+                // Here the first graph is the callee. The caller has no guards of its own.
+                assert_eq!(blocks[0][1]["MaskedNegation"]["mask"], 49);
+                match damage {
+                    "omitted" => blocks[0][1] = serde_json::json!({"Jump":1}),
+                    "substituted" => blocks[0][1]["MaskedNegation"]["mask"] = 48.into(),
+                    _ => graph["checked_asserts"] = serde_json::json!([]),
+                }
+            } else {
+                assert_eq!(blocks[0][1]["ConstantShift"]["amount"], 2);
+                assert_eq!(blocks[1][1]["MaskedNegation"]["mask"], 31);
+                match damage {
+                    "shift" => blocks[0][1]["ConstantShift"]["amount"] = 8.into(),
+                    "width" => blocks[1][1]["MaskedNegation"]["width"] = 7.into(),
+                    "negate" => blocks[1][1]["MaskedNegation"]["mask"] = 128.into(),
+                    "edge" => blocks[1][1]["MaskedNegation"]["target"] = 0.into(),
+                    "omission" => blocks[1][1] = serde_json::json!({"Jump":2}),
+                    _ => mir["discharged_asserts"] = 0.into(),
+                }
+            }
+            let bad = verify_rust_extraction_report_with_cache(
+                &changed,
+                engine,
+                profile,
+                Some(&target.id),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                bad.verdicts[0].progress.outcome,
+                ProofStatus::Unproved,
+                "{function} {damage}"
+            );
         }
     }
 }

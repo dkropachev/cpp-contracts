@@ -1,0 +1,29 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌, ◌<◌, ◌-◌
+
+-- Each output bit is an input bit selected by the corresponding mask bit.
+pub data Masked : ℕ → ℕ → Type 0 where
+  empty : Masked 0 0
+  clear : (m x : ℕ) → Masked m x → Masked (m + m) (x + x)
+  zeroBit : (m x : ℕ) → Masked m x → Masked (m + m + 1) (x + x)
+  oneBit : (m x : ℕ) → Masked m x → Masked (m + m + 1) (x + x + 1)
+
+pub evenBound : (m x : ℕ) → x ≤ m → x + x ≤ m + m
+evenBound m x h = omega
+
+pub zeroBound : (m x : ℕ) → x ≤ m → x + x ≤ m + m + 1
+zeroBound m x h = omega
+
+pub oneBound : (m x : ℕ) → x ≤ m → x + x + 1 ≤ m + m + 1
+oneBound m x h = omega
+
+pub maskedBound : {m x : ℕ} → Masked m x → x ≤ m
+maskedBound empty = omega
+maskedBound (clear m x h) = evenBound m x (maskedBound h)
+maskedBound (zeroBit m x h) = zeroBound m x (maskedBound h)
+maskedBound (oneBit m x h) = oneBound m x (maskedBound h)
+
+pub safeBelow : (m sign x : ℕ) → x ≤ m → m < sign → x < sign
+safeBelow m sign x h bound = omega
+
+pub safeNeg : (m sign : ℕ) → m < sign → (x : ℕ) → Masked m x → x < sign
+safeNeg m sign bound x h = safeBelow m sign x (maskedBound h) bound

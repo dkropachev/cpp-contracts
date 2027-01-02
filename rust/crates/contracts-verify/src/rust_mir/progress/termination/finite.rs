@@ -2,14 +2,14 @@
 //! callee. Indices refer to earlier bodies from the same compiler run.
 use super::*;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Exhaustion {
     definition: String,
     tags: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 enum Exit {
     Return,
@@ -20,6 +20,16 @@ enum Exit {
         definition: String,
         provider: String,
         substitution: String,
+    },
+    ConstantShift {
+        target: u32,
+        amount: u32,
+        width: u32,
+    },
+    MaskedNegation {
+        target: u32,
+        mask: u64,
+        width: u32,
     },
     SaturatingSub {
         target: u32,
@@ -44,6 +54,7 @@ struct Body {
     stage: String,
     mir: String,
     blocks: Vec<(u32, Exit)>,
+    checked_asserts: Vec<(u32, Exit)>,
 }
 
 fn discriminants<'a>(values: impl Iterator<Item = &'a String>) -> Option<BTreeSet<u128>> {
@@ -81,10 +92,27 @@ impl Body {
     }
 
     fn graph(&self, earlier: &[Self], used: &mut BTreeSet<usize>) -> Option<(Graph, usize)> {
+        // A checked edge cannot become an ordinary jump, even in an
+        // instantiated callee without a separate source verdict.
+        let mut assertions: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|(_, exit)| {
+                matches!(
+                    exit,
+                    Exit::ConstantShift { .. } | Exit::MaskedNegation { .. }
+                )
+            })
+            .collect();
+        assertions.sort_unstable_by_key(|(block, _)| *block);
+        if !assertions.into_iter().eq(&self.checked_asserts) {
+            return None;
+        }
         let mut blocks = vec![];
         let mut defaults = BTreeSet::new();
         let mut calls = vec![];
         let mut saturating = BTreeMap::new();
+        let mut guards = BTreeMap::new();
         for (block, exit) in &self.blocks {
             let mut row = vec![*block];
             match exit {
@@ -111,6 +139,38 @@ impl Body {
                         block: *block,
                         callee: callee.to_string(),
                     });
+                    row.push(*target);
+                }
+                Exit::ConstantShift {
+                    target,
+                    amount,
+                    width,
+                } => {
+                    if !matches!(width, 8 | 16 | 32 | 64) || amount >= width {
+                        return None;
+                    }
+                    guards.insert(
+                        *block,
+                        Guard::Shift {
+                            amount: *amount,
+                            width: *width,
+                        },
+                    );
+                    row.push(*target);
+                }
+                Exit::MaskedNegation {
+                    target,
+                    mask,
+                    width,
+                } => {
+                    if !matches!(width, 8 | 16 | 32 | 64) {
+                        return None;
+                    }
+                    let sign = 1u64 << (width - 1);
+                    if *mask >= sign {
+                        return None;
+                    }
+                    guards.insert(*block, Guard::Negation { mask: *mask, sign });
                     row.push(*target);
                 }
                 Exit::SaturatingSub {
@@ -162,6 +222,7 @@ impl Body {
                 calls,
                 guarded_subtractions: vec![],
                 saturating,
+                guards,
             },
             extent,
         ))
@@ -206,7 +267,10 @@ pub(super) fn source(raw: &RawRustFunction) -> Option<String> {
     }
     root.matches_sites(mir)?;
     let digest = contracts_schema::canonical_json_sha256(observation).ok()?;
-    let mut text = String::from(RULES);
+    if mir["discharged_asserts"].as_u64()? != root.checked_asserts.len() as u64 {
+        return None;
+    }
+    let mut text = rules(bodies.iter().any(|b| !b.checked_asserts.is_empty()));
     let mut functions = BTreeMap::new();
     let mut used = BTreeSet::new();
     let ids: Vec<_> = (0..bodies.len()).map(|i| i.to_string()).collect();
