@@ -9,17 +9,21 @@ use contracts_verify::VerificationReceipt;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
+fn common_args(root: &Path) -> [&str; 6] {
+    [
+        "--root",
+        root.to_str().unwrap(),
+        "--container",
+        "never",
+        "--format",
+        "json",
+    ]
+}
+
 fn invoke(root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_contracts"))
         .current_dir(root)
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "--container",
-            "never",
-            "--format",
-            "json",
-        ])
+        .args(common_args(root))
         .args(args)
         .output()
         .unwrap()
@@ -1155,6 +1159,8 @@ pub fn build_only() -> bool { true }
 #[test]
 #[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
 fn absolute_limits_on_live_builds_and_regression_are_independent() {
+    use serde_json::json;
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     create_workspace(root);
@@ -1162,24 +1168,30 @@ fn absolute_limits_on_live_builds_and_regression_are_independent() {
     let target = target.to_str().unwrap();
     let source = root.join("src/lib.rs");
     let original = fs::read_to_string(&source).unwrap();
-    let compile = |expected| {
-        for (profile, file) in [("shipping", "ship.json"), ("instrumented", "dev.json")] {
-            let result = invoke(
-                root,
-                &[
-                    "verify",
-                    "--all-targets",
-                    "--manifest-path",
-                    "Cargo.toml",
-                    "--profile",
-                    profile,
-                    "--target-dir",
-                    target,
-                    "--output",
-                    file,
-                    "--json",
-                ],
-            );
+    let inputs = [("instrumented", "dev.json"), ("shipping", "ship.json")];
+    let compile = |stage: &str, cached: bool, expected| {
+        let mut runs = json!({"source_sha256": contracts_schema::sha256_file(&source).unwrap()});
+        let receipts = inputs.map(|(profile, file)| {
+            let mut args = vec![
+                "verify",
+                "--all-targets",
+                "--manifest-path",
+                "Cargo.toml",
+                "--profile",
+                profile,
+                "--target-dir",
+                target,
+                "--output",
+                file,
+                "--json",
+            ];
+            let trace_file = format!("{stage}-{profile}.json");
+            if cached {
+                args.extend(["--cache-dir", "proofs", "--cache-trace", &trace_file]);
+            } else {
+                args.push("--no-cache");
+            }
+            let result = invoke(root, &args);
             let code = if profile == "shipping" { 0 } else { expected };
             assert_eq!(
                 result.status.code(),
@@ -1189,13 +1201,42 @@ fn absolute_limits_on_live_builds_and_regression_are_independent() {
             );
             let receipt: VerificationReceipt = serde_json::from_slice(&result.stdout).unwrap();
             receipt.verify_integrity().unwrap();
-            assert!(receipt.rust_builds[0]
+            let [build] = receipt.rust_builds.as_slice() else {
+                panic!("expected a single library");
+            };
+            assert_eq!(build.profile, profile);
+            assert!(build
                 .instance_ids
                 .as_ref()
                 .is_some_and(|ids| !ids.is_empty()));
-        }
+            let targets = receipt
+                .verdicts
+                .iter()
+                .map(|v| (v.target_id.clone(), json!(v.qualified_name)))
+                .collect::<serde_json::Map<_, _>>();
+            runs[profile] = json!({
+                "args": args, "exit_code": result.status.code(),
+                "receipt_sha256": receipt.receipt_sha256, "compiler_sha256": build.compiler_sha256,
+                "package": build.package, "target": build.target, "features": build.features,
+                "cargo_profile": build.cargo_profile, "target_triple": build.target_triple,
+                "targets": targets, "instance_ids": build.instance_ids,
+            });
+            if cached {
+                let trace: Value =
+                    serde_json::from_slice(&fs::read(root.join(&trace_file)).unwrap()).unwrap();
+                assert_eq!(trace["receipt_sha256"], receipt.receipt_sha256);
+                assert_eq!(
+                    trace["decisions"].as_array().unwrap().len(),
+                    receipt.target_count
+                );
+                runs[profile]["trace"] = trace;
+            }
+            receipt
+        });
+        (receipts, runs)
     };
-    let run = |limits: &str, options: &[&str], code| {
+    let mut cases = json!({});
+    let mut run = |case: &str, limits: &str, options: &[&str], code| {
         fs::write(root.join("limits.json"), limits).unwrap();
         let mut args = vec![
             "scorecard",
@@ -1213,39 +1254,67 @@ fn absolute_limits_on_live_builds_and_regression_are_independent() {
         let diagnostic = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(code), "{limits} {diagnostic}");
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        eprintln!(
-            "{} {args:?} {limits} exit {code} {} {diagnostic}",
-            root.display(),
-            value["limit_checks"]
-        );
-        if code == 1 {
+        let diagnostics = if code == 1 {
+            let error: Value = serde_json::from_str(&diagnostic).unwrap();
+            assert_eq!(error["exit_code"], code);
+            error
+        } else {
+            assert!(diagnostic.is_empty(), "{diagnostic}");
+            Value::Null
+        };
+        let mut digests = json!({});
+        for (profile, file) in inputs {
+            let receipt: VerificationReceipt =
+                serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(&diagnostic).unwrap()["exit_code"],
-                1
+                value["scorecard"]["rust_profiles"][profile]["receipt_sha256"],
+                receipt.receipt_sha256
             );
+            digests[profile] = json!(receipt.receipt_sha256);
         }
+        cases[case] = json!({
+            "args": args, "limits": serde_json::from_str::<Value>(limits).unwrap(),
+            "exit_code": output.status.code(), "diagnostics": diagnostics,
+            "limit_checks": value["limit_checks"], "budget_checks": value["budget_checks"],
+            "comparison": value["comparison"], "fingerprint": value["scorecard"]["fingerprint"],
+            "receipt_sha256": digests,
+        });
         value
     };
     let exact = r#"[{"dimension":"functional","min_coverage_percent":100,"max_outstanding":0,
         "max_conditional":0,"max_assumptions":0,"max_errors":0},
         {"dimension":"functional","per_build":true,"min_unconditional_percent":100}]"#;
-    compile(0);
-    let initial = run(exact, &["--rust-cache-report", "cache.json"], 0);
+    let (seed, seed_runs) = compile("seed", true, 0);
+    let initial = run("full", exact, &["--rust-cache-report", "cache.json"], 0);
     let checks = initial["limit_checks"].as_array().unwrap();
     assert_eq!(checks.len(), 12);
     assert!(checks
         .iter()
         .all(|c| c["passed"] == true && c["denominator"] == 2));
-    let cache: Value = serde_json::from_slice(&fs::read(root.join("cache.json")).unwrap()).unwrap();
+    let measurements = |report: &Value, path: &str| {
+        let cache: Value = serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap();
+        for (name, _) in inputs {
+            // run() already matched the scorecard digest to its input receipt.
+            let digest = &report["scorecard"]["rust_profiles"][name]["receipt_sha256"];
+            assert_eq!(&cache[name]["receipt_sha256"], digest);
+            assert_eq!(&cache[name]["warm_receipt_sha256"], digest);
+            let rows = &report["budget_checks"][name];
+            assert_eq!(rows, &cache[name]["budget"]["checks"]);
+            for phase in ["cold", "warm"] {
+                let elapsed = cache[name][phase]["elapsed_ms"].as_f64().unwrap();
+                assert!(rows.as_array().unwrap().iter().any(|row| {
+                    row["phase"] == phase
+                        && row["metric"] == "elapsed_ms"
+                        && row["observed"] == format!("{elapsed:.3}")
+                        && row["limit"].is_string()
+                        && row["passed"].is_boolean()
+                }));
+            }
+        }
+        cache
+    };
+    let cache = measurements(&initial, "cache.json");
     for name in ["instrumented", "shipping"] {
-        assert_eq!(
-            cache[name]["receipt_sha256"],
-            cache[name]["warm_receipt_sha256"]
-        );
-        assert_eq!(
-            initial["budget_checks"][name],
-            cache[name]["budget"]["checks"]
-        );
         let builds = initial["scorecard"]["rust_profiles"][name]["builds"]
             .as_object()
             .unwrap();
@@ -1254,26 +1323,63 @@ fn absolute_limits_on_live_builds_and_regression_are_independent() {
             .iter()
             .any(|c| c["scope"] == format!("{name} build {digest}")));
     }
+    // Compare like-for-like runs so omitting timing data cannot cause a regression.
+    let baseline = run("baseline", exact, &[], 0);
+    assert_eq!(
+        baseline["scorecard"]["rust_profiles"],
+        initial["scorecard"]["rust_profiles"]
+    );
     fs::write(
         root.join("baseline.json"),
-        serde_json::to_vec(&initial).unwrap(),
+        serde_json::to_vec(&baseline).unwrap(),
     )
     .unwrap();
     let compare = ["--baseline", "baseline.json", "--fail-on-regression"];
 
     // Only the instrumented build loses its concrete conjunction postcondition.
-    fs::write(
-        &source,
-        original.replace("result == (enabled && allowed)", "true"),
-    )
-    .unwrap();
-    compile(0);
+    let postcondition = "result == (enabled && allowed)";
+    let replacement = "true";
+    fs::write(&source, original.replace(postcondition, replacement)).unwrap();
+    let (incremental, edited_runs) = compile("edited", true, 0);
+    let (clean, clean_runs) = compile("clean", false, 0);
+    assert_eq!(incremental, clean);
+    assert_ne!(seed[0].receipt_sha256, incremental[0].receipt_sha256);
+    assert_eq!(incremental[0].target_count, 2);
+    for verdict in &incremental[0].verdicts {
+        let decision = |runs: &Value| {
+            runs["instrumented"]["trace"]["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| {
+                    d["target_id"] == verdict.target_id
+                        && d["qualified_name"] == verdict.qualified_name
+                })
+                .unwrap()
+                .clone()
+        };
+        let before = decision(&seed_runs);
+        let after = decision(&edited_runs);
+        let unchanged = match verdict.qualified_name.as_str() {
+            "envelope::supported" => true,
+            "envelope::detailed" => false,
+            other => panic!("unexpected target {other}"),
+        };
+        assert_eq!(before["hit"], false);
+        assert_eq!(after["hit"], unchanged, "{after}");
+        assert!(before["cache_key"].is_string() && after["cache_key"].is_string());
+        assert_eq!(before["cache_key"] == after["cache_key"], unchanged);
+    }
     let half = r#"[{"dimension":"functional","min_coverage_percent":50,"max_outstanding":1}]"#;
-    let regression = run(half, &compare, 1);
+    let regression = run("regression", half, &compare, 1);
     assert_eq!(regression["comparison"]["passed"], false);
-    assert!(regression["comparison"]["regressions"]
-        .to_string()
-        .contains("instrumented Functional regressed"));
+    assert_eq!(
+        regression["comparison"]["baseline_fingerprint"],
+        baseline["scorecard"]["fingerprint"]
+    );
+    let regressions = regression["comparison"]["regressions"].to_string();
+    assert!(regressions.contains("instrumented Functional regressed"));
+    assert!(!regressions.contains("integrity."), "{regressions}");
     assert!(regression["limit_checks"]
         .as_array()
         .unwrap()
@@ -1286,15 +1392,24 @@ fn absolute_limits_on_live_builds_and_regression_are_independent() {
         serde_json::to_vec(&regression).unwrap(),
     )
     .unwrap();
-    for (limit, actual, required) in [
+    let boundary = run("exact", half, &compare, 0);
+    assert_eq!(boundary["comparison"]["passed"], true);
+    assert_eq!(boundary["limit_checks"], regression["limit_checks"]);
+    for (case, limit, actual, required) in [
         (
+            "below_floor",
             r#"[{"dimension":"functional","min_coverage_percent":51}]"#,
             1,
             51,
         ),
-        (r#"[{"dimension":"functional","max_outstanding":0}]"#, 1, 0),
+        (
+            "above_ceiling",
+            r#"[{"dimension":"functional","max_outstanding":0}]"#,
+            1,
+            0,
+        ),
     ] {
-        let result = run(limit, &compare, 1);
+        let result = run(case, limit, &compare, 1);
         assert_eq!(result["comparison"]["passed"], true);
         let rows = result["limit_checks"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -1312,8 +1427,30 @@ fn absolute_limits_on_live_builds_and_regression_are_independent() {
         );
     }
     fs::write(&source, &original).unwrap();
-    compile(0);
-    assert_eq!(run(half, &compare, 0)["comparison"]["passed"], true);
+    let (_, restored_runs) = compile("restored", false, 0);
+    let improvement = run("improved", half, &compare, 0);
+    assert_eq!(improvement["comparison"]["passed"], true);
+    for (report, actual) in [(&boundary, 1), (&improvement, 2)] {
+        let floor = &report["limit_checks"][0];
+        assert_eq!(floor["scope"], "instrumented");
+        assert_eq!(floor["metric"], "min_coverage_percent");
+        assert_eq!(floor["required"], 50);
+        assert_eq!(floor["denominator"], 2);
+        assert_eq!(floor["actual"], actual);
+        assert_eq!(floor["passed"], true);
+    }
+
+    // Even perfect functional coverage cannot grant approval or preservation.
+    let mut strict = compare.to_vec();
+    strict.extend([
+        "--rust-cache-report",
+        "strict.json",
+        "--require-rust-complete",
+    ]);
+    let report = run("incomplete", exact, &strict, 1);
+    let strict_cache = measurements(&report, "strict.json");
+    assert_eq!(report["comparison"]["passed"], true);
+    assert_eq!(report["limit_checks"], initial["limit_checks"]);
 
     // A false postcondition and a delegated call have independent outcomes.
     let changed = original.replace("{ enabled && allowed }", "{ enabled || allowed }");
@@ -1327,7 +1464,7 @@ pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
 "#,
     )
     .unwrap();
-    compile(1);
+    let (_, violated_runs) = compile("violated", false, 1);
     // No [rust_checks] table is present. A false contract still precludes a
     // comparison baseline, while the ordinary scorecard below explains it.
     let baseline = root.join("baseline.json");
@@ -1377,6 +1514,7 @@ pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(baseline).unwrap(), previous);
     let result = run(
+        "errors_and_assumptions",
         r#"[{"dimension":"safety","per_build":true,"max_assumptions":0},
         {"dimension":"functional","max_errors":0}]"#,
         &[],
@@ -1402,6 +1540,33 @@ pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
                 ["qualified_name"],
             name
         );
+    }
+    let reasons = cases["incomplete"]["diagnostics"]["reasons"]
+        .as_array()
+        .unwrap();
+    for dimension in ["SpecificationAdequacy", "ExecutablePreservation"] {
+        assert!(reasons
+            .iter()
+            .any(|s| s.as_str().unwrap().contains(dimension)));
+    }
+    if let Some(dir) = std::env::var_os("CONTRACTS_RUST_INVENTORY_EVIDENCE") {
+        let evidence = json!({
+            "schema_version": 1,
+            "command": env!("CARGO_BIN_EXE_contracts"), "common_args": common_args(root),
+            "config": fs::read_to_string(root.join("contracts.toml")).unwrap(),
+            "edit": {"file": "src/lib.rs", "from": postcondition, "to": replacement},
+            "verification": {
+                "seed": seed_runs, "edited": edited_runs, "clean": clean_runs,
+                "restored": restored_runs, "violated": violated_runs,
+            },
+            "edited_matches_clean": incremental == clean,
+            "cases": cases, "cache": cache, "strict_cache": strict_cache,
+        });
+        fs::write(
+            Path::new(&dir).join("limits.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
     }
 }
 
