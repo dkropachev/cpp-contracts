@@ -123,6 +123,23 @@ The rule models the intrinsic as truncated natural subtraction. Both kernels
 check that the result fits the unsigned width for all input pairs and that
 the caller's continuation returns. A diverging continuation still fails.
 
+The finite graph also handles two kinds of checked integer operations
+on widths up to 64 bits. A constant shift needs a strict bound on the
+amount. For signed negation after an unsigned bitwise mask and a
+same-width cast, both kernels check by induction on the bits that the
+masked word is at most the mask. A mask below the sign bit therefore
+excludes the signed minimum. Each rule also requires a return proof
+for the successor of the assertion.
+
+The extractor reads the comparison, operand widths and actual operation
+on the unique success edge. It records a separate `checked_asserts`
+inventory in each graph, including instantiated callees. The replay
+checks the block, successor, kind, width and literal at every site.
+Regenerate older extractions without this inventory. A variable shift,
+a mask that admits the sign bit or a missing guard cannot use these rules.
+When rustc disables overflow checks, it can emit ordinary arithmetic
+without an assertion. Progress then describes that compiled profile only.
+
 Dependency MIR lacks source-level unsafe block markers. The extractor
 checks inlined function signatures as well as direct calls, even when the
 optimizer removed the call instruction. It examines typed projections and

@@ -1,5 +1,7 @@
 //! Close synchronous MIR graphs over compiler-selected item bodies. No
 //! diagnostic name or safety verdict supplies a return edge.
+mod guards;
+
 use super::*;
 use crate::coverage::id;
 use rustc_hir::def::DefKind;
@@ -276,6 +278,11 @@ impl<'tcx> Builder<'tcx> {
                 {
                     Json::obj(vec![("Jump", push(*target))])
                 }
+                TerminatorKind::Assert { target, .. } => {
+                    let exit = guards::extract(tcx, body, bb)?;
+                    queue.push_back(*target);
+                    exit
+                }
                 TerminatorKind::Call {
                     func,
                     destination,
@@ -330,6 +337,18 @@ impl<'tcx> Builder<'tcx> {
             };
             rows.push(Json::Arr(vec![number(bb.index()), exit]));
         }
+        // Inventory each body's reachable assertions directly from MIR in
+        // block order, independently of the exits serialized above.
+        let mut checked_asserts = Vec::new();
+        for (bb, data) in body.basic_blocks.iter_enumerated() {
+            if seen.contains(&bb) && matches!(data.terminator().kind, TerminatorKind::Assert { .. })
+            {
+                checked_asserts.push(Json::Arr(vec![
+                    number(bb.index()),
+                    guards::extract(tcx, body, bb)?,
+                ]));
+            }
+        }
         let index = self.graphs.len();
         self.graphs.push(Json::obj(vec![
             ("definition", Json::Str(id(tcx, definition))),
@@ -343,6 +362,7 @@ impl<'tcx> Builder<'tcx> {
                 "mir",
                 Json::Str(safety_analysis::compute_mir_sha256(tcx, body)),
             ),
+            ("checked_asserts", Json::Arr(checked_asserts)),
             ("blocks", Json::Arr(rows)),
         ]));
         Some(index)
