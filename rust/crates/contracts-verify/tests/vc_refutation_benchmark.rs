@@ -135,7 +135,10 @@ fn vc6_generic_paired_systems_cpp_refutation_benchmark_achieves_100_percent() {
     assert_eq!(report.buggy_refuted, report.total);
     assert_eq!(report.fixed_verified, report.dual_kernel_verified_cases);
     assert_eq!(report.vc_bug_refutation_rate, 1.0);
-    assert_eq!(report.fixed_pass_rate, if runner.is_some() {1.0} else {0.0});
+    assert_eq!(
+        report.fixed_pass_rate,
+        if runner.is_some() { 1.0 } else { 0.0 }
+    );
     assert!(!report.allow_axioms_used);
     assert!(!report.allow_holes_used);
     assert!(!report.progress_discharged_by_safety);
@@ -153,4 +156,82 @@ fn vc6_generic_paired_systems_cpp_refutation_benchmark_achieves_100_percent() {
     let roundtrip: VcBenchmarkReport =
         serde_json::from_str(&json_text).expect("deserialize VcBenchmarkReport");
     assert_eq!(roundtrip, report);
+}
+
+#[test]
+fn automatic_mutations_replay_against_live_source() {
+    use contracts_verify::vc::{
+        benchmark::mutations, verify_counterexample_against_vc, VcOutcome, VcResult,
+    };
+    if AnTTRunner::discover().is_err() {
+        assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+        return;
+    }
+    let report = mutations::run().unwrap();
+    let replay = mutations::run().unwrap();
+    assert_eq!(report, replay);
+    let sites = report["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|case| case["campaign"]["observations"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    let classes = sites
+        .iter()
+        .map(|s| s["outcome"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        classes,
+        BTreeSet::from([
+            "detected",
+            "survived",
+            "equivalent",
+            "invalid",
+            "inconclusive",
+            "unsupported"
+        ])
+    );
+    let mut checked = 0;
+    for site in sites {
+        if site["outcome"] != "detected" {
+            continue;
+        }
+        let conditions = site["evidence"]["result"]["conditions"].as_array().unwrap();
+        let (vc, cex) = conditions
+            .iter()
+            .find_map(|c| {
+                let r: VcResult = serde_json::from_value(c.clone()).unwrap();
+                if let VcOutcome::Refuted(witness) = r.outcome {
+                    Some((r.vc, witness))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(verify_counterexample_against_vc(&vc, &cex));
+        let mut altered = cex.clone();
+        altered.inputs.insert(
+            "x".into(),
+            contracts_verify::vc::ConcreteValue::Bool { value: true },
+        );
+        assert!(!verify_counterexample_against_vc(&vc, &altered));
+        let mut altered = cex.clone();
+        altered
+            .inputs
+            .insert("extra".into(), contracts_verify::vc::ConcreteValue::int(1));
+        assert!(!verify_counterexample_against_vc(&vc, &altered));
+        let mut altered = cex.clone();
+        altered.cfg_path.push(cex.cfg_path[0]);
+        assert!(!verify_counterexample_against_vc(&vc, &altered));
+        let mut altered = cex.clone();
+        altered.vc_id.push_str("-other");
+        assert!(!verify_counterexample_against_vc(&vc, &altered));
+        let mut altered = cex.clone();
+        altered
+            .intermediate_bindings
+            .insert("result".into(), contracts_verify::vc::ConcreteValue::int(5));
+        assert!(!verify_counterexample_against_vc(&vc, &altered));
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
 }

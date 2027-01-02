@@ -41,6 +41,7 @@ impl From<String> for ScalarError {
 
 #[derive(Default)]
 pub struct CompilationInputs {
+    pub(crate) mutation_timeout: Option<Duration>,
     databases: BTreeMap<PathBuf, CompileDatabase>,
     files: BTreeMap<PathBuf, (PathBuf, String)>,
 }
@@ -190,7 +191,13 @@ fn wait_for_compiler(
     consumed: mpsc::Receiver<()>,
     deadline: Instant,
 ) -> Result<ExitStatus, ScalarError> {
-    let error = match consumed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let completion = if remaining.is_zero() {
+        Err(mpsc::RecvTimeoutError::Timeout)
+    } else {
+        consumed.recv_timeout(remaining)
+    };
+    let error = match completion {
         Ok(()) => loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Ok(status),
@@ -396,7 +403,12 @@ fn ast<T>(
     if let Some(record) = record {
         cmd.args(["-Xclang", &format!("-ast-dump-filter={record}")]);
     }
-    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, read)?;
+    let timeout = if mutation.is_some() {
+        inputs.mutation_timeout.unwrap_or(CLANG_TIMEOUT)
+    } else {
+        CLANG_TIMEOUT
+    };
+    let (summaries, status) = stream_compiler(&mut cmd, timeout, read)?;
     if !status.success() {
         let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
         if status.code() != Some(1) || String::from_utf8_lossy(&stderr).contains("PLEASE submit a bug report") {
@@ -430,7 +442,9 @@ fn ast<T>(
         let resolved = path.canonicalize().map_err(|e| e.to_string())?;
         let digest = sha256_file(&resolved).map_err(|e| e.to_string())?;
         inputs.record(path, &digest)?;
-        closure.insert(dep, digest);
+        // Keep live paths absolute for rechecking, but identify in-tree
+        // includes by checkout-relative path in reproducible evidence.
+        closure.insert(path.strip_prefix(root).unwrap_or(path).to_owned(), digest);
     }
     if !found {
         return Err(ScalarError::Invalid(
@@ -488,6 +502,9 @@ fn total(cfg: &CfgFunction) -> bool {
     // The specification interprets a parameter as its entry value. The
     // implementation uses its latest SSA value in postconditions. Require
     // the two to coincide and keep the symbolic return value independent.
+    // With an explicit empty frame, only admit read-only control flow.
+    // An SSA assignment alone cannot rule out a store to external state.
+    let read_only = matches!(cfg.contract.modifies.as_slice(), [contracts_ir::ModifiesTarget::Nothing]);
     let params: BTreeSet<_> = cfg.params.iter().map(|p| p.name.as_str()).collect();
     if params.contains("result") || params.len() != cfg.params.len() {
         return false;
@@ -523,7 +540,7 @@ fn total(cfg: &CfgFunction) -> bool {
                 .iter()
                 .any(|phi| params.contains(phi.target.name.as_str()))
             || b.statements.iter().any(|s| match s {
-                CfgStmt::Assign { target, .. } => params.contains(target.name.as_str()),
+                CfgStmt::Assign { target, .. } => read_only || params.contains(target.name.as_str()),
                 CfgStmt::Assert { .. } => false,
                 _ => true,
             })

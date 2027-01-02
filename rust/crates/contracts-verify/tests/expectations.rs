@@ -472,3 +472,22 @@ fn automatic_campaign_distinguishes_surviving_and_detected_edits() {
         "{campaign:?}"
     );
 }
+
+#[test]
+fn explicit_empty_frame_is_limited_to_read_only_scalar_control_flow() {
+    let (repo, e) = example();
+    let path = repo.path().join("limit.cc.contracts.hpp");
+    let original = fs::read_to_string(&path).unwrap();
+    let frame = original.replace("//@ throws false", "//@ throws false\n//@ modifies nothing");
+    let validate = || check(repo.path(), &e, "dev", &[], false);
+    fs::write(&path, frame.replace("modifies nothing", "modifies x")).unwrap();
+    assert!(matches!(validate(), Err(ScalarError::Unsupported(_))));
+    fs::write(&path, frame).unwrap();
+    assert!(validate().unwrap().gaps.is_empty());
+    fs::write(
+        repo.path().join("limit.cc"),
+        "int limit(int x) { extern int external; external = x; return x; }",
+    )
+    .unwrap();
+    assert!(matches!(validate(), Err(ScalarError::Unsupported(_))));
+}

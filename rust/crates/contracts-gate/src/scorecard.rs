@@ -287,7 +287,7 @@ fn parse_vc_benchmark_summary(vc_benchmark: &Value) -> Result<VcRefutationSummar
     let mut buggy_refuted = 0;
     let mut fixed_verified = 0;
     let mut dual_kernel_verified_cases = 0;
-    for (case, expected) in report.cases.iter().zip(suite.cases) {
+    for (case, expected) in report.cases.iter().zip(&suite.cases) {
         let liveness = case.engine == VcBenchmarkEngine::Vc8ConcurrencyLiveness;
         if case.id != expected.id
             || case.family != expected.family
@@ -340,6 +340,22 @@ fn parse_vc_benchmark_summary(vc_benchmark: &Value) -> Result<VcRefutationSummar
         || report.fixed_pass_rate != fixed_rate
     {
         return Err(invalid("summary disagrees with case evidence"));
+    }
+    // A producer can reseal a report after changing a witness. Re-extract
+    // the standard programs and compare every credited refutation with a
+    // freshly solved one. Fixed-case kernel receipts are checked above.
+    if buggy_refuted != 0 {
+        let clang = contracts_verify::vc::discover_clang_driver()
+            .map_err(|e| invalid(&e.to_string()))?;
+        let fresh = suite.run(&clang, None).map_err(|e| invalid(&e.to_string()))?;
+        for (case, replay) in report.cases.iter().zip(fresh.cases) {
+            if case.buggy_refuted
+                && (!replay.buggy_refuted
+                    || case.buggy_counterexamples != replay.buggy_counterexamples)
+            {
+                return Err(invalid(&format!("counterexample replay differs for {}", case.id)));
+            }
+        }
     }
     Ok(VcRefutationSummary {
         suite_name: report.suite_name,
@@ -3422,6 +3438,12 @@ mod tests {
             reseal(&mut altered);
             assert!(parse_vc_benchmark_summary(&altered).is_err(), "{field}");
         }
+        let mut changed_path = vc_bench.clone();
+        changed_path["cases"][0]["buggy_counterexamples"][0]["cfg_path"] = json!([0, 99]);
+        reseal(&mut changed_path);
+        assert!(parse_vc_benchmark_summary(&changed_path)
+            .unwrap_err().to_string().contains("counterexample replay differs"));
+
         let mut duplicate = vc_bench.clone();
         duplicate["cases"][0] = vc_bench["cases"][1].clone();
         reseal(&mut duplicate);

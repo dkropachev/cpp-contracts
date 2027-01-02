@@ -35,7 +35,14 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the paired generic C++ VC benchmark and emit the sealed JSON report.
-    VcBenchmark,
+    VcBenchmark {
+        /// Run automatic mutation controls separately from the paired cases.
+        #[arg(long)]
+        mutations: bool,
+        /// Require a byte-for-byte match with fresh mutation controls.
+        #[arg(long, requires = "mutations")]
+        replay: Option<PathBuf>,
+    },
     /// Run, verify, or inspect anchors for configured C++ executable pilots.
     Pilot(PilotArgs),
 
@@ -337,7 +344,19 @@ pub fn execute_with_contracts_dir(
             }
             Ok(true)
         }
-        Command::VcBenchmark => {
+        Command::VcBenchmark { mutations, replay } => {
+            if *mutations {
+                let report = contracts_verify::vc::benchmark::mutations::run()?;
+                let text = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+                if let Some(path) = replay {
+                    let saved = read_regular_to_string(path).map_err(|e| e.to_string())?;
+                    if saved.strip_suffix('\n') != Some(text.as_str()) {
+                        return Err("mutation benchmark differs from fresh replay".into());
+                    }
+                }
+                writeln!(out, "{text}").map_err(|e| e.to_string())?;
+                return Ok(true);
+            }
             use contracts_verify::vc::{discover_clang_driver, VcBenchmarkSuite};
 
             let runner = contracts_antt::AnTTRunner::discover().map_err(|e| e.to_string())?;

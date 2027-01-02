@@ -2561,7 +2561,7 @@ fn verify_candidate_assignment(
     None
 }
 
-fn build_counterexample(
+pub(super) fn build_counterexample(
     vc: &VerificationCondition,
     model: &ConcreteModel,
 ) -> ConcreteCounterexample {
@@ -2576,7 +2576,7 @@ fn build_counterexample(
         } else if name.starts_with("__aux_") || name.starts_with("loop_") || name.starts_with("call_")
         {
             intermediate_bindings.insert(name.clone(), val.clone());
-        } else if name != "this" {
+        } else {
             inputs.insert(name.clone(), val.clone());
         }
     }
