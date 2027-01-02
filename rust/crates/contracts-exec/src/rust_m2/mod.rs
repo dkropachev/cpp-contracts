@@ -15,6 +15,7 @@
 
 pub mod events;
 pub mod linkage;
+pub mod loaded;
 pub mod llvm;
 pub mod machine;
 pub mod matrix;

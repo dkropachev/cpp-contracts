@@ -121,6 +121,7 @@ table still requires a certified build in every declared profile.
 ```toml
 [rust_artifacts.client]
 min_object_proofs.rust-dev = 1
+linked_bins = ["tools/inspect"]
 
 [rust_artifacts.transport]
 ```
@@ -129,8 +130,13 @@ Supply one `exec rust` receipt per package to `scorecard --matrix`.
 Use the profile's configured features with Cargo defaults. Additional
 feature selections are separate experiments. The optional
 `min_object_proofs` map requires at least the specified number of
-source-to-object proofs per named profile. A pass gives no credit for
-linked executable preservation.
+source-to-object proofs per named profile.
+
+The optional `linked_bins` array names distinct `package/bin` pairs in
+the workspace. Each binary must link the exact archive of this library.
+The [linked image check](rust-linkage.md) rebuilds all entries and binds
+each supported fragment to its placement and runtime provider manifest.
+The whole program remains unproved.
 
 #### `[rust_mutations.<group>]`
 

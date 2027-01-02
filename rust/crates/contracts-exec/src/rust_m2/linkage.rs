@@ -654,7 +654,11 @@ pub(crate) fn parse_linked_with_owners(
     let shsize = rd_u16(data, 58)? as usize;
     let shnum = rd_u16(data, 60)? as usize;
     let shstrndx = rd_u16(data, 62)? as usize;
-    if shsize != 64 || shstrndx == 0 || shstrndx >= shnum || shoff + shsize * shnum > data.len() {
+    if shsize != 64
+        || shstrndx == 0
+        || shstrndx >= shnum
+        || shoff.checked_add(shsize * shnum).is_none_or(|n| n > data.len())
+    {
         return Err(ExecError::Linkage(
             "invalid ELF64 section header table".to_string(),
         ));
@@ -793,15 +797,21 @@ pub(crate) fn parse_linked_with_owners(
             let (sname, shndx, svalue, _) = syms.get(sym_idx).ok_or_else(|| {
                 ExecError::Linkage("`.rela.text` symbol index out of range".to_string())
             })?;
-            text_relocs.insert(place, (kind, sname.clone(), *shndx, *svalue, addend));
+            if text_relocs.insert(place, (kind, sname.clone(), *shndx, *svalue, addend)).is_some() {
+                return Err(ExecError::Linkage(format!("duplicate text relocation at {place:#x}")));
+            }
         }
     }
 
     let mut got_relative = BTreeMap::new();
     if let Some(&rela_dyn_idx) = by_name.get(".rela.dyn") {
         let rel_hdr = hdrs[rela_dyn_idx];
+        let mut slots = BTreeSet::new();
         for off in (rel_hdr.sh_offset..rel_hdr.sh_offset + rel_hdr.sh_size).step_by(24) {
             let place = rd_u64(data, off)?;
+            if !slots.insert(place) {
+                return Err(ExecError::Linkage(format!("duplicate dynamic relocation at {place:#x}")));
+            }
             let info = rd_u64(data, off + 8)?;
             let addend = rd_i64(data, off + 16)?;
             if info == 8 {

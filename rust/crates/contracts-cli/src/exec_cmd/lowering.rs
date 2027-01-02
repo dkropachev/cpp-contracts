@@ -210,6 +210,19 @@ impl Claim {
         self.machine.is_some() && self.llvm.is_some()
     }
 
+    pub(super) fn machine(&self) -> Option<&RustMachineObjectInput> {
+        self.machine.as_ref()
+    }
+
+    pub(super) fn source_and_image(&self, code: &[u8], profile: &str) -> Result<(String, String), String> {
+        let mut loaded = self.machine.clone().ok_or("missing object proof")?;
+        loaded.text_bytes = code.to_vec();
+        loaded.function.raw_bytes = code.to_vec();
+        loaded.function.bytes_sha256 = sha256_bytes(code);
+        let [hir, _, _] = self.expressions().ok_or("missing source relation")?;
+        Ok((hir, self.machine_expression(&loaded, profile)?))
+    }
+
     pub(super) fn capture(f: &RawRustFunction) -> Option<Self> {
         let p = &f.preservation;
         if f.is_generic

@@ -124,6 +124,21 @@ pub(crate) fn mapped_function<'a>(
     tables: &crate::rust_m2::linkage::LinkedElfTables,
     symbol: &str,
 ) -> Result<(usize, usize, &'a [u8]), ExecError> {
+    let &(address, size) = tables.text_symbols.get(symbol).ok_or_else(|| mismatch(symbol))?;
+    let end = address.checked_add(size).ok_or_else(|| mismatch(symbol))?;
+    if tables.text_relocs.range(address..end).next().is_some() {
+        return Err(mismatch(symbol));
+    }
+    mapped_code(data, envelope, tables, symbol)
+}
+
+/// Return a file-backed RX extent. Callers must account for all relocations.
+pub(crate) fn mapped_code<'a>(
+    data: &'a [u8],
+    envelope: &crate::rust_m2::linkage::Elf64Envelope,
+    tables: &crate::rust_m2::linkage::LinkedElfTables,
+    symbol: &str,
+) -> Result<(usize, usize, &'a [u8]), ExecError> {
     let bad = || mismatch(symbol);
     let &(address, size) = tables.text_symbols.get(symbol).ok_or_else(bad)?;
     let end = address.checked_add(size).ok_or_else(bad)?;
@@ -132,7 +147,6 @@ pub(crate) fn mapped_function<'a>(
         || relative
             .checked_add(size)
             .is_none_or(|n| n > tables.text_size as u64)
-        || tables.text_relocs.range(address..end).next().is_some()
     {
         return Err(bad());
     }
