@@ -84,6 +84,27 @@ pub(super) fn plan(
                 v["tag"].as_str()?.parse::<u64>().ok()
             };
             let (observed, required) = (tag(actual)?, tag(expected)?);
+            // The only statement constructs the result without reading any
+            // argument. Record the mismatched constructor directly so a
+            // rejected proof's timing output cannot change the replay.
+            if actual != expected {
+                witness = Some(ConcreteCounterexample {
+                    vc_id: format!("{target}/variant"),
+                    vc_kind: VcKind::Postcondition,
+                    inputs: Default::default(),
+                    field_inputs: Default::default(),
+                    intermediate_bindings: [
+                        ("result.tag".into(), ConcreteValue::int(i128::from(observed))),
+                    ].into(),
+                    cfg_path: vec![contracts_ir::BlockId(0)],
+                    violated_clause: meta.ensures[0].clone(),
+                    source_span: Some(raw.source.clone()),
+                    explanation: format!(
+                        "bb0 expected {requested} (tag {required}), returned {} (tag {observed}) without reading any input",
+                        variants[actual]["name"].as_str()?,
+                    ),
+                });
+            }
             (
                 fact,
                 structured::Kind::Variant,

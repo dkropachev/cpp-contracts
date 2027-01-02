@@ -425,6 +425,15 @@ impl Reader {
         assert!(!changed.proof_status.is_discharged());
         if i < 2 {
             assert_eq!(changed.proof_status, ProofStatus::Violated);
+            assert_eq!(changed, check(10 + i, mutant, Some(&cache)));
+            assert_eq!(changed, check(12 + i, mutant, None));
+            let [witness] = changed.counterexamples.as_slice() else {
+                panic!("missing unit return counterexample");
+            };
+            assert_eq!(
+                witness.intermediate_bindings["result.tag"],
+                ConcreteValue::int(if i == 0 { 11 } else { 8 })
+            );
         }
     }
     assert_eq!(original, check(9, LIB, Some(&cache)));
