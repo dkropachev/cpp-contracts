@@ -18,6 +18,7 @@ pub mod functional;
 pub mod memory;
 pub mod ownership;
 mod poll_state;
+pub mod poll_dispatch;
 pub mod progress;
 pub mod scalar;
 pub mod source;

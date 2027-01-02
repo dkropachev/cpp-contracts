@@ -994,7 +994,7 @@ pub fn check_workspace_edges<E: AnTTExecutor>(
     verdicts: &mut [TargetVerdict],
     dependencies: &std::collections::BTreeSet<String>,
     engine: &VerificationEngine<E>,
-) -> Result<(), VerifyError> {
+) -> Result<Vec<super::poll_dispatch::Report>, VerifyError> {
     let refs: Vec<&_> = extractions.iter().collect();
     super::closure::verify_call_site_preconditions(verdicts, &refs, engine)?;
     super::closure::verify_iterator_error_progress(verdicts, &refs);

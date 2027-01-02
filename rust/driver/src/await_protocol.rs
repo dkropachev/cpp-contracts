@@ -13,15 +13,17 @@ use ty::{CoroutineArgs, CoroutineArgsExt};
 
 // Snapshot before rustc steals the transformed MIR for optimization. Never
 // use the optimized body's block numbers for these edges or call sites.
-static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, Json>>> = LazyLock::new(Default::default);
+type Snapshot = (Json, Option<Json>);
+static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, Snapshot>>> = LazyLock::new(Default::default);
 
 pub(super) fn snapshot<'tcx>(tcx: TyCtxt<'tcx>, local: LocalDefId, body: &Body<'tcx>) {
     if let Some(facts) = capture(tcx, body) {
-        SNAPSHOTS.lock().unwrap().insert(local, facts);
+        let origins = poll_instances::enabled().then(|| poll_instances::origins(tcx, body, false));
+        SNAPSHOTS.lock().unwrap().insert(local, (facts, origins));
     }
 }
 
-pub(super) fn get(local: LocalDefId) -> Option<Json> {
+pub(super) fn get(local: LocalDefId) -> Option<Snapshot> {
     SNAPSHOTS.lock().unwrap().get(&local).cloned()
 }
 

@@ -409,6 +409,55 @@ fn verify_initial_poll_state_on_every_return() {
     assert_eq!(names(&restored), ["queue::make", "queue::start"]);
 }
 
+fn run_group(root: &Path) -> VerificationReceipt {
+    let result = invoke(
+        root,
+        &[
+            "verify",
+            "--manifest-path",
+            "Cargo.toml",
+            "--target-dir",
+            "target",
+            "--cache-dir",
+            "proofs",
+            "--dependency-group",
+            "slot",
+            "--json",
+        ],
+    );
+    assert!(
+        matches!(result.status.code(), Some(0 | 1)),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: VerificationReceipt = serde_json::from_slice(&result.stdout).unwrap();
+    report.verify_integrity().unwrap();
+    report
+}
+
+fn check_replay(root: &Path, report: &VerificationReceipt, status: i32) {
+    fs::write(root.join("dep.json"), serde_json::to_vec(report).unwrap()).unwrap();
+    let out = invoke(
+        root,
+        &[
+            "scorecard",
+            "--rust-target-dir",
+            "target",
+            "--verify",
+            "dev.json",
+            "--verify",
+            "release.json",
+            "--dep-verify",
+            "dep.json",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(status), "{err}");
+    if status == 2 {
+        assert!(err.contains("rust_dependencies.slot"), "{err}");
+    }
+}
+
 #[test]
 #[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
 fn check_direct_await_against_a_verified_constructor() {
@@ -427,31 +476,7 @@ impl Drop for Envelope { fn drop(&mut self) {} }
 pub async fn consume(flag: bool) -> u32 { queue::start(flag).await }
 "#;
     fs::write(&lib, &code).unwrap();
-    let run = || {
-        let result = invoke(
-            root,
-            &[
-                "verify",
-                "--manifest-path",
-                "Cargo.toml",
-                "--target-dir",
-                "target",
-                "--cache-dir",
-                "proofs",
-                "--dependency-group",
-                "slot",
-                "--json",
-            ],
-        );
-        assert!(
-            matches!(result.status.code(), Some(0 | 1)),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let report: VerificationReceipt = serde_json::from_slice(&result.stdout).unwrap();
-        report.verify_integrity().unwrap();
-        report
-    };
+    let run = || run_group(root);
     let credit = |r: &VerificationReceipt| {
         r.verdicts
             .iter()
@@ -509,29 +534,7 @@ pub async fn consume(flag: bool) -> u32 { queue::start(flag).await }
     // supplementary proof must cause an integrity error instead.
     verify_report(root, "instrumented", "dev.json", false);
     verify_report(root, "shipping", "release.json", false);
-    let check_replay = |report: &VerificationReceipt, status| {
-        fs::write(root.join("dep.json"), serde_json::to_vec(report).unwrap()).unwrap();
-        let out = invoke(
-            root,
-            &[
-                "scorecard",
-                "--rust-target-dir",
-                "target",
-                "--verify",
-                "dev.json",
-                "--verify",
-                "release.json",
-                "--dep-verify",
-                "dep.json",
-            ],
-        );
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(status), "{err}");
-        if status == 2 {
-            assert!(err.contains("rust_dependencies.slot"), "{err}");
-        }
-    };
-    check_replay(&report, 1);
+    check_replay(root, &report, 1);
     let constructor = report
         .verdicts
         .iter_mut()
@@ -545,7 +548,7 @@ pub async fn consume(flag: bool) -> u32 { queue::start(flag).await }
         .retain(|r| r.dual_kernel.shown_theorems != proofs);
     report.receipt_sha256 = report.compute_sha256().unwrap();
     report.verify_integrity().unwrap();
-    check_replay(&report, 2);
+    check_replay(root, &report, 2);
 
     let two = code.replace(
         "queue::start(flag).await",
@@ -600,4 +603,237 @@ pub async fn consume(flag: bool) -> u32 { queue::start(flag).await }
     fs::write(&lib, code).unwrap();
     fs::write(&source, program).unwrap();
     assert_eq!(proofs, credit(&run()));
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn resolve_emitted_poll_calls_and_drops_per_substitution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let provider = r#"
+use std::{future::Future,pin::Pin,task::{Context,Poll}};
+pub trait Inspect { fn ready(&mut self) -> bool { false } }
+pub enum Queue<T> { Start(T), Done, Waiting(T) }
+impl<T: Inspect + Unpin> Future for Queue<T> {
+    type Output = bool;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        let slot = self.get_mut();
+        match std::mem::replace(slot, Self::Done) {
+            Self::Start(mut item) => {
+                if item.ready() { return Poll::Ready(true); }
+                *slot = Self::Waiting(item);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Self::Waiting(mut item) => Poll::Ready(item.ready()),
+            Self::Done => panic!("already done"),
+        }
+    }
+}
+
+pub struct Handle<T>(Queue<T>);
+impl<T: Inspect + Unpin> Future for Handle<T> {
+    type Output = bool;
+    fn poll(mut self: Pin<&mut Self>, cx:&mut Context<'_>) -> Poll<bool> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+pub fn start<T: Inspect + Unpin>(x:T) -> Handle<T> { Handle(Queue::Start(x)) }
+"#;
+    let source = prepare(root, provider);
+    let lib = root.join("src/lib.rs");
+    let base = fs::read_to_string(&lib).unwrap();
+    let code = base.clone()
+        + r#"
+use std::{future::Future,task::{Context,Poll}};
+pub struct First(pub u8);
+pub struct Second(pub u8);
+impl queue::Inspect for First {}
+impl queue::Inspect for Second { #[contract(ensures(true))] fn ready(&mut self) -> bool { self.0 == 1 } }
+impl Drop for First { #[contract(modifies(self), ensures(true))] fn drop(&mut self) { self.0=0; } }
+impl Drop for Second { #[contract(modifies(self), ensures(true))] fn drop(&mut self) { self.0=0; } }
+
+#[contract(ensures(true))]
+pub async fn receive<T: queue::Inspect + Unpin>(x:T)->bool { queue::start(x).await }
+
+#[contract(ensures(true))]
+pub fn one(x: First,cx: &mut Context<'_>) -> Poll<bool> {
+    std::pin::pin!(receive(x)).poll(cx)
+}
+#[contract(ensures(true))]
+pub fn two(x: Second,cx: &mut Context<'_>) -> Poll<bool> {
+    std::pin::pin!(receive(x)).poll(cx)
+}
+"#;
+    fs::write(&lib, &code).unwrap();
+    let run = || run_group(root);
+    let report = run();
+    let rows = &report.rust_builds[0].poll_dispatch;
+    assert_eq!(
+        rows.len(),
+        2,
+        "{:?}",
+        report
+            .verdicts
+            .iter()
+            .map(|v| (&v.qualified_name, &v.diagnostic))
+            .collect::<Vec<_>>()
+    );
+    let mut selected = std::collections::BTreeSet::new();
+    for r in rows {
+        assert!(
+            r.diagnostic.is_none(),
+            "{:?} {:?}",
+            r.diagnostic,
+            r.sites
+                .iter()
+                .map(|s| (s.source_block, &s.diagnostic))
+                .collect::<Vec<_>>()
+        );
+        assert!(r
+            .sites
+            .iter()
+            .any(|s| s.cleanup && s.origin["kind"] == "drop"));
+        assert!(r
+            .sites
+            .iter()
+            .any(|s| !s.cleanup && s.origin["kind"] == "drop"));
+        let target = &r
+            .sites
+            .iter()
+            .find(|s| s.origin["kind"] == "call")
+            .unwrap()
+            .candidates[0]
+            .edge;
+        selected.insert(target["callee"].as_str().unwrap());
+        let proof = r.theorem.as_ref().unwrap();
+        assert!(report
+            .verdicts
+            .iter()
+            .any(|v| v.theorem_names.contains(proof)
+                && v.conjunct_receipts.iter().any(|p| p
+                    .dual_kernel
+                    .shown_theorems
+                    .contains(proof)
+                    && p.dual_kernel.terminal_passed
+                    && p.dual_kernel.axioms_none_count == 1
+                    && !p.allow_axioms_used
+                    && !p.allow_holes_used)));
+    }
+    assert_eq!(selected.len(), 2);
+    assert_ne!(
+        rows[0].inner.as_ref().unwrap().substitution,
+        rows[1].inner.as_ref().unwrap().substitution
+    );
+    assert_eq!(report, run());
+
+    // Replay from live Cargo builds. A re-sealed edit must be an integrity
+    // error, distinct from the genuine caller's unwind violation.
+    verify_report(root, "instrumented", "dev.json", false);
+    verify_report(root, "shipping", "release.json", false);
+    let replay = |mut candidate: VerificationReceipt, status| {
+        candidate.receipt_sha256 = candidate.compute_sha256().unwrap();
+        candidate.verify_integrity().unwrap();
+        check_replay(root, &candidate, status);
+    };
+    replay(report.clone(), 1);
+    let mut missing = report.clone();
+    missing.rust_builds[0].poll_dispatch[0]
+        .sites
+        .retain(|s| !s.cleanup);
+    replay(missing, 2);
+    let mut substituted = report.clone();
+    substituted.rust_builds[0].poll_dispatch[0].inner = rows[1].inner.clone();
+    replay(substituted, 2);
+    // An instantiation whose fields require no destruction cannot inherit
+    // a drop shim from the other instantiation of the same function.
+    fs::write(
+        &lib,
+        code.replace(
+            "impl Drop for First { #[contract(modifies(self), ensures(true))] fn drop(&mut self) { self.0=0; } }",
+            "",
+        ),
+    )
+    .unwrap();
+    let changed = run();
+    let changed = &changed.rust_builds[0].poll_dispatch;
+    assert_eq!(changed.len(), 2);
+    let mut defaults = 0;
+    for row in changed {
+        assert!(row.theorem.is_some(), "{:?}", row.diagnostic);
+        let method = &row
+            .sites
+            .iter()
+            .find(|s| s.origin["kind"] == "call")
+            .unwrap()
+            .candidates[0]
+            .edge;
+        let default = method["callee"] == method["trait_item"];
+        let expected = if default {
+            defaults += 1;
+            assert_eq!(method["provider"], row.inner.as_ref().unwrap().provider);
+            "noop-drop"
+        } else {
+            assert_eq!(method["provider"], row.coroutine.as_ref().unwrap().provider);
+            "glue"
+        };
+        let mut drops = row
+            .sites
+            .iter()
+            .filter(|s| s.origin["kind"] == "drop")
+            .flat_map(|s| &s.candidates);
+        assert!(drops.clone().next().is_some());
+        assert!(drops.all(|choice| choice.edge["kind"] == expected));
+    }
+    assert_eq!(defaults, 1);
+    fs::write(&lib, &code).unwrap();
+    fs::write(
+        &source,
+        provider.replace("*slot = Self::Waiting(item);", ""),
+    )
+    .unwrap();
+    assert!(run().rust_builds[0].poll_dispatch.is_empty());
+
+    // Only the example emits the consumer. The library is built first and
+    // already caused Cargo to compile the verified dependency.
+    fs::write(&source, provider).unwrap();
+    fs::write(&lib, base).unwrap();
+    let manifest = root.join("contracts.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest).unwrap().replace(
+            "target_kinds=[\"lib\"]",
+            "target_kinds=[\"lib\",\"example\"]",
+        ),
+    )
+    .unwrap();
+    fs::create_dir(root.join("examples")).unwrap();
+    fs::write(
+        root.join("examples/emit.rs"),
+        code + r#"
+fn main() {
+    let mut cx=Context::from_waker(std::task::Waker::noop());
+    let _ = one(First(0), &mut cx);
+    let _ = two(Second(0), &mut cx);
+}
+"#,
+    )
+    .unwrap();
+    let multi = run();
+    assert_eq!(multi.rust_builds.len(), 2);
+    let library = &multi.rust_builds[0];
+    assert_eq!(library.dependencies.len(), 1);
+    assert!(library.poll_dispatch.is_empty());
+    let example = &multi.rust_builds[1];
+    assert_eq!(example.target, ["--example", "emit"]);
+    assert_eq!(example.poll_dispatch.len(), 2);
+    assert!(
+        example.poll_dispatch.iter().all(|r| r.theorem.is_some()),
+        "{:?}",
+        example
+            .poll_dispatch
+            .iter()
+            .map(|r| &r.diagnostic)
+            .collect::<Vec<_>>()
+    );
 }

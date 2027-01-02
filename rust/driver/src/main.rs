@@ -21,6 +21,7 @@ mod suspension;
 mod poll_state;
 mod poll_forward;
 mod poll_factory;
+mod poll_instances;
 mod await_protocol;
 mod frame;
 mod guarded_call;
@@ -76,7 +77,7 @@ const DRIVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MIR_STAGE: &str = "mir_drops_elaborated_and_const_checked";
 
 // Minimal zero-dependency JSON builder
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Json {
     Null,
     Bool(bool),
@@ -6835,8 +6836,11 @@ fn extract_mir_safety<'tcx>(
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ];
     if is_coroutine_body && !has_unsafe_block {
-        if let Some(protocol) = await_protocol::get(local_def_id) {
+        if let Some((protocol, origins)) = await_protocol::get(local_def_id) {
             fields.push(("await_protocol", protocol));
+            if let Some(sites) = origins {
+                fields.push(("poll_origins", sites));
+            }
         }
     }
     let poll = if let Some((state, machine)) = poll_state::capture(tcx, body) {
@@ -6850,6 +6854,9 @@ fn extract_mir_safety<'tcx>(
         None
     };
     if let Some(poll) = poll {
+        if poll.0 != "poll_factory" && poll_instances::enabled() {
+            fields.push(("poll_origins", poll_instances::origins(tcx, body, false)));
+        }
         // Check the specialized transfer graph against the independent
         // all-successor traversal used by the ordinary safety analysis.
         let cfg = body.basic_blocks.indices().filter(|bb| reachable.contains(bb))
@@ -7876,6 +7883,9 @@ impl ExtractCallbacks {
                         pair.insert("linked_entry".into(), Json::Arr(origins));
                     }
                 }
+            }
+            if poll_instances::enabled() {
+                poll_instances::attach(tcx, &mut functions);
             }
             ("functions", Json::Arr(functions))
         };

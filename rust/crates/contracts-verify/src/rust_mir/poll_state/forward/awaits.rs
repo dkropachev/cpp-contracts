@@ -2,6 +2,7 @@
 //! dependency's constructor and forwarding proofs are checked again before
 //! deriving this call-site theorem. No exit or progress verdict changes.
 use super::*;
+use crate::rust_mir::poll_dispatch;
 use serde_json::Value;
 
 #[derive(Deserialize)]
@@ -324,9 +325,10 @@ pub(in crate::rust_mir) fn check_awaits<E: AnTTExecutor>(
     verdicts: &mut [TargetVerdict],
     dependencies: &BTreeSet<String>,
     engine: &VerificationEngine<E>,
-) -> Result<(), VerifyError> {
+) -> Result<Vec<poll_dispatch::Report>, VerifyError> {
+    let mut dispatch = Vec::new();
     if dependencies.is_empty() {
-        return Ok(());
+        return Ok(dispatch);
     }
     let mut entries = BTreeMap::new();
     for report in reports {
@@ -342,8 +344,9 @@ pub(in crate::rust_mir) fn check_awaits<E: AnTTExecutor>(
         }
     }
     if entries.is_empty() {
-        return Ok(());
+        return Ok(dispatch);
     }
+    let definitions = poll_dispatch::Definitions::new(reports, dependencies);
     // Multiple verdicts for a target cannot identify one proof environment.
     let mut rows = BTreeMap::new();
     for (index, v) in verdicts.iter().enumerate() {
@@ -388,6 +391,8 @@ pub(in crate::rust_mir) fn check_awaits<E: AnTTExecutor>(
                 {
                     continue;
                 }
+                let instances =
+                    poll_dispatch::Inventory::new(&report.extraction, &snapshot.def_hash, mir)?;
                 for s in &snapshot.sites {
                     let Some(entry) = entries.get(&s.constructor.callee) else {
                         continue;
@@ -424,6 +429,19 @@ pub(in crate::rust_mir) fn check_awaits<E: AnTTExecutor>(
                     let v = &mut verdicts[index];
                     v.theorem_names.extend_from_slice(&p.shown_theorems);
                     v.conjunct_receipts.push(receipt);
+                    let request = poll_dispatch::Request {
+                        owner: &unit.id,
+                        instances: &instances,
+                        child: &snapshot.def_hash,
+                        provider: &snapshot.provider,
+                        block: s.poll.block,
+                        wrapper: &entry.poll,
+                        dependency: &entry.provider,
+                        mir,
+                        inventory: &report.extraction,
+                        proof: &p.shown_theorems[0],
+                    };
+                    dispatch.extend(definitions.check(request, v, engine)?);
                     let premise = if entry.mapped {
                         " assuming Poll::map_err preserves the tag"
                     } else {
@@ -436,5 +454,5 @@ pub(in crate::rust_mir) fn check_awaits<E: AnTTExecutor>(
             }
         }
     }
-    Ok(())
+    Ok(dispatch)
 }
