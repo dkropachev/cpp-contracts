@@ -3,6 +3,33 @@
 use super::*;
 use rustc_middle::mono::MonoItem;
 
+/// Keep every codegen copy. Symbol deduplication across units would
+/// silently drop obligations for repeated local instantiations.
+pub(super) fn instances(tcx: TyCtxt<'_>) -> Json {
+    let mut rows = Vec::new();
+    for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
+        for item in unit.items().keys() {
+            rows.push((
+                unit.name().to_string(),
+                item.symbol_name(tcx).to_string(),
+                coverage::id(tcx, item.def_id()),
+            ));
+        }
+    }
+    rows.sort();
+    Json::Arr(
+        rows.into_iter()
+            .map(|(unit, symbol, definition)| {
+                Json::Arr(vec![
+                    Json::Str(unit),
+                    Json::Str(symbol),
+                    Json::Str(definition),
+                ])
+            })
+            .collect(),
+    )
+}
+
 fn num(n: usize) -> Json {
     Json::Uint(n as u128)
 }
@@ -74,6 +101,75 @@ pub(super) fn stage<'tcx>(
         ),
     );
     Some(Json::Obj(graph))
+}
+
+pub(super) fn word_pair<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(ty.kind(), TyKind::Ref(_, inner, mode) if mode.is_mut()
+        && matches!(inner.kind(), TyKind::Tuple(fields) if fields.len() == 2
+            && fields.iter().all(|t| t == tcx.types.u64)))
+}
+
+// Use compiler-resolved language items and concrete destructor instances.
+// Neither a demangled name nor a prefix identifies an interaction.
+fn interactions<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    let lang = tcx.lang_items();
+    let symbol = |id| {
+        Json::Str(
+            tcx.symbol_name(ty::Instance::mono(tcx, id))
+                .name
+                .to_string(),
+        )
+    };
+    let mut entries = vec![
+        ("overflow", symbol(lang.panic_const_add_overflow()?)),
+        ("neg_overflow", symbol(lang.panic_const_neg_overflow()?)),
+        ("terminate", symbol(lang.panic_in_cleanup()?)),
+    ];
+    if body.arg_count == 3 {
+        let ty = body.local_decls[Local::from_usize(3)].ty;
+        let TyKind::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.is_struct()
+            || !def.did().is_local()
+            || !args.is_empty()
+            || def.non_enum_variant().fields.len() != 1
+            || def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .next()?
+                .ty(tcx, args)
+                .skip_norm_wip()
+                != tcx.types.u64
+        {
+            return None;
+        }
+        let dtor = def.destructor(tcx)?;
+        let glue = ty::Instance::resolve_drop_glue(tcx, ty);
+        entries.extend([
+            ("owner", Json::Str(ty.to_string())),
+            ("drop", symbol(dtor.did)),
+            ("glue", Json::Str(tcx.symbol_name(glue).name.to_string())),
+        ]);
+    }
+    let mut adds = Vec::new();
+    let mut negs = Vec::new();
+    for (bb, block) in body.basic_blocks.iter_enumerated() {
+        let TerminatorKind::Assert { msg, .. } = &block.terminator().kind else {
+            continue;
+        };
+        match **msg {
+            AssertKind::Overflow(BinOp::Add, ..) => adds.push(num(bb.index())),
+            AssertKind::OverflowNeg(..) => negs.push(num(bb.index())),
+            // The interpreter admits only statically discharged shift guards.
+            AssertKind::Overflow(BinOp::Shl | BinOp::Shr, ..) => (),
+            _ => return None,
+        }
+    }
+    entries.push(("checked_add_blocks", Json::Arr(adds)));
+    entries.push(("checked_neg_blocks", Json::Arr(negs)));
+    Some(Json::obj(entries))
 }
 
 pub(super) fn settings(tcx: TyCtxt<'_>) -> Json {
@@ -232,6 +328,18 @@ pub(super) fn capture<'tcx>(
                 .args_iter()
                 .next()
                 .map(|local| body.local_decls[local].ty);
+            let words = (1..=2).contains(&body.arg_count)
+                && body
+                    .local_decls
+                    .iter()
+                    .take(body.arg_count + 1)
+                    .all(|d| d.ty == tcx.types.u64 || d.ty == tcx.types.i64);
+            if words || param.is_some_and(|ty| word_pair(tcx, ty)) {
+                pair.insert(
+                    "interactions".into(),
+                    interactions(tcx, body).unwrap_or(Json::Null),
+                );
+            }
             if let Some(TyKind::Ref(_, referent, _)) = param.map(|t| t.kind()) {
                 if let TyKind::Tuple(fields) = referent.kind() {
                     pair.insert(

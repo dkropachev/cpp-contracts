@@ -7266,7 +7266,9 @@ fn extract_function<'tcx>(
             || sig
                 .inputs()
                 .first()
-                .is_some_and(|ty| byte_cursor(*ty) || byte_slice(*ty, false)));
+                .is_some_and(|ty| {
+                    byte_cursor(*ty) || byte_slice(*ty, false) || lowering::word_pair(tcx, *ty)
+                }));
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
@@ -7885,6 +7887,7 @@ impl ExtractCallbacks {
         }
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LLVM").is_some() {
             payload_fields.push(("codegen_outputs", lowering::outputs(tcx)));
+            payload_fields.push(("codegen_instances", lowering::instances(tcx)));
         }
         if !missing_error_sources.is_empty() {
             payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));

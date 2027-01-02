@@ -18,6 +18,7 @@ pub mod linkage;
 pub mod llvm;
 pub mod machine;
 pub mod matrix;
+pub mod paths;
 pub mod refinement;
 
 pub use events::{

@@ -202,6 +202,10 @@ fn mir(graph: &Value, ty: &str, definition: &str, optimized: bool) -> Option<Str
 }
 
 impl Claim {
+    pub(super) fn llvm_identity(&self, definition: &str) -> Option<(&str, &str)> {
+        (self.definition == definition).then_some((&self.llvm.as_ref()?.emitted.unit, &self.symbol))
+    }
+
     pub(super) fn has_machine_proof(&self) -> bool {
         self.machine.is_some() && self.llvm.is_some()
     }
@@ -485,6 +489,7 @@ pub(super) fn compiler_digest(
         raw.overflow_checks,
         raw.debug_assertions,
         raw.pointer_width,
+        &raw.codegen_instances,
         definitions,
     ))
     .map_err(|e| e.to_string())

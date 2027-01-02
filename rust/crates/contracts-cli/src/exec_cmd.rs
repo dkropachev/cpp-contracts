@@ -8,6 +8,7 @@
 
 mod lowering;
 mod mir;
+mod paths;
 
 use contracts_antt::AnTTRunner;
 use contracts_exec::concurrency_lowering::run_concurrency_lowering_pipeline;
@@ -1649,6 +1650,8 @@ struct RustM2ProfileEvidence {
     package: String,
     no_default_features: bool,
     source_to_optimized: Vec<lowering::Claim>,
+    mir_to_llvm: std::collections::BTreeMap<String, paths::Row>,
+    llvm_instances: Vec<paths::Instance>,
     total_mir_functions: usize,
     eligible_acyclic_leaves: usize,
     #[serde(default)]
@@ -1877,6 +1880,9 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
             || p.llvm_partitions.len() != p.llvm_ir_files
             || p.llvm_partitions.values().any(|d| !contracts_schema::is_valid_sha256_hex(d))
             || p.target_triple != "x86_64-unknown-linux-gnu"
+            || receipt.antt_receipt.is_some() && p.mir_to_llvm.len() != p.total_mir_functions
+            || receipt.antt_receipt.is_none()
+                && (!p.mir_to_llvm.is_empty() || !p.llvm_instances.is_empty())
             || p.source_to_optimized.len() > p.total_mir_functions
             || (!p.source_to_optimized.is_empty() && receipt.antt_receipt.is_none())
         {
@@ -2011,9 +2017,9 @@ fn rust_accounting_project(
     let expr = conjuncts.join(" && ");
     let mut source = format!(
         concat!(
-            "from Prim.Native.Nat use ℕ, ◌+◌\n",
-            "from native.Bool use eqb, leb\n",
-            "from std.Bool use Bool, true, not, beq, ◌&&◌, ◌||◌\n",
+            "from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, bit_and, bit_xor, bit_or\n",
+            "from native.Bool use eqb, leb, ltb\n",
+            "from std.Bool use Bool, true, not, beq, cond, ◌&&◌, ◌||◌\n",
             "from std.Path use refl, ◌≡◌\n\n",
             "pub rust_m2_executable_accounting_ok : ({expr}) ≡ true\n",
             "rust_m2_executable_accounting_ok = refl\n",
@@ -2022,6 +2028,7 @@ fn rust_accounting_project(
     );
     let mut theorems = vec![RUST_ACCOUNTING_THEOREM.to_owned()];
     theorems.extend(lowering::append(&mut source, profiles)?);
+    theorems.extend(paths::append(&mut source, profiles)?);
     Ok((source, theorems))
 }
 
@@ -2420,6 +2427,20 @@ fn run_rust_m2_pipeline(
             started,
             prof_label,
         )?;
+        let mir_to_llvm = if antt_toolchain.is_some() {
+            paths::observe(&raw.functions, &source_to_optimized, &target_dir, &ll_files, started)?
+        } else {
+            Default::default()
+        };
+        let llvm_instances = if antt_toolchain.is_some() {
+            paths::instances(
+                raw.codegen_instances.clone().ok_or("missing compiler instance inventory")?,
+                &mir_to_llvm,
+                &source_to_optimized,
+            )?
+        } else {
+            Vec::new()
+        };
         let rlib_path_str = archive
             .strip_prefix(&target_dir)
             .map(|p| p.display().to_string())
@@ -2488,6 +2509,8 @@ fn run_rust_m2_pipeline(
             package: package.to_owned(),
             no_default_features,
             source_to_optimized,
+            mir_to_llvm,
+            llvm_instances,
             total_mir_functions,
             eligible_acyclic_leaves,
             eligible_acyclic_unwind_leaves,
@@ -2642,6 +2665,8 @@ bad: .byte 6
             package: "demo".into(),
             no_default_features: false,
             source_to_optimized: Vec::new(),
+            mir_to_llvm: Default::default(),
+            llvm_instances: Vec::new(),
             total_mir_functions: 100,
             eligible_acyclic_leaves: 80,
             eligible_acyclic_unwind_leaves: 0,
