@@ -1,8 +1,9 @@
 //! Live compiler + both kernels, exercising fresh extractions and cache replay.
+mod structured;
 use contracts_antt::{AnTTRunner, AnTTToolchain, DualKernelVerdict};
 use contracts_frontend_rust::{
-    build_driver_plan, execute_driver_plan, generate_random_nonce, DriverConfig, DriverMode,
-    PinnedDriver, RustExtractionReport, RustTargetKind, PINNED_NIGHTLY,
+    build_driver_plan, execute_driver_plan, generate_random_nonce, PinnedDriver,
+    RustExtractionReport, PINNED_NIGHTLY,
 };
 use contracts_schema::ProofStatus;
 use contracts_verify::{
@@ -12,7 +13,7 @@ use contracts_verify::{
     },
     ConcreteValue, TargetVerdict, VerificationDomain, VerificationEngine, VerifyError,
 };
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 const SOURCE: &str = r#"
 use cpp_contracts_macros::contract;
@@ -84,61 +85,7 @@ fn prove_sequences_and_refute_independent_mir_changes() {
     let bin = std::env::var("RUSTC_RECEIPT_DRIVER").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let macros = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts-macros")
-        .canonicalize()
-        .unwrap();
-    fs::create_dir(root.join("src")).unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        format!(
-            r#"
-[package]
-name = "sequence-test"
-version = "0.1.0"
-edition = "2021"
-[dependencies]
-cpp-contracts-macros = {{ path = {macros:?} }}
-"#,
-        ),
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), SOURCE).unwrap();
-    assert!(Command::new("cargo")
-        .current_dir(root)
-        .args(["generate-lockfile", "--offline"])
-        .status()
-        .unwrap()
-        .success());
-    fs::create_dir(root.join("tests")).unwrap();
-    fs::write(root.join("tests/runtime.rs"), RUNTIME).unwrap();
-    assert!(Command::new("cargo")
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", root.join("runtime-target"))
-        .args([
-            &format!("+{PINNED_NIGHTLY}"),
-            "test",
-            "--locked",
-            "--offline",
-            "--test",
-            "runtime"
-        ])
-        .status()
-        .unwrap()
-        .success());
-    let cfg = DriverConfig {
-        manifest_path: root.join("Cargo.toml"),
-        packages: vec!["sequence-test".into()],
-        profile: "dev".into(),
-        features: vec![],
-        no_default_features: false,
-        toolchain: Some(PINNED_NIGHTLY.into()),
-        target_dir: root.join("target"),
-        mode: DriverMode::Build,
-        target_kind: RustTargetKind::Lib,
-        extra_cfgs: Vec::new(),
-        rustflags: Vec::new(),
-    };
+    let cfg = structured::fixture(root, "sequence-test", SOURCE, RUNTIME);
     let engine = VerificationEngine::new(AnTTRunner::new(AnTTToolchain::discover().unwrap()));
     let cache = RustMirProofCache::open(
         root.join("cache"),
@@ -442,33 +389,7 @@ fn check_scorecard(root: &Path, driver: &str) {
     use contracts_gate::build_scorecard_from_reports;
     use contracts_verify::VerificationReceipt;
 
-    let result = Command::new(env!("CARGO_BIN_EXE_contracts"))
-        .current_dir(root)
-        .args([
-            "--root",
-            ".",
-            "--container",
-            "never",
-            "--output",
-            "report.json",
-            "verify",
-            "--profile",
-            "rust-dev",
-            "--manifest-path",
-            "Cargo.toml",
-            "--driver-bin",
-            driver,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        matches!(result.status.code(), Some(0 | 1)),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let report: VerificationReceipt =
-        serde_json::from_slice(&fs::read(root.join("report.json")).unwrap()).unwrap();
+    let report = structured::cli_report(root, driver);
     let score = |report: &VerificationReceipt| {
         build_scorecard_from_reports(
             &serde_json::to_value(report).unwrap(),

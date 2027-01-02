@@ -99,6 +99,81 @@ RUSTC_RECEIPT_DRIVER="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" 
     --test rust_sequences -- --ignored --nocapture
 ```
 
+## Partial consumption and rollback
+
+Use one guarded postcondition for every truncation length and one for
+all longer inputs. This reader commits the first byte even when the
+second byte is missing.
+
+```rust
+#[contract(
+    modifies(input),
+    ensures(
+        (old(input.len()) == 0 ==> result == err(0) && input == old(input)) &&
+        (old(input.len()) == 1 ==> result == err(1) && input == old(input.tail())) &&
+        (old(input.len()) >= 2 ==> result == ok(old(input[1])) &&
+            input == old(input.tail().tail()))
+    )
+)]
+pub fn read_pair(input: &mut &[u8]) -> Result<u8, u8> {
+    let [_, rest @ ..] = *input else { return Err(0) };
+    *input = rest;
+    let [second, tail @ ..] = *input else { return Err(1) };
+    *input = tail;
+    Ok(*second)
+}
+```
+
+For transactional rollback, require `input == old(input)` on both error
+paths. The implementation must restore the saved cursor or delay advancing
+it. If a second argument `out: &mut [u8; N]` receives writes, also declare
+`modifies(out)`. Each path must require `out == old(out)` or specify every
+slot once, for example `out[0] == old(input[0]) && out[1] == old(out[1])`.
+These clauses describe the committed state. Temporary writes followed by
+restoration are allowed. The result payload and output bytes may refer to
+valid entry bytes in either argument or use decimal byte literals.
+
+The [compiler pass](../rust/driver/src/transaction.rs) follows both sides
+of each slice length test. It resolves direct `Result` constructors and
+matches from their rustc identities, propagates payloads, and records the
+block path and each cursor or array write, including explicit cleanup on
+early returns. Every used input place contributes a minimum length even if
+a later write overwrites it. A fixed array access needs a statically
+successful bounds check.
+
+The [proof generator](../rust/crates/contracts-verify/src/rust_mir/functional/transaction.rs)
+compares the observed decision tree with the separately parsed guards and
+postconditions. Both AnTT kernels check the bounds, variant, payload,
+consumed count, remaining slice and complete output for every input.
+The final length case quantifies over an arbitrary suffix. Progress
+requires its own control-flow theorem. For a body with checked indices
+or a resolved discriminant, it uses the union of the compiler's paths
+to a return. A cycle or incomplete path cannot supply this theorem.
+
+This model accepts acyclic safe functions returning `Result<u8, u8>`.
+Use prefix slice patterns, constant array indices, and explicit cleanup
+assignments. The limit is 16 prefix bytes, 16 output slots, 16 nested
+length tests, 64 writes per path and 256 block visits including branch
+expansion. Unsupported operations, including calls, user destructors
+and unwind cleanup, leave the obligation open. No external assumptions
+are used. Acceptance of requirements still needs
+[independent review](expectations.md#review-and-acceptance). The proof
+does not establish preservation in a compiled executable.
+
+Run the [live test](../rust/crates/contracts-cli/tests/rust_transactions.rs)
+in the pinned proof image. It checks complete and short inputs, recovery
+with replenished input, stale cache entries and the scorecard. For each
+mutation it compares the clean and cached verdicts and prints the input,
+violated clause, MIR path, writes and observed state.
+
+```sh
+git rev-parse HEAD
+(cd rust/driver && cargo build --locked)
+RUSTC_RECEIPT_DRIVER="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+    cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_transactions -- --ignored --nocapture
+```
+
 ## Shared ownership proofs
 
 The [Rust fixture](../tests/fixtures/collections/src/lib.rs) moves opaque

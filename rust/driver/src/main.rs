@@ -9,6 +9,7 @@ mod compiler_items;
 mod specialization;
 mod structured;
 mod sequence;
+mod transaction;
 mod dispatch;
 mod derive_methods;
 mod cursor;

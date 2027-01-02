@@ -633,6 +633,15 @@ impl<'a> ExprParser<'a> {
             if let [Tok {
                 kind: TokKind::Ident(variant),
                 ..
+            }] = args
+            {
+                if self.phase == "ensures" && !self.in_old {
+                    return Ok(format!("variant({variant})"));
+                }
+            }
+            if let [Tok {
+                kind: TokKind::Ident(variant),
+                ..
             }, Tok {
                 kind: TokKind::Comma,
                 ..
@@ -647,7 +656,7 @@ impl<'a> ExprParser<'a> {
             }
             return Err(Error::new(
                 arg_span,
-                "expected variant(Name, arg0) in a postcondition",
+                "expected variant(Name, arg0) or variant(Name) in a postcondition",
             ));
         }
         if name == "none" {

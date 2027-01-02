@@ -1422,7 +1422,9 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
 mod payload;
 mod sequence;
 mod structured;
+mod transaction;
 pub use structured::{structured_obligation, StructuredObligation};
+pub(super) use transaction::return_paths;
 
 /// Dispatch complete compiler observations. Standalone buffer windows,
 /// codec and map/set lemmas cannot establish the effects of a source body.

@@ -4,6 +4,7 @@ use super::*;
 use crate::vc::{ConcreteCounterexample, ConcreteValue, VcKind};
 
 enum Claim<'a> {
+    Unit(&'a str),
     Variant(&'a str),
     Copy,
     Record {
@@ -24,6 +25,11 @@ pub(super) fn plan(
         .and_then(|s| s.strip_suffix(",arg0))"))
     {
         Claim::Variant(name)
+    } else if let Some(name) = clause
+        .strip_prefix("(result==variant(")
+        .and_then(|s| s.strip_suffix("))"))
+    {
+        Claim::Unit(name)
     } else if let Some((reference, rhs)) = clause
         .strip_prefix("(same_ref(result.")
         .and_then(|s| s.strip_suffix("))"))
@@ -62,6 +68,28 @@ pub(super) fn plan(
     }
     let facts = &raw.mir_safety["functional_facts"];
     let (fact, kind, equation) = match claim {
+        Claim::Unit(requested) => {
+            let fact = &facts["unit_return"];
+            let variants = fact["variants"].as_array()?;
+            let actual = usize::try_from(fact["index"].as_u64()?).ok()?;
+            let expected = variants.iter().position(|v| v["name"] == requested)?;
+            if fact["enum"].as_str()?.is_empty() || fact["statement"] != 0 {
+                return None;
+            }
+            let tag = |i: usize| {
+                let v = variants.get(i)?;
+                if v["fields"] != 0 {
+                    return None;
+                }
+                v["tag"].as_str()?.parse::<u64>().ok()
+            };
+            let (observed, required) = (tag(actual)?, tag(expected)?);
+            (
+                fact,
+                structured::Kind::Variant,
+                format!("build env {actual} {observed} empty ≡ packed {expected} {required} empty"),
+            )
+        }
         Claim::Variant(requested) => {
             let fact = &facts["payload_constructor"];
             let (variants, tags, actual, local) = extract(fact)?;

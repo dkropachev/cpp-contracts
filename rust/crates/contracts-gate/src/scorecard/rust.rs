@@ -319,6 +319,7 @@ impl RustTarget {
                 };
                 if index == 0
                     || v.progress.outcome != expected
+                    || structured.is_some_and(|proof| !proof.accepts_progress(check))
                     || !dimensions.progress.proofs.is_empty()
                 {
                     return Err(error("wrong progress receipt"));
@@ -400,7 +401,7 @@ impl RustTarget {
                     return Err(error("missing or promoted unsafe premise"));
                 }
             }
-            // Whole-trace sequence proofs check every possible bounds
+            // Whole-trace sequence and transaction proofs check every bounds
             // failure. Other structured transfers need an independent exit proof.
             let whole_trace = primary.is_some_and(StructuredObligation::checks_exits);
             checked_exits |= whole_trace || proves_exits(&names[0]);

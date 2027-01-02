@@ -268,7 +268,7 @@ jobs:
                       --test rust_replay --test rust_call_closure -- --ignored
                   RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
                     cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
-                      --test rust_sequences -- --ignored
+                      --test rust_sequences --test rust_transactions -- --ignored
 
                   RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
                     cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
