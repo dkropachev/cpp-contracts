@@ -50,7 +50,7 @@ pub(super) fn details<'tcx>(
     fields
 }
 
-fn identity<'tcx>(
+pub(super) fn identity<'tcx>(
     tcx: TyCtxt<'tcx>,
     inst: Instance<'tcx>,
     emitted: &HashSet<Instance<'tcx>>,
@@ -218,6 +218,7 @@ fn inventory<'tcx>(
         ),
         ("block_count", Json::Uint(body.basic_blocks.len() as u128)),
         ("interaction_sites", Json::Arr(edges.sites)),
+        ("box_cleanup", Json::Arr(edges.box_cleanup)),
         ("origins", origins(tcx, body, concrete)),
         ("open", Json::Bool(edges.open)),
         ("unknown_drop", Json::Bool(edges.unknown_drop)),

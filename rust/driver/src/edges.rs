@@ -17,6 +17,7 @@ pub(super) fn sysroot(tcx: TyCtxt<'_>, id: DefId) -> bool {
 #[derive(Default)]
 pub(super) struct Inventory {
     pub sites: Vec<Json>,
+    pub box_cleanup: Vec<Json>,
     pub calls: BTreeMap<String, String>,
     pub drops: Vec<(String, String, String)>,
     pub open: bool,
@@ -239,6 +240,13 @@ fn collect_impl<'tcx>(
                                 let digest = safety_analysis::sha256_hex(
                                     format!("{hash}:{provider}:{ty:?}:{body}").as_bytes(),
                                 );
+                                if let Some(emitted) = emitted {
+                                    if let Some(graph) = box_cleanup::capture(
+                                        tcx, inst, &mir, &digest, &body, emitted,
+                                    ) {
+                                        result.box_cleanup.push(graph);
+                                    }
+                                }
                                 shims.insert(inst, digest.clone());
                                 pending.push((mir, digest));
                             }

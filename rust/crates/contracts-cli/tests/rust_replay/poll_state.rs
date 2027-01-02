@@ -647,7 +647,7 @@ pub fn start<T: Inspect + Unpin>(x:T) -> Handle<T> { Handle(Queue::Start(x)) }
         + r#"
 use std::{future::Future,task::{Context,Poll}};
 pub struct First(pub u8);
-pub struct Second(pub u8);
+pub struct Second(pub u8, pub Box<dyn queue::Inspect + Unpin>);
 impl queue::Inspect for First {}
 impl queue::Inspect for Second { #[contract(ensures(true))] fn ready(&mut self) -> bool { self.0 == 1 } }
 impl Drop for First { #[contract(modifies(self), ensures(true))] fn drop(&mut self) { self.0=0; } }
@@ -679,6 +679,20 @@ pub fn two(x: Second,cx: &mut Context<'_>) -> Poll<bool> {
             .map(|v| (&v.qualified_name, &v.diagnostic))
             .collect::<Vec<_>>()
     );
+    let assert_proved = |proof: &String| {
+        assert!(report
+            .verdicts
+            .iter()
+            .any(|v| v.theorem_names.contains(proof)
+                && v.conjunct_receipts.iter().any(|p| p
+                    .dual_kernel
+                    .shown_theorems
+                    .contains(proof)
+                    && p.dual_kernel.terminal_passed
+                    && p.dual_kernel.axioms_none_count == 1
+                    && !p.allow_axioms_used
+                    && !p.allow_holes_used)));
+    };
     let mut selected = std::collections::BTreeSet::new();
     for r in rows {
         assert!(
@@ -706,19 +720,41 @@ pub fn two(x: Second,cx: &mut Context<'_>) -> Poll<bool> {
             .candidates[0]
             .edge;
         selected.insert(target["callee"].as_str().unwrap());
-        let proof = r.theorem.as_ref().unwrap();
-        assert!(report
-            .verdicts
-            .iter()
-            .any(|v| v.theorem_names.contains(proof)
-                && v.conjunct_receipts.iter().any(|p| p
-                    .dual_kernel
-                    .shown_theorems
-                    .contains(proof)
-                    && p.dual_kernel.terminal_passed
-                    && p.dual_kernel.axioms_none_count == 1
-                    && !p.allow_axioms_used
-                    && !p.allow_holes_used)));
+        if target["callee"] == target["trait_item"] {
+            assert!(r.box_cleanup.is_empty());
+        } else {
+            // The concrete owner contains a trait object. The box method
+            // must be invoked after return or unwind. The vtable target
+            // itself remains unknown.
+            assert!(r.unknown_drop);
+            let [cleanup] = r.box_cleanup.as_slice() else {
+                panic!("missing or duplicate box cleanup: {:?}", r.box_cleanup);
+            };
+            let proof = cleanup
+                .theorem
+                .as_ref()
+                .unwrap_or_else(|| panic!("{cleanup:?}"));
+            assert!(proof.starts_with("obligations.box_cleanup_"));
+            let mut edges = r
+                .interactions
+                .iter()
+                .filter(|e| e["caller"] == cleanup.shim);
+            assert_eq!(
+                edges
+                    .clone()
+                    .filter(|e| e["kind"] == "unknown-drop")
+                    .count(),
+                1
+            );
+            assert!(edges.clone().any(|e| e["kind"] == "destructor"
+                && e["cleanup"] == false
+                && e["unwind"] == "resume"));
+            assert!(edges.any(|e| e["kind"] == "destructor"
+                && e["cleanup"] == true
+                && e["unwind"] == "abort"));
+            assert_proved(proof);
+        }
+        assert_proved(r.theorem.as_ref().unwrap());
     }
     assert_eq!(selected.len(), 2);
     assert_ne!(
@@ -745,6 +781,31 @@ pub fn two(x: Second,cx: &mut Context<'_>) -> Poll<bool> {
     let mut substituted = report.clone();
     substituted.rust_builds[0].poll_dispatch[0].inner = rows[1].inner.clone();
     replay(substituted, 2);
+    // Insert a second destructor between cleanup and resume, keeping
+    // the successor list and block count consistent with the new edge.
+    let mut duplicate = report.clone();
+    let trace = duplicate.rust_builds[0]
+        .poll_dispatch
+        .iter_mut()
+        .flat_map(|r| &mut r.box_cleanup)
+        .next()
+        .unwrap()
+        .trace
+        .as_mut()
+        .unwrap();
+    let blocks = trace["blocks"].as_array_mut().unwrap();
+    let next = blocks.len();
+    let cleanup = blocks
+        .iter_mut()
+        .find(|b| b["kind"] == "call" && b["cleanup"] == true)
+        .unwrap();
+    let mut call = cleanup.clone();
+    call["block"] = Value::from(next);
+    cleanup["normal"] = Value::from(next);
+    cleanup["successors"][0] = Value::from(next);
+    blocks.push(call);
+    trace["block_count"] = Value::from(next + 1);
+    replay(duplicate, 2);
     // An instantiation whose fields require no destruction cannot inherit
     // a drop shim from the other instantiation of the same function.
     fs::write(
@@ -814,7 +875,7 @@ pub fn two(x: Second,cx: &mut Context<'_>) -> Poll<bool> {
 fn main() {
     let mut cx=Context::from_waker(std::task::Waker::noop());
     let _ = one(First(0), &mut cx);
-    let _ = two(Second(0), &mut cx);
+    let _ = two(Second(0, Box::new(First(1))), &mut cx);
 }
 "#,
     )
