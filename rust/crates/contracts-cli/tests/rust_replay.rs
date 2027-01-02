@@ -117,6 +117,8 @@ target_kinds=["lib"]
 #[test]
 #[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
 fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_changes() {
+    use serde_json::json;
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     create_workspace(root);
@@ -165,35 +167,93 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
         .verdicts
         .iter()
         .any(|v| v.qualified_name == "envelope::standard"));
-    let run = |paths: &[&str], measure| {
+    let run = |paths: &[&str], options: &[&str]| {
         let mut args = vec!["scorecard", "--rust-target-dir", target];
         for path in paths {
             args.extend(["--verify", path]);
         }
-        if measure {
-            args.extend(["--rust-cache-report", "cache.json"]);
-        }
-        contracts(root, &args)
+        args.extend_from_slice(options);
+        invoke(root, &args)
     };
-    let card = run(&["dev.json", "release.json"], true).unwrap();
-    let cache: Value = serde_json::from_slice(&fs::read(root.join("cache.json")).unwrap()).unwrap();
-    for profile in ["instrumented", "shipping"] {
-        assert_eq!(
-            cache[profile]["receipt_sha256"],
-            cache[profile]["warm_receipt_sha256"]
+    let replay = |paths: &[&str], output: &str| {
+        let out = run(paths, &["--rust-cache-report", output]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(card["rust_profiles"][profile]["target_count"], 2);
-    }
+        let card: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let cache: Value = serde_json::from_slice(&fs::read(root.join(output)).unwrap()).unwrap();
+        for receipt in [&dev, &release] {
+            let [build] = receipt.rust_builds.as_slice() else {
+                panic!("expected a single library");
+            };
+            let profile = build.profile.as_str();
+            let live = &card["rust_profiles"][profile];
+            assert_eq!(live["receipt_sha256"], receipt.receipt_sha256);
+            assert_eq!(live["receipt_sha256"], cache[profile]["receipt_sha256"]);
+            assert_eq!(live["builds"][&build.compiler_sha256]["target_count"], 2);
+            assert_eq!(
+                cache[profile]["receipt_sha256"],
+                cache[profile]["warm_receipt_sha256"]
+            );
+            assert_eq!(live["target_count"], 2);
+        }
+        (card, cache)
+    };
+    let mut mutations = serde_json::Map::new();
+    let mut reject = |case: &str, paths: &[&str], options: &[&str]| {
+        let out = run(paths, options);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{case}: {stderr}");
+        assert!(out.stdout.is_empty(), "{case}");
+        let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diagnostic["exit_code"], 2);
+        let [reason] = diagnostic["reasons"].as_array().unwrap().as_slice() else {
+            panic!("{case}: {stderr}");
+        };
+        // Inventory differences are JSON embedded in the CLI's reason string.
+        let message = reason.as_str().unwrap();
+        let detail = message
+            .strip_prefix("contracts scorecard: Rust replay failed: ")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| reason.clone());
+        mutations.insert(
+            case.into(),
+            json!({"exit_code": diagnostic["exit_code"], "error": detail}),
+        );
+        detail
+    };
+    let (card, cache) = replay(&["dev.json", "release.json"], "cache.json");
     // Reject an aggregate-only baseline before attempting either replay,
     // even if the supplied inventory is missing a profile as well.
     let mut aggregate_only = card.clone();
-    aggregate_only.as_object_mut().unwrap().remove("rust_profiles");
-    fs::write(root.join("old.json"), serde_json::to_vec(&aggregate_only).unwrap()).unwrap();
-    let error = contracts(root, &[
-        "scorecard", "--verify", "dev.json", "--baseline", "old.json",
-        "--rust-target-dir", target, "--rust-cache-report", "unused.json",
-    ]).unwrap_err();
-    assert!(error.contains("missing Rust baseline profiles"), "{error}");
+    aggregate_only
+        .as_object_mut()
+        .unwrap()
+        .remove("rust_profiles");
+    fs::write(
+        root.join("old.json"),
+        serde_json::to_vec(&aggregate_only).unwrap(),
+    )
+    .unwrap();
+    let error = reject(
+        "aggregate_only_baseline",
+        &["dev.json"],
+        &[
+            "--baseline",
+            "old.json",
+            "--rust-cache-report",
+            "unused.json",
+        ],
+    );
+    assert!(
+        error
+            .as_str()
+            .unwrap()
+            .contains("missing Rust baseline profiles"),
+        "{error}"
+    );
     assert!(!root.join("unused.json").exists());
     // Even authentic, freshly generated check reports cannot replace the
     // instance inventories required by a compiled baseline.
@@ -256,6 +316,7 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
         r.receipt_sha256 = r.compute_sha256().unwrap();
         r.verify_integrity().unwrap();
         fs::write(root.join("changed.json"), serde_json::to_vec(&r).unwrap()).unwrap();
+        r.receipt_sha256
     };
     let mut reordered = dev.clone();
     reordered.verdicts.reverse();
@@ -265,19 +326,38 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
     build.delegations.reverse();
     build.structured.reverse();
     build.instance_ids.as_mut().unwrap().reverse();
-    write(reordered);
-    let second = run(&["release.json", "changed.json"], true).unwrap();
+    let reordered_sha = write(reordered);
+    assert_ne!(reordered_sha, dev.receipt_sha256);
+    let (second, reordered_cache) =
+        replay(&["release.json", "changed.json"], "reordered-cache.json");
     assert_eq!(card["rust_profiles"], second["rust_profiles"]);
-    let missing = run(&["dev.json"], false).unwrap_err();
-    assert!(
-        missing.contains("shipping") && missing.contains("missing"),
-        "{missing}"
-    );
-    let reject = |r, reason: &str| {
+    let missing = reject("missing_profile", &["dev.json"], &[]);
+    assert_eq!(missing["missing"], json!(["shipping"]));
+    assert_eq!(missing["unexpected"], json!([]));
+
+    let all = ["dev.json", "release.json", "changed.json"];
+    write(dev.clone());
+    let duplicate = reject("duplicate_profile", &all, &[]);
+    assert!(duplicate
+        .as_str()
+        .unwrap()
+        .contains("duplicate Rust profile instrumented"));
+    let mut extra = dev.clone();
+    extra.profile = extra.profile.replacen("instrumented", "undeclared", 1);
+    extra.rust_builds[0].profile = "undeclared".into();
+    write(extra);
+    let unexpected = reject("undeclared_profile", &all, &[]);
+    assert_eq!(unexpected["missing"], json!([]));
+    assert_eq!(unexpected["unexpected"], json!(["undeclared"]));
+
+    let mut reject_edit = |case: &str, r| {
         write(r);
-        let error = run(&["changed.json", "release.json"], false).unwrap_err();
-        assert!(error.contains(reason), "{error}");
+        reject(case, &["changed.json", "release.json"], &[])
     };
+    fn differences(error: &Value) -> &[Value] {
+        assert_eq!(error["obligation"], "Rust target inventory", "{error}");
+        error["differences"].as_array().unwrap()
+    }
     let mut changed = dev.clone();
     let b = &mut changed.rust_builds[0];
     let removed = b.target_ids.pop().unwrap();
@@ -292,29 +372,111 @@ fn compiled_profiles_reconcile_independently_of_order_and_reject_resealed_change
         changed.rust_builds,
     )
     .unwrap();
-    reject(reduced, &removed);
+    let missing = reject_edit("missing_definition", reduced);
+    assert!(differences(&missing)
+        .iter()
+        .any(|d| d["target"] == removed && d["reason"] == "missing definition"));
     let mut changed = dev.clone();
     let b = &mut changed.rust_builds[0];
     b.target_ids[0] = b.target_ids[1].clone();
-    reject(changed, "duplicate target");
+    let repeated = b.target_ids[0].clone();
+    let duplicate = reject_edit("duplicate_target", changed);
+    assert!(duplicate
+        .as_str()
+        .unwrap()
+        .contains(&format!("duplicate target {repeated}")));
     let mut changed = dev.clone();
     changed.rust_builds[0].compiler_sha256 = release.rust_builds[0].compiler_sha256.clone();
-    reject(changed, "MIR evidence");
+    let substituted = reject_edit("substituted_mir", changed);
+    assert!(differences(&substituted).iter().any(|d| {
+        d["obligation"] == "compiler inputs, dependency or MIR evidence"
+            && d["submitted"] == release.rust_builds[0].compiler_sha256
+            && d["live"] == dev.rust_builds[0].compiler_sha256
+    }));
     let mut changed = dev.clone();
-    changed.rust_builds[0].instance_ids.as_mut().unwrap().pop();
-    reject(changed, "codegen instances");
+    let instance = changed.rust_builds[0]
+        .instance_ids
+        .as_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let missing = reject_edit("missing_instance", changed);
+    assert!(differences(&missing).iter().any(|d| {
+        d["obligation"] == "rustc codegen instances" && d["missing"] == json!([instance])
+    }));
     let mut changed = dev.clone();
     changed.rust_builds.push(changed.rust_builds[0].clone());
-    reject(changed, "duplicate Cargo build");
+    let duplicate = reject_edit("duplicate_build", changed);
+    assert!(duplicate
+        .as_str()
+        .unwrap()
+        .contains("duplicate Cargo build"));
 
     let source = root.join("src/lib.rs");
     let existing = fs::read_to_string(&source).unwrap();
     fs::write(source,format!("{existing}\n#[contract(ensures(result == flag))]\npub fn added(flag: bool) -> bool {{ flag }}\n")).unwrap();
-    let error = run(&["dev.json", "release.json"], false).unwrap_err();
-    assert!(
-        error.contains("missing definition") && error.contains("envelope::added"),
-        "{error}"
-    );
+    let stale = reject("stale_source", &["dev.json", "release.json"], &[]);
+    let changes = differences(&stale);
+    let added = changes
+        .iter()
+        .find(|d| d["name"] == "envelope::added")
+        .unwrap();
+    assert!(changes
+        .iter()
+        .any(|d| { d["reason"] == "missing definition" && d["target"] == added["target"] }));
+
+    if let Some(dir) = std::env::var_os("CONTRACTS_RUST_INVENTORY_EVIDENCE") {
+        let mut profiles = serde_json::Map::new();
+        for receipt in [&dev, &release] {
+            let b = &receipt.rust_builds[0];
+            let name = b.profile.as_str();
+            let live = &card["rust_profiles"][name];
+            let reordered = &second["rust_profiles"][name];
+            let verdicts: Vec<_> = receipt
+                .verdicts
+                .iter()
+                .map(|v| {
+                    json!({
+                        "target_id": v.target_id, "qualified_name": v.qualified_name,
+                        "proof_status": v.proof_status,
+                    })
+                })
+                .collect();
+            profiles.insert(
+                name.into(),
+                json!({
+                    "package": b.package, "crate_name": b.crate_name, "target": b.target,
+                    "cargo_profile": b.cargo_profile, "target_triple": b.target_triple,
+                    "features": b.features, "no_default_features": b.no_default_features,
+                    "compiler_sha256": b.compiler_sha256, "target_ids": b.target_ids,
+                    "instance_ids": b.instance_ids, "verdicts": verdicts,
+                    "receipt_sha256": receipt.receipt_sha256, "target_count": receipt.target_count,
+                    "clean_receipt_sha256": cache[name]["receipt_sha256"],
+                    "warm_receipt_sha256": cache[name]["warm_receipt_sha256"],
+                    "targets_sha256": live["targets_sha256"],
+                    "reordered_receipt_sha256": reordered["receipt_sha256"],
+                    "reordered_warm_receipt_sha256": reordered_cache[name]["warm_receipt_sha256"],
+                    "reordered_targets_sha256": reordered["targets_sha256"],
+                }),
+            );
+        }
+        let evidence = json!({
+            "schema_version": 1,
+            "profiles": profiles,
+            "reordered": {
+                "input_profiles": [release.rust_builds[0].profile, dev.rust_builds[0].profile],
+                "instrumented_input_sha256": reordered_sha,
+                "equivalent": card["rust_profiles"] == second["rust_profiles"],
+            },
+            "mutations": mutations,
+            "check_only_regressions": downgraded["comparison"]["regressions"],
+        });
+        fs::write(
+            Path::new(&dir).join("inventory.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[test]

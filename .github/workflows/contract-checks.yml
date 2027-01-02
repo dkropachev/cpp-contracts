@@ -260,9 +260,12 @@ jobs:
                     -p contracts-gate
                   ;;
                 rust-replay)
+                  mkdir -p /workspace/build/ci/proof/rust-inventory
+                  CONTRACTS_RUST_INVENTORY_EVIDENCE=/workspace/build/ci/proof/rust-inventory \
                   CPP_CONTRACTS_DRIVER_BIN=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
                     cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
                       --test rust_replay --test rust_call_closure --test rust_specializations --test rust_feature_partition --test rust_memory -- --ignored
+                  test -s /workspace/build/ci/proof/rust-inventory/inventory.json
                   ;;
                 rust-protocols)
                   RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
