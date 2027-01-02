@@ -16,6 +16,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Request<'a> {
+    pub config: Option<&'a contracts_schema::ContractsConfig>,
     pub root: &'a Path,
     pub manifest_path: &'a Path,
     pub package: &'a str,
@@ -124,6 +125,7 @@ fn normalize(args: &mut [String], target: &Path) {
 
 impl Request<'_> {
     fn capture(&self, profile: &str, driver: &PinnedDriver) -> Result<Build, String> {
+        let selection = super::RustArtifactProfile::resolve(self.config, profile, self.features)?;
         let tc = verify_toolchain(PINNED_NIGHTLY).map_err(|e| e.to_string())?;
         let env = verify_driver_toolchain_match(driver, &tc).map_err(|e| e.to_string())?;
         let manifest_path = self.root.join(self.manifest_path);
@@ -135,7 +137,10 @@ impl Request<'_> {
             &manifest_path,
             self.package,
             profile,
-            self.features,
+            selection.cargo,
+            &selection.features,
+            &selection.cfgs,
+            &selection.rustflags,
             self.no_default_features,
             &driver.sha256,
         ))?;
@@ -148,15 +153,15 @@ impl Request<'_> {
         let config = DriverConfig {
             manifest_path: manifest_path.clone(),
             packages: vec![self.package.to_owned()],
-            profile: profile.into(),
-            features: self.features.to_vec(),
+            profile: selection.cargo.into(),
+            features: selection.features,
             no_default_features: self.no_default_features,
             toolchain: Some(PINNED_NIGHTLY.into()),
             target_dir: target.clone(),
             mode: DriverMode::Build,
             target_kind: RustTargetKind::Lib,
-            extra_cfgs: vec![],
-            rustflags: vec![],
+            extra_cfgs: selection.cfgs,
+            rustflags: selection.rustflags,
         };
         let mut plan = build_driver_plan(
             &config,
@@ -168,8 +173,9 @@ impl Request<'_> {
         plan.env.extend(env);
         plan.env
             .insert("CPP_CONTRACTS_RUST_CHECK_MIR".into(), "1".into());
-        let report = execute_driver_plan(&plan, profile).map_err(|e| e.to_string())?;
+        let report = execute_driver_plan(&plan, selection.cargo).map_err(|e| e.to_string())?;
         let mut raw = report.extraction;
+        super::check_artifact_target(profile, selection.target, &raw.target_triple)?;
         let mut inventory: Inventory = serde_json::from_value(raw.mir_inventory)
             .map_err(|e| format!("missing or invalid codegen inventory: {e}"))?;
         let settings = &inventory.settings;
@@ -251,6 +257,8 @@ impl Request<'_> {
                 "cargo": plan.args, "rustc": tc.raw_version, "rustc_args": raw.rustc_args,
                 "target": raw.target_triple, "cfg": raw.cfg, "features": raw.features,
                 "crate": raw.crate_name, "driver_sha256": driver.sha256, "profile": profile,
+                "cargo_profile": config.profile, "requested_features": config.features,
+                "cfgs": config.extra_cfgs, "rustflags": config.rustflags,
                 "manifest_sha256": sha256_file(&manifest_path).map_err(|e| e.to_string())?,
                 "artifact_sha256": files,
             }),
@@ -265,12 +273,7 @@ impl Request<'_> {
         let driver = PinnedDriver::locate_and_pin(&path, None).map_err(|e| e.to_string())?;
         let mut profiles = BTreeMap::new();
         let mut replay = BTreeMap::new();
-        for label in self.profiles {
-            let profile = match label.as_str() {
-                "rust-dev" | "dev" => "dev",
-                "rust-release" | "release" => "release",
-                _ => return Err(format!("unsupported Cargo profile {label}")),
-            };
+        for profile in self.profiles {
             if profiles.contains_key(profile) {
                 return Err(format!("duplicate profile {profile}"));
             }

@@ -6,6 +6,7 @@
 //!   - `contracts exec verify`
 //!   - `contracts exec matrix`
 
+mod lowering;
 mod mir;
 
 use contracts_antt::AnTTRunner;
@@ -1454,8 +1455,18 @@ pub fn run<W1: Write, W2: Write>(
                     }
                 }
             };
+            let config = match crate::try_load_optional_config(cli, &root) {
+                Ok(config) => config.filter(|cfg| {
+                    cfg.project.language == contracts_schema::ProjectLanguage::Rust
+                }),
+                Err(msg) => {
+                    let _ = writeln!(err, "contracts exec rust: {msg}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
             if *check_mir {
                 let request = mir::Request {
+                    config: config.as_ref(),
                     root: &root,
                     manifest_path,
                     package,
@@ -1481,6 +1492,7 @@ pub fn run<W1: Write, W2: Write>(
                 });
             }
             match run_rust_m2_pipeline(
+                config.as_ref(),
                 &root,
                 manifest_path,
                 package,
@@ -1624,9 +1636,19 @@ pub fn run<W1: Write, W2: Write>(
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RustM2ProfileEvidence {
     profile: String,
     cargo_profile: String,
+    cfgs: Vec<String>,
+    rustflags: Vec<String>,
+    features: Vec<String>,
+    target_triple: String,
+    compiler_sha256: String,
+    extraction_sha256: String,
+    package: String,
+    no_default_features: bool,
+    source_to_optimized: Vec<lowering::Claim>,
     total_mir_functions: usize,
     eligible_acyclic_leaves: usize,
     #[serde(default)]
@@ -1636,6 +1658,7 @@ struct RustM2ProfileEvidence {
     #[serde(default)]
     eligible_coroutine_frames: usize,
     llvm_ir_files: usize,
+    llvm_partitions: std::collections::BTreeMap<String, String>,
     llvm_defined_functions: usize,
     rlib_path: Option<String>,
     rlib_sha256: Option<String>,
@@ -1660,6 +1683,7 @@ impl RustM2ProfileEvidence {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RustM2ExecutableReceipt {
     schema_version: u32,
     kind: String,
@@ -1688,6 +1712,139 @@ pub(crate) fn validate_rust_accounting(value: &serde_json::Value) -> Result<(), 
     validate_rust_m2_receipt(&receipt)
 }
 
+/// The checkout determines the packages and profiles to rebuild. A valid
+/// certificate with no semantic claims must still match the live extraction.
+pub(crate) fn check_rust_matrix(
+    root: &Path,
+    cfg: &contracts_schema::ContractsConfig,
+    matrix: Option<&serde_json::Value>,
+) -> Result<Vec<String>, String> {
+    let inputs = match matrix {
+        None => &[][..],
+        Some(m) if m["kind"] == "rust-m2-artifact-accounting-receipt" => std::slice::from_ref(m),
+        Some(m) if m["kind"] == "rust-m2-matrix-bundle" => m["receipts"]
+            .as_array()
+            .filter(|r| !r.is_empty())
+            .ok_or("missing Rust artifact receipts")?
+            .as_slice(),
+        Some(_) => return Err("expected Rust artifact accounting from exec rust".into()),
+    };
+    let mut receipts = std::collections::BTreeMap::new();
+    for value in inputs {
+        let package = value["package"]
+            .as_str()
+            .ok_or("missing Rust artifact package")?;
+        if receipts.insert(package, value).is_some() {
+            return Err(format!("duplicate Rust artifact package {package}"));
+        }
+    }
+    if !cfg
+        .rust_artifacts
+        .keys()
+        .map(String::as_str)
+        .eq(receipts.keys().copied())
+    {
+        return Err(format!(
+            "expected --matrix packages {:?} from rust_artifacts, received {:?}",
+            cfg.rust_artifacts.keys(),
+            receipts.keys()
+        ));
+    }
+    let profiles = cfg.profiles.keys().cloned().collect::<Vec<_>>();
+    let mut failures = Vec::new();
+    for (package, policy) in &cfg.rust_artifacts {
+        let mut receipt: RustM2ExecutableReceipt =
+            serde::Deserialize::deserialize(receipts[package.as_str()])
+                .map_err(|e| format!("invalid Rust artifact {package}: {e}"))?;
+        validate_rust_m2_receipt(&receipt).map_err(|e| format!("Rust artifact {package}: {e}"))?;
+        receipt.profiles.sort_by(|a, b| a.profile.cmp(&b.profile));
+        if !receipt.profiles.iter().map(|p| &p.profile).eq(&profiles)
+            || !receipt.features.is_empty()
+            || receipt.no_default_features
+            || receipt.antt_receipt.is_none()
+        {
+            return Err(format!(
+                "Rust artifact {package} requires certified default builds for profiles {profiles:?}"
+            ));
+        }
+        for p in &receipt.profiles {
+            if p.total_mir_functions == 0
+                || p.llvm_ir_files == 0
+                || p.rlib_object_members == 0
+                || !p
+                    .rlib_sha256
+                    .as_deref()
+                    .is_some_and(contracts_schema::is_valid_sha256_hex)
+            {
+                return Err(format!(
+                    "missing compiled Rust artifacts for {package} {}",
+                    p.profile
+                ));
+            }
+            if let Some(min) = policy.min_object_proofs.get(&p.profile) {
+                let proved = p
+                    .source_to_optimized
+                    .iter()
+                    .filter(|c| c.has_machine_proof())
+                    .count();
+                if proved < *min {
+                    failures.push(format!(
+                        "{package} {} has {proved} object proofs, requires {min}",
+                        p.profile
+                    ));
+                }
+            }
+        }
+        replay_rust_artifact(root, cfg, &profiles, receipt)?;
+    }
+    Ok(failures)
+}
+
+fn replay_rust_artifact(
+    root: &Path,
+    cfg: &contracts_schema::ContractsConfig,
+    profiles: &[String],
+    receipt: RustM2ExecutableReceipt,
+) -> Result<(), String> {
+    let tc = resolve_toolchain(None, None, None)?;
+    let fresh = run_rust_m2_pipeline(
+        Some(cfg),
+        root,
+        Path::new("Cargo.toml"),
+        &receipt.package,
+        profiles,
+        &[],
+        false,
+        None,
+        Some(&tc),
+    )?;
+    validate_rust_m2_receipt(&fresh)?;
+    if receipt.abi_fingerprint != fresh.abi_fingerprint
+        || receipt.boundary_assessment_sha256 != fresh.boundary_assessment_sha256
+        || receipt.codegen_antt_library_count != fresh.codegen_antt_library_count
+        || receipt.profiles.len() != fresh.profiles.len()
+    {
+        return Err("Rust artifact ABI or profile set changed".into());
+    }
+    for (submitted, live) in receipt.profiles.into_iter().zip(fresh.profiles) {
+        if contracts_schema::canonical_json_sha256(&submitted).map_err(|e| e.to_string())?
+            != contracts_schema::canonical_json_sha256(&live).map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "stale Rust lowering for {} in {}",
+                receipt.package, live.profile
+            ));
+        }
+    }
+    if receipt.antt_receipt != fresh.antt_receipt {
+        return Err(format!(
+            "AnTT evidence for {} differs from fresh artifact replay",
+            receipt.package
+        ));
+    }
+    Ok(())
+}
+
 fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), String> {
     use contracts_schema::canonical_json_sha256;
 
@@ -1710,6 +1867,20 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     for p in &receipt.profiles {
         if p.profile.is_empty() || !seen.insert(&p.profile) {
             return Err("invalid or duplicate Rust artifact profile".into());
+        }
+        if p.package != receipt.package
+            || p.no_default_features != receipt.no_default_features
+            || !receipt.features.iter().all(|f| p.features.contains(f))
+            || !contracts_schema::is_valid_sha256_hex(&p.compiler_sha256)
+            || !contracts_schema::is_valid_sha256_hex(&p.extraction_sha256)
+            || p.llvm_partitions.is_empty()
+            || p.llvm_partitions.len() != p.llvm_ir_files
+            || p.llvm_partitions.values().any(|d| !contracts_schema::is_valid_sha256_hex(d))
+            || p.target_triple != "x86_64-unknown-linux-gnu"
+            || p.source_to_optimized.len() > p.total_mir_functions
+            || (!p.source_to_optimized.is_empty() && receipt.antt_receipt.is_none())
+        {
+            return Err("invalid Rust compiler or lowering evidence".into());
         }
         let eligible_total = p.total_eligible();
         if eligible_total > p.total_mir_functions
@@ -1745,10 +1916,18 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
                 p.profile, p.x86_decoded_functions
             ));
         }
-        sum_rlib += p.rlib_object_members;
-        sum_llvm += p.llvm_ir_files;
-        sum_x86 += p.x86_decoded_functions;
-        sum_lsda += p.lsda_tables_observed;
+        sum_rlib = sum_rlib
+            .checked_add(p.rlib_object_members)
+            .ok_or("archive member count overflow")?;
+        sum_llvm = sum_llvm
+            .checked_add(p.llvm_ir_files)
+            .ok_or("LLVM file count overflow")?;
+        sum_x86 = sum_x86
+            .checked_add(p.x86_decoded_functions)
+            .ok_or("decoded function count overflow")?;
+        sum_lsda = sum_lsda
+            .checked_add(p.lsda_tables_observed)
+            .ok_or("LSDA count overflow")?;
         sum_candidates = sum_candidates
             .checked_add(p.candidate_ceiling)
             .ok_or("candidate count overflow")?;
@@ -1767,10 +1946,11 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     }
     if let Some(ref ar) = receipt.antt_receipt {
         ar.verify_integrity().map_err(|e| format!("AnTT receipt integrity failed: {e}"))?;
-        let source = rust_accounting_source(&receipt.profiles);
+        let (source, theorems) = rust_accounting_project(&receipt.profiles)?;
         let digest = contracts_schema::sha256_bytes(source.as_bytes());
         if ar.project_name != "rust_m2_cert"
-            || ar.dual_kernel.shown_theorems != [RUST_ACCOUNTING_THEOREM]
+            || !ar.dual_kernel.terminal_passed
+            || ar.dual_kernel.shown_theorems != theorems
             || ar.input_digests.get("src/Lib.antt") != Some(&digest)
         {
             return Err("AnTT certificate does not match the Rust artifact counts".into());
@@ -1796,7 +1976,9 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
 
 const RUST_ACCOUNTING_THEOREM: &str = "rust_m2_cert.rust_m2_executable_accounting_ok";
 
-fn rust_accounting_source(profiles: &[RustM2ProfileEvidence]) -> String {
+fn rust_accounting_project(
+    profiles: &[RustM2ProfileEvidence],
+) -> Result<(String, Vec<String>), String> {
     let mut conjuncts = Vec::new();
     let profile_count = profiles.len();
     conjuncts.push(format!("(leb 1 {profile_count})"));
@@ -1827,17 +2009,20 @@ fn rust_accounting_source(profiles: &[RustM2ProfileEvidence]) -> String {
         }
     }
     let expr = conjuncts.join(" && ");
-    format!(
+    let mut source = format!(
         concat!(
             "from Prim.Native.Nat use ℕ, ◌+◌\n",
             "from native.Bool use eqb, leb\n",
-            "from std.Bool use Bool, true, ◌&&◌\n",
+            "from std.Bool use Bool, true, not, beq, ◌&&◌, ◌||◌\n",
             "from std.Path use refl, ◌≡◌\n\n",
             "pub rust_m2_executable_accounting_ok : ({expr}) ≡ true\n",
             "rust_m2_executable_accounting_ok = refl\n",
         ),
         expr = expr
-    )
+    );
+    let mut theorems = vec![RUST_ACCOUNTING_THEOREM.to_owned()];
+    theorems.extend(lowering::append(&mut source, profiles)?);
+    Ok((source, theorems))
 }
 
 fn replay_rust_m2_antt_certificate(
@@ -1845,8 +2030,11 @@ fn replay_rust_m2_antt_certificate(
     profiles: &[RustM2ProfileEvidence],
 ) -> Result<contracts_antt::AnTTReceipt, String> {
     let mut project = contracts_antt::AnTTProjectInput::new("rust_m2_cert");
-    project.add_file("src/Lib.antt", rust_accounting_source(profiles));
-    project.show_theorem(RUST_ACCOUNTING_THEOREM);
+    let (source, theorems) = rust_accounting_project(profiles)?;
+    project.add_file("src/Lib.antt", source);
+    for name in theorems {
+        project.show_theorem(name);
+    }
 
     let runner = contracts_antt::AnTTRunner::new(toolchain.clone());
     let receipt = runner
@@ -1861,31 +2049,27 @@ fn replay_rust_m2_antt_certificate(
     Ok(receipt)
 }
 
-fn collect_rust_artifacts(
-    dir: &Path,
-    crate_ident: &str,
-    rlib_prefix: &str,
-    ll_files: &mut Vec<PathBuf>,
-    rlib_files: &mut Vec<PathBuf>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rust_artifacts(&path, crate_ident, rlib_prefix, ll_files, rlib_files);
-            continue;
+fn primary_outputs(target: &Path, outputs: &[String]) -> Result<(Vec<PathBuf>, PathBuf), String> {
+    let mut llvm = std::collections::BTreeSet::new();
+    let mut archive = None;
+    for output in outputs {
+        let path = PathBuf::from(output);
+        let relative = path.strip_prefix(target)
+            .map_err(|_| "rustc output outside private build directory")?;
+        if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return Err("invalid primary rustc output path".into());
         }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
+        reject_symlink_ancestors(&path, None).map_err(|e| e.to_string())?;
         match path.extension().and_then(|s| s.to_str()) {
-            Some("ll") if name.contains(crate_ident) => ll_files.push(path),
-            Some("rlib") if name.starts_with(rlib_prefix) => rlib_files.push(path),
-            _ => {}
+            Some("ll") if llvm.insert(path.clone()) => {}
+            Some("rlib") if archive.is_none() => archive = Some(path),
+            _ => return Err(format!("unexpected or duplicate primary rustc output {output}")),
         }
     }
+    if llvm.is_empty() {
+        return Err("missing primary LLVM outputs".into());
+    }
+    Ok((llvm.into_iter().collect(), archive.ok_or("missing primary rlib")?))
 }
 
 #[derive(Default)]
@@ -1951,8 +2135,55 @@ fn inspect_rust_archive(path: &Path) -> RustArchiveInspection {
     result
 }
 
+// Both preservation checks must compile the same declared Cargo selection.
+struct RustArtifactProfile<'a> {
+    cargo: &'a str,
+    features: Vec<String>,
+    cfgs: Vec<String>,
+    rustflags: Vec<String>,
+    target: Option<&'a str>,
+}
+
+impl<'a> RustArtifactProfile<'a> {
+    fn resolve(
+        config: Option<&'a contracts_schema::ContractsConfig>,
+        label: &'a str,
+        features: &[String],
+    ) -> Result<Self, String> {
+        let profile = config.and_then(|c| c.profiles.get(label));
+        if profile.is_none() && config.is_some_and(|c| !c.profiles.is_empty()) {
+            return Err(format!("undeclared Rust profile {label}"));
+        }
+        let cargo_profile = profile
+            .and_then(|p| p.cargo_profile.as_deref().or(p.mode.as_deref()))
+            .unwrap_or_else(|| label.strip_prefix("rust-").unwrap_or(label));
+        if !matches!(cargo_profile, "dev" | "release") {
+            return Err(format!("unsupported Rust artifact profile {cargo_profile}"));
+        }
+        let mut selected = profile.map(|p| p.features.clone()).unwrap_or_default();
+        selected.extend_from_slice(features);
+        selected.sort();
+        selected.dedup();
+        Ok(Self {
+            cargo: cargo_profile,
+            features: selected,
+            cfgs: profile.map(|p| p.cfgs.clone()).unwrap_or_default(),
+            rustflags: profile.map(|p| p.rustflags.clone()).unwrap_or_default(),
+            target: profile.and_then(|p| p.target_triple.as_deref()),
+        })
+    }
+}
+
+fn check_artifact_target(label: &str, target: Option<&str>, actual: &str) -> Result<(), String> {
+    if target.is_some_and(|t| t != actual) {
+        return Err(format!("Rust artifact target differs from {label}"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rust_m2_pipeline(
+    config: Option<&contracts_schema::ContractsConfig>,
     root: &Path,
     manifest_raw: &Path,
     package: &str,
@@ -2001,13 +2232,15 @@ fn run_rust_m2_pipeline(
     let codegen_antt_digests = packaged_codegen_antt_digests()
         .map_err(|e| format!("failed to load packaged M2 codegen AnTT digests: {e}"))?;
 
-    let crate_ident = contracts_frontend_rust::driver::library_crate_name(
-        &manifest_path,
-        package,
-        Some(PINNED_NIGHTLY),
-    )
-    .map_err(|e| format!("M2 library target selection failed: {e}"))?;
-    let work_dir = tempfile::tempdir().map_err(|e| format!("tempdir error: {e}"))?;
+    // OUT_DIR can affect both metadata and emitted object bytes. Reserve the
+    // same private path on each clean replay, without reusing existing files.
+    let request = canonical_json_sha256(&(&manifest_path, package, features, no_default_features))
+        .map_err(|e| e.to_string())?;
+    let work_dir = tempfile::Builder::new()
+        .prefix(&format!("contracts-m2-{request}"))
+        .rand_bytes(0)
+        .tempdir()
+        .map_err(|e| format!("cannot reserve a fresh Cargo build directory: {e}"))?;
     let mut prof_evidence = Vec::new();
     let mut total_rlib_members = 0usize;
     let mut total_llvm_ir_files = 0usize;
@@ -2017,25 +2250,24 @@ fn run_rust_m2_pipeline(
     let mut total_unproved_341 = 0usize;
 
     for prof_label in profiles {
-        let cargo_profile = match prof_label.as_str() {
-            "rust-release" | "release" => "release",
-            _ => "dev",
-        };
-        let target_dir = work_dir.path().join(format!("m2-{prof_label}"));
-        let out_file = work_dir.path().join(format!("m2-{prof_label}.json"));
+        let selection = RustArtifactProfile::resolve(config, prof_label, features)?;
+        let cargo_profile = selection.cargo;
+        let profile_key = sha256_bytes(prof_label.as_bytes());
+        let target_dir = work_dir.path().join(format!("m2-{profile_key}"));
+        let out_file = work_dir.path().join(format!("m2-{profile_key}.json"));
         let nonce = generate_random_nonce().map_err(|e| e.to_string())?;
         let dcfg = DriverConfig {
             manifest_path: manifest_path.clone(),
             packages: vec![package.to_string()],
             profile: cargo_profile.to_string(),
-            features: features.to_vec(),
+            features: selection.features,
             no_default_features,
             toolchain: Some(PINNED_NIGHTLY.to_string()),
             target_dir: target_dir.clone(),
             mode: DriverMode::Build,
             target_kind: contracts_frontend_rust::RustTargetKind::Lib,
-            extra_cfgs: Vec::new(),
-            rustflags: Vec::new(),
+            extra_cfgs: selection.cfgs,
+            rustflags: selection.rustflags,
         };
         let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
             .map_err(|e| format!("M2 driver plan error ({prof_label}): {e}"))?;
@@ -2047,10 +2279,27 @@ fn run_rust_m2_pipeline(
         plan.env
             .insert("CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(), "1".to_string());
 
-        let extraction = execute_driver_plan(&plan, cargo_profile)
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let mut extraction = execute_driver_plan(&plan, cargo_profile)
             .map_err(|e| format!("M2 extraction failed ({prof_label}): {e}"))?;
 
-        let total_mir_functions = extraction.extraction.functions.len();
+        lowering::relativize_outputs(&mut extraction.extraction, &target_dir)?;
+        let raw = &extraction.extraction;
+        check_artifact_target(prof_label, selection.target, &raw.target_triple)?;
+        let extraction_sha256 = canonical_json_sha256(&raw.functions).map_err(|e| e.to_string())?;
+        let compiler_sha256 = lowering::compiler_digest(raw, &pinned.sha256)?;
+        let mut source_to_optimized: Vec<_> = if antt_toolchain.is_some() {
+            raw.functions
+                .iter()
+                .filter_map(lowering::Claim::capture)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total_mir_functions = raw.functions.len();
         let is_safe_mir_fn = |f: &contracts_frontend_rust::RawRustFunction| -> bool {
             !f.is_unsafe
                 && !f
@@ -2154,32 +2403,27 @@ fn run_rust_m2_pipeline(
             })
             .count();
 
-        // Stage 2: Observe emitted `.ll` LLVM IR partitions
-        let mut ll_files = Vec::new();
-        let mut rlib_files = Vec::new();
-        collect_rust_artifacts(
-            &target_dir,
-            &crate_ident,
-            &format!("lib{crate_ident}"),
-            &mut ll_files,
-            &mut rlib_files,
-        );
-        ll_files.sort();
+        let (ll_files, archive) = primary_outputs(&target_dir, &raw.codegen_outputs)?;
+        let mut llvm_partitions = std::collections::BTreeMap::new();
         let mut llvm_defined_functions = 0usize;
         for ll in &ll_files {
-            if let Ok(text) = std::fs::read_to_string(ll) {
-                llvm_defined_functions += text
-                    .lines()
-                    .filter(|l| l.starts_with("define "))
-                    .count();
-            }
+            let text = contracts_schema::read_regular_to_string(ll).map_err(|e| e.to_string())?;
+            llvm_defined_functions += text.lines().filter(|l| l.starts_with("define ")).count();
+            let name = ll.strip_prefix(&target_dir).map_err(|e| e.to_string())?;
+            llvm_partitions.insert(name.display().to_string(), sha256_bytes(text.as_bytes()));
         }
-
-        // Stage 3 & 4: Inspect `.rlib` archive, ELF64 envelopes, x86-64 machine code,
-        // Rattle checksums, and LSDA unwind event tables
-        rlib_files.sort();
-        let rlib_path = rlib_files.first();
-        let rlib_path_str = rlib_path.map(|path| path.display().to_string());
+        lowering::observe(
+            &mut source_to_optimized,
+            &target_dir,
+            &ll_files,
+            &archive,
+            started,
+            prof_label,
+        )?;
+        let rlib_path_str = archive
+            .strip_prefix(&target_dir)
+            .map(|p| p.display().to_string())
+            .map_err(|e| e.to_string())?;
         let RustArchiveInspection {
             sha256: rlib_sha,
             object_members: rlib_object_members,
@@ -2188,9 +2432,10 @@ fn run_rust_m2_pipeline(
             x86_decoded_functions,
             lsda_tables_observed,
             checksums,
-        } = rlib_path
-            .map(|path| inspect_rust_archive(path))
-            .unwrap_or_default();
+        } = inspect_rust_archive(&archive);
+        if rlib_sha.is_none() || rlib_object_members == 0 {
+            return Err(format!("missing or invalid primary rlib for {package} {prof_label}"));
+        }
         let machine_checksum_sha256 = sha256_bytes(checksums.as_bytes());
         let events_captured = extraction.extraction.events.is_object();
 
@@ -2234,14 +2479,24 @@ fn run_rust_m2_pipeline(
         prof_evidence.push(RustM2ProfileEvidence {
             profile: prof_label.clone(),
             cargo_profile: cargo_profile.to_string(),
+            cfgs: dcfg.extra_cfgs,
+            rustflags: dcfg.rustflags,
+            features: dcfg.features,
+            target_triple: raw.target_triple.clone(),
+            compiler_sha256,
+            extraction_sha256,
+            package: package.to_owned(),
+            no_default_features,
+            source_to_optimized,
             total_mir_functions,
             eligible_acyclic_leaves,
             eligible_acyclic_unwind_leaves,
             eligible_bounded_loops,
             eligible_coroutine_frames,
             llvm_ir_files: ll_files.len(),
+            llvm_partitions,
             llvm_defined_functions,
-            rlib_path: rlib_path_str,
+            rlib_path: Some(rlib_path_str),
             rlib_sha256: rlib_sha,
             rlib_object_members,
             elf64_envelopes_verified,
@@ -2255,6 +2510,8 @@ fn run_rust_m2_pipeline(
         });
     }
 
+    // A permutation of the profile arguments must yield the same AnTT input.
+    prof_evidence.sort_by(|a, b| a.profile.cmp(&b.profile));
     let antt_receipt = match antt_toolchain {
         Some(tc) => Some(replay_rust_m2_antt_certificate(tc, &prof_evidence)?),
         None => None,
@@ -2291,7 +2548,7 @@ mod rust_m2_cli_tests {
     use contracts_schema::{canonical_json_sha256, sha256_bytes};
 
     #[test]
-    fn rust_artifact_walk_keeps_distinct_filters_and_malformed_digest() {
+    fn exact_rustc_outputs_reject_an_ambiguous_or_missing_archive() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("deps");
         std::fs::create_dir(&dir).unwrap();
@@ -2302,10 +2559,14 @@ mod rust_m2_cli_tests {
         for file in ["demo_pkg.rlib", "libother.rlib", "other.ll", "demo_pkg.LL"] {
             std::fs::write(dir.join(file), b"").unwrap();
         }
-        let (mut ll, mut rlibs) = (Vec::new(), Vec::new());
-        collect_rust_artifacts(tmp.path(), "demo_pkg", "libdemo_pkg", &mut ll, &mut rlibs);
+        let outputs = [llvm.display().to_string(), archive.display().to_string()];
+        let (ll, rlib) = primary_outputs(tmp.path(), &outputs).unwrap();
         assert_eq!(ll, [llvm]);
-        assert_eq!(rlibs, std::slice::from_ref(&archive));
+        assert_eq!(rlib, archive);
+        assert!(primary_outputs(tmp.path(), &outputs[..1]).is_err());
+        let mut extra = outputs.to_vec();
+        extra.push(dir.join("libother.rlib").display().to_string());
+        assert!(primary_outputs(tmp.path(), &extra).is_err());
         let result = inspect_rust_archive(&archive);
         assert_eq!(result.sha256, Some(sha256_bytes(b"bad")));
         assert_eq!(result.object_members, 0);
@@ -2372,12 +2633,22 @@ bad: .byte 6
         let p = RustM2ProfileEvidence {
             profile: "rust-release".to_string(),
             cargo_profile: "release".to_string(),
+            cfgs: Vec::new(),
+            rustflags: Vec::new(),
+            features: Vec::new(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            compiler_sha256: sha256_bytes(b"compiler"),
+            extraction_sha256: sha256_bytes(b"extraction"),
+            package: "demo".into(),
+            no_default_features: false,
+            source_to_optimized: Vec::new(),
             total_mir_functions: 100,
             eligible_acyclic_leaves: 80,
             eligible_acyclic_unwind_leaves: 0,
             eligible_bounded_loops: 0,
             eligible_coroutine_frames: 0,
             llvm_ir_files: 4,
+            llvm_partitions: (0..4).map(|n| (format!("unit-{n}.ll"), sha256_bytes(&[n]))).collect(),
             llvm_defined_functions: 95,
             rlib_path: Some("libdemo.rlib".to_string()),
             rlib_sha256: Some(sha256_bytes(b"rlib-v1")),

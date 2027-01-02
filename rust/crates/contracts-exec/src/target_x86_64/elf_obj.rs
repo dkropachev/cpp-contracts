@@ -241,7 +241,7 @@ pub struct ElfFunctionSymbol {
     pub size: usize,
     pub binding: String,
     pub visibility: String,
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     pub raw_bytes: Vec<u8>,
     pub bytes_sha256: String,
     pub relocations: Vec<ElfRelocation>,

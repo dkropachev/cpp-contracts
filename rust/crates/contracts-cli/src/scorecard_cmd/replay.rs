@@ -2,94 +2,70 @@
 //! evidence. Re-sealing a modified report cannot make it match this replay.
 use super::*;
 use crate::cli::VerifyArgs;
-use crate::verify_cmd::{resolve_toolchain, verify_rust_manifest};
+use crate::verify_cmd::{resolve_toolchain, rust_checks, verify_rust_manifest};
 use contracts_antt::AnTTRunner;
-use contracts_incremental::{evaluate_budgets, BudgetThresholds};
-use contracts_verify::{evidence::RustBuild, VerificationEngine, VerificationReceipt};
-use std::collections::BTreeSet;
+use contracts_incremental::{evaluate_budgets, BudgetEvaluation, BudgetThresholds};
+use contracts_verify::{VerificationEngine, VerificationReceipt};
 
 mod inventory;
 use inventory::compare;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Parent {
-    profile: String,
-    package: String,
-    target: Vec<String>,
-    features: Vec<String>,
-    no_default_features: bool,
-    cargo_check: bool,
-    compiler_sha256: String,
+/// The manifest supplies the requests. A submitted report must never decide
+/// what to rebuild, even when it has a valid seal.
+fn check_group_count(config: &ContractsConfig, supplied: usize) -> Result<(), String> {
+    let groups = &config.rust_dependencies;
+    if groups.len() != supplied {
+        return Err(format!(
+            "expected {} --dep-verify reports for rust_dependencies {:?}, received {supplied}",
+            groups.len(),
+            groups.keys()
+        ));
+    }
+    Ok(())
 }
 
-impl From<&RustBuild> for Parent {
-    fn from(build: &RustBuild) -> Self {
-        Self {
-            profile: build.profile.clone(),
-            package: build.package.clone(),
-            target: build.target.clone(),
-            features: build.features.clone(),
-            no_default_features: build.no_default_features,
-            cargo_check: build.cargo_check,
-            compiler_sha256: build.compiler_sha256.clone(),
+fn replay_dependencies(
+    config: &ContractsConfig,
+    paths: &[std::path::PathBuf],
+    failures: &mut Vec<String>,
+    mut rebuild: impl FnMut(&str) -> Result<VerificationReceipt, String>,
+) -> Result<Vec<Value>, String> {
+    let mut submitted = BTreeMap::new();
+    for path in paths {
+        let raw = read_regular_to_string(path).map_err(|e| e.to_string())?;
+        let report: VerificationReceipt =
+            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        report
+            .verify_integrity()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if submitted
+            .insert(report.receipt_sha256.clone(), report)
+            .is_some()
+        {
+            return Err(format!("duplicate dependency report {}", path.display()));
         }
     }
-}
-
-/// Rebuild the parent Cargo package and every recorded dependency. A
-/// benchmark in the parent may have a different crate name from the library.
-fn dependency_args(
-    report: &VerificationReceipt,
-    parents: &BTreeSet<Parent>,
-    target_dir: Option<&Path>,
-    cache_dir: &Path,
-) -> Result<VerifyArgs, String> {
-    report.verify_integrity().map_err(|e| e.to_string())?;
-    let first = report
-        .rust_builds
-        .first()
-        .ok_or("missing dependency parent")?;
-    let package_name = |name: &str| {
-        !name.is_empty()
-            && !name.starts_with('-')
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-    };
-    let mut verify_dep = Vec::new();
-    for build in &report.rust_builds {
-        if !parents.contains(&Parent::from(build)) {
+    let mut checked = Vec::new();
+    for (name, group) in &config.rust_dependencies {
+        let fresh = rebuild(name).map_err(|e| format!("rust_dependencies.{name}: {e}"))?;
+        if submitted.remove(&fresh.receipt_sha256).as_ref() != Some(&fresh) {
             return Err(format!(
-                "dependency parent {} {} {:?} differs from the replayed workspace build",
-                build.profile, build.package, build.target
+                "no matching report for rust_dependencies.{name} ({} {}, dependencies {:?}, expected receipt {})",
+                group.package, group.profile, group.dependencies, fresh.receipt_sha256
             ));
         }
-        if build.profile != first.profile
-            || build.package != first.package
-            || build.no_default_features != first.no_default_features
-            || build.feature_selection.is_some()
-        {
-            return Err("mixed dependency package or profile".into());
-        }
-        for dep in &build.dependencies {
-            if !package_name(&dep.package) || dep.package.replace('-', "_") != dep.crate_name {
-                return Err("invalid dependency package".into());
-            }
-            verify_dep.push(dep.package.clone());
-        }
+        let policy = config.rust_checks.as_ref().cloned().unwrap_or_default();
+        failures.extend(
+            rust_checks::proof_failures(&fresh, &policy)
+                .into_iter()
+                .map(|s| format!("rust_dependencies.{name} {s}")),
+        );
+        checked.push(serde_json::to_value(fresh).map_err(|e| e.to_string())?);
     }
-    if verify_dep.is_empty() {
-        return Err("no compiler-linked dependencies to replay".into());
+    if !submitted.is_empty() {
+        return Err("unexpected dependency reports".into());
     }
-    Ok(VerifyArgs {
-        package: Some(first.package.clone()),
-        profile: first.profile.clone(),
-        cargo_check: first.cargo_check,
-        verify_dep,
-        target_dir: target_dir.map(Path::to_owned),
-        cache_dir: Some(cache_dir.to_owned()),
-        ..Default::default()
-    })
+    Ok(checked)
 }
 
 pub(super) fn check(
@@ -98,11 +74,15 @@ pub(super) fn check(
     dependencies: &[std::path::PathBuf],
     target_dir: Option<&Path>,
     cache_report: Option<&Path>,
-) -> Result<Vec<Value>, String> {
+    matrix: Option<&Value>,
+    failures: &mut Vec<String>,
+) -> Result<BTreeMap<String, BudgetEvaluation>, String> {
     let root = resolve_root(cli)?;
     let config = try_load_optional_config(cli, &root)?
         .filter(|cfg| cfg.project.language == ProjectLanguage::Rust && !cfg.profiles.is_empty())
         .ok_or("Rust replay requires configured Cargo profiles")?;
+    check_group_count(&config, dependencies.len())?;
+    failures.extend(crate::exec_cmd::check_rust_matrix(&root, &config, matrix)?);
     if verify["kind"] != "rust-verification-bundle" {
         return Err("Rust replay requires native source reports".into());
     }
@@ -134,9 +114,8 @@ pub(super) fn check(
         }
         Ok(engine)
     };
-    let mut parents = BTreeSet::new();
     let mut measurements = BTreeMap::new();
-    let mut budgets = Vec::new();
+    let mut budgets = BTreeMap::new();
     for name in config.profiles.keys() {
         // Never import proof caches or share projects across measured passes.
         let work = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -168,6 +147,9 @@ pub(super) fn check(
         };
         let (live, cold) = run()?;
         compare(&submitted, &live)?;
+        if let Some(policy) = &config.rust_checks {
+            failures.extend(rust_checks::workspace_failures(&live, policy));
+        }
         // Aggregate the canonical live rows, even when the submitted rows
         // were sealed in a different order.
         drop(submitted);
@@ -194,10 +176,7 @@ pub(super) fn check(
                     "cold": cold, "warm": warm, "budget": evaluation,
                 }),
             );
-            budgets.push(json!(evaluation));
-        }
-        if !dependencies.is_empty() {
-            parents.extend(live.rust_builds.iter().map(Parent::from));
+            budgets.insert(name.clone(), evaluation);
         }
         values.push(serde_json::to_value(live).map_err(|e| e.to_string())?);
     }
@@ -208,14 +187,14 @@ pub(super) fn check(
         let cache = work.path().join("proofs");
         let engine = make_engine()?
             .with_check_error_sources(config.lints.as_ref().is_some_and(|l| l.check_error_sources));
-        let mut checked = Vec::new();
-        for path in dependencies {
-            let raw = read_regular_to_string(path).map_err(|e| e.to_string())?;
-            let submitted: VerificationReceipt =
-                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            drop(raw);
-            let args = dependency_args(&submitted, &parents, target_dir, &cache)?;
-            let (fresh, _) = verify_rust_manifest(
+        let checked = replay_dependencies(&config, dependencies, failures, |group| {
+            let args = VerifyArgs {
+                dependency_group: Some(group.to_owned()),
+                target_dir: target_dir.map(Path::to_owned),
+                cache_dir: Some(cache.clone()),
+                ..Default::default()
+            };
+            verify_rust_manifest(
                 cli,
                 &root,
                 &args,
@@ -223,11 +202,9 @@ pub(super) fn check(
                 &toolchain,
                 Some(&config),
                 Path::new("Cargo.toml"),
-            )?;
-            compare(&submitted, &fresh)
-                .map_err(|e| format!("dependency evidence differs for {}: {e}", path.display()))?;
-            checked.push(serde_json::to_value(fresh).map_err(|e| e.to_string())?);
-        }
+            )
+            .map(|(receipt, _)| receipt)
+        })?;
         verify["dep_reports"] = Value::Array(checked);
     }
     if let Some(path) = cache_report {
@@ -254,6 +231,11 @@ mod tests {
         assert!(Cli::try_parse_from(args).is_err());
         let with_root = args.into_iter().chain(["--rust-target-dir", "target"]);
         assert!(Cli::try_parse_from(with_root.clone()).is_ok());
+        assert!(Cli::try_parse_from(with_root.clone().chain(["--require-rust-budgets"])).is_ok());
+        assert!(
+            Cli::try_parse_from(args[..4].iter().copied().chain(["--require-rust-budgets"]))
+                .is_err()
+        );
         assert!(Cli::try_parse_from(with_root.chain(["--budget", "imported.json"])).is_err());
     }
 }

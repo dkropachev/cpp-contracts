@@ -426,7 +426,7 @@ fn verify_expansion(
     args: &VerifyMacrosArgs,
     manifest: &Path,
     target_dir: &Path,
-) -> Result<VerificationReceipt, String> {
+) -> Result<(VerificationReceipt, Option<String>), String> {
     let mut argv = vec![
         "contracts".into(),
         "verify".into(),
@@ -458,7 +458,16 @@ fn verify_expansion(
     let receipt: VerificationReceipt = serde_json::from_slice(&stdout)
         .map_err(|e| format!("invalid expanded MIR receipt: {e}"))?;
     receipt.verify_integrity().map_err(|e| e.to_string())?;
-    Ok(receipt)
+    let policy = contracts_schema::config::RustChecks {
+        deny_cleanup_only: true,
+        ..Default::default()
+    };
+    let mut failures = crate::verify_cmd::rust_checks::proof_failures(&receipt, &policy);
+    if status != ExitCode::Pass {
+        failures.push(String::from_utf8_lossy(&stderr).trim().to_string());
+    }
+    let reason = (!failures.is_empty()).then(|| failures.join(", "));
+    Ok((receipt, reason))
 }
 
 fn sanitize_ident(raw: &str) -> String {
@@ -587,10 +596,18 @@ pub fn run<W1: Write, W2: Write>(
     let borrowed_types = default_borrowed_types(&cfg);
 
     let mut outcomes = Vec::new();
+    let mut probe_ids = std::collections::BTreeSet::new();
     for (derive_name, spec) in &cfg.derives {
         let probes = synthesize_derive_probes(spec, &value_types, &borrowed_types);
         for (probe_name, src) in probes {
             let probe_id = format!("{}_{}", sanitize_ident(derive_name), sanitize_ident(&probe_name));
+            if !probe_ids.insert(probe_id.clone()) {
+                let _ = writeln!(
+                    err,
+                    "contracts verify-macros: duplicate probe crate {probe_id}"
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
             let (mut passed, mut diagnostic) = run_single_probe(
                 tmp_dir.path(),
                 &shared_target_dir,
@@ -602,20 +619,21 @@ pub fn run<W1: Write, W2: Write>(
             let mut expanded_mir = None;
             if passed && args.verify_expanded_mir {
                 let manifest = tmp_dir.path().join(&probe_id).join("Cargo.toml");
-                let receipt = match verify_expansion(cli, args, &manifest, &shared_target_dir) {
-                    Ok(receipt) => receipt,
-                    Err(e) => {
-                        let _ = writeln!(err, "contracts verify-macros: {probe_id}: {e}");
-                        return ExitCode::ToolOrIntegrityError;
-                    }
-                };
-                passed = receipt.passed();
+                let (receipt, reason) =
+                    match verify_expansion(cli, args, &manifest, &shared_target_dir) {
+                        Ok(receipt) => receipt,
+                        Err(e) => {
+                            let _ = writeln!(err, "contracts verify-macros: {probe_id}: {e}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                    };
+                passed = receipt.passed() && reason.is_none();
                 if !passed {
-                    diagnostic =
-                        Some(format!(
-                        "expanded MIR: {:?} ({} targets, {} violated, {} unproved, {} unsupported)",
-                        receipt.overall_status, receipt.target_count, receipt.violated_count,
-                        receipt.unproved_count, receipt.unsupported_count,
+                    diagnostic = Some(format!(
+                        "expanded MIR: {:?} ({} targets) {}",
+                        receipt.overall_status,
+                        receipt.target_count,
+                        reason.unwrap_or_default()
                     ));
                 }
                 expanded_mir = Some(receipt);

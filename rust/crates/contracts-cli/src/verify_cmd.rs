@@ -2,6 +2,7 @@
 //! verification domains (`verification`, `lifetime`, `asynchronous`, `preservation`).
 
 pub(crate) mod library_inventory;
+pub(crate) mod rust_checks;
 
 use contracts_antt::{embedded_manifest_sha256, AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
@@ -264,8 +265,13 @@ pub fn build_delegated_verify_args(
     sub.push("verify".to_string());
     sub.push("--suite".to_string());
     sub.push(args.suite.clone());
-    sub.push("--profile".to_string());
-    sub.push(args.profile.clone());
+    if let Some(group) = &args.dependency_group {
+        sub.push("--dependency-group".to_string());
+        sub.push(group.clone());
+    } else {
+        sub.push("--profile".to_string());
+        sub.push(args.profile.clone());
+    }
     if let Some(ref target) = args.target {
         sub.push("--target".to_string());
         sub.push(target.clone());
@@ -769,7 +775,7 @@ fn apply_verify_dep_env(
     if pending.is_empty() {
         return;
     }
-    let dep_list: Vec<&str> = pending.iter().map(|(_, crate_name)| crate_name.as_str()).collect();
+    let dep_list: Vec<&str> = pending.iter().map(|(package, _)| package.as_str()).collect();
     env.insert(
         "CPP_CONTRACTS_RUST_VERIFY_DEPS".to_string(),
         dep_list.join(","),
@@ -778,6 +784,59 @@ fn apply_verify_dep_env(
         "CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR".to_string(),
         deps_out_dir.to_string_lossy().to_string(),
     );
+}
+
+// Host tools and the selected target can compile different copies of a
+// package. Never select a provider by directory order or by crate name alone.
+fn dependency_unit(
+    dir: &Path,
+    name: &str,
+    nonce: &str,
+    profile: &str,
+    parent: &contracts_verify::evidence::RustBuild,
+    separate: bool,
+) -> Result<(contracts_frontend_rust::RustExtractionReport, String), String> {
+    let mut selected = None;
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let text = read_regular_to_string(&path)
+            .map_err(|e| format!("failed to read dep MIR `{name}`: {e}"))?;
+        let report = contracts_frontend_rust::parse_driver_output(&text, nonce, profile)
+            .map_err(|e| format!("failed to parse dep MIR `{name}`: {e}"))?;
+        let raw = &report.extraction;
+        let provider = raw
+            .functions
+            .first()
+            .and_then(|f| f.mir_safety["provider_hash"].as_str())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| format!("missing compiler provider for {name}"))?;
+        if raw.crate_name != name
+            || raw
+                .functions
+                .iter()
+                .any(|f| f.crate_name != name || f.mir_safety["provider_hash"] != provider)
+        {
+            return Err(format!("wrong compiler provider for {name}"));
+        }
+        if separate
+            || parent
+                .resolved_providers
+                .iter()
+                .any(|(krate, hash)| krate == name && hash == provider)
+        {
+            if selected.is_some() {
+                return Err(format!("ambiguous compiler providers for {name}"));
+            }
+            let provider = provider.to_owned();
+            selected = Some((report, provider));
+        }
+    }
+    selected.ok_or_else(|| {
+        format!(
+            "dependency {name} provider was not loaded by {} {:?}",
+            parent.package, parent.target
+        )
+    })
 }
 
 mod feature_plan;
@@ -859,6 +918,18 @@ fn rust_build_evidence(
                 .map_err(|e| format!("failed to reconstruct obligation for {}: {e}", u.id))
             })
             .collect::<Result<_, _>>()?,
+        direct_contracts: extraction
+            .units
+            .iter()
+            .filter_map(|unit| {
+                let site = &raw.functions[unit.function_index].mir_safety["direct_contract"];
+                (!site.is_null()).then(|| {
+                    serde::Deserialize::deserialize(site)
+                        .map(|span| (unit.id.clone(), span))
+                        .map_err(|e| format!("invalid contract site for {}: {e}", unit.id))
+                })
+            })
+            .collect::<Result<_, _>>()?,
         annotations: extraction
             .units
             .iter()
@@ -877,6 +948,28 @@ fn rust_build_evidence(
     })
 }
 
+fn expand_dependency_group(
+    args: &VerifyArgs,
+    config: Option<&ContractsConfig>,
+) -> Result<VerifyArgs, String> {
+    let name = args
+        .dependency_group
+        .as_deref()
+        .ok_or("missing dependency group")?;
+    let group = config
+        .and_then(|c| c.rust_dependencies.get(name))
+        .ok_or_else(|| format!("unknown rust_dependencies group `{name}`"))?;
+    Ok(VerifyArgs {
+        dependency_group: None,
+        package: Some(group.package.clone()),
+        profile: group.profile.clone(),
+        features: group.features.clone(),
+        no_default_features: group.no_default_features,
+        verify_dep: group.dependencies.clone(),
+        ..args.clone()
+    })
+}
+
 pub(crate) fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
@@ -887,6 +980,17 @@ pub(crate) fn verify_rust_manifest(
     manifest_raw: &Path,
 ) -> Result<(VerificationReceipt, Option<PhaseTelemetry>), String> {
     let started = Instant::now();
+    let compiled_only = args.dependency_group.as_ref()
+        .and_then(|name| loaded_cfg?.rust_dependencies.get(name))
+        .map(|group| group.compiled_only.as_slice())
+        .unwrap_or_default();
+    let expanded;
+    let args = if args.dependency_group.is_some() {
+        expanded = expand_dependency_group(args, loaded_cfg)?;
+        &expanded
+    } else {
+        args
+    };
     if args.cargo_check {
         for key in [
             "CPP_CONTRACTS_RUST_CODEGEN",
@@ -1081,6 +1185,7 @@ pub(crate) fn verify_rust_manifest(
         })?;
         let mut cell_verdicts = Vec::new();
         let mut cell_extractions = Vec::new();
+        let mut separate_verdicts = Vec::new();
         let mut cell_dep_ids = BTreeSet::new();
         // Merge profile-configured `cfgs`/`rustflags` from `contracts.toml` with CLI `--cfg` (#530 G-4).
         let mut cell_cfgs: Vec<String> = loaded_cfg
@@ -1185,6 +1290,11 @@ pub(crate) fn verify_rust_manifest(
                     plan.env.insert("CPP_CONTRACTS_RUST_VERIFY_INSTANCES".into(), "1".into());
                 }
                 apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
+                if !compiled_only.is_empty() {
+                    // The parent inventory is required even after Cargo has
+                    // compiled all requested dependencies for an earlier target.
+                    plan.env.entry("CPP_CONTRACTS_RUST_VERIFY_DEPS".into()).or_default();
+                }
                 if args.cargo_check && args.verify_dep.is_empty() && grouped_reports.is_empty()
                     && matches!(target_kind, RustTargetKind::Example(_) | RustTargetKind::Bench(_))
                 {
@@ -1263,17 +1373,13 @@ pub(crate) fn verify_rust_manifest(
 
                 // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
                 for (requested, dep_crate) in &pending_verify_deps {
-                    let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
-                    if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
-                        let dep_text = read_regular_to_string(&dep_json)
-                            .map_err(|e| format!("failed to read dep MIR `{dep_crate}`: {e}"))?;
-                        let _ = fs::remove_file(&dep_json);
-                        let dep_report = contracts_frontend_rust::parse_driver_output(
-                            &dep_text,
-                            &nonce,
-                            cargo_profile,
-                        )
-                        .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
+                    let dir = deps_out_dir.join(format!("dep-{dep_crate}"));
+                    if dir.is_dir() && verified_dep_crates.insert(dep_crate.clone()) {
+                        let separate = compiled_only.contains(requested);
+                        let parent = rust_builds.last_mut().ok_or("missing parent build")?;
+                        let (dep_report, provider) = dependency_unit(
+                            &dir, dep_crate, &nonce, cargo_profile, parent, separate,
+                        )?;
                         if !contracts_verify::rust_mir::source::matches_build(
                             &dep_report,
                             args.target.as_deref(),
@@ -1283,31 +1389,20 @@ pub(crate) fn verify_rust_manifest(
                             continue;
                         }
                         let raw = &dep_report.extraction;
-                        let provider = raw.functions.first()
-                            .and_then(|f| f.mir_safety["provider_hash"].as_str())
-                            .filter(|p| !p.is_empty())
-                            .ok_or_else(|| format!("missing compiler provider for {dep_crate}"))?;
-                        if raw.crate_name != *dep_crate || raw.functions.iter().any(|f| {
-                            f.crate_name != *dep_crate || f.mir_safety["provider_hash"] != provider
-                        }) {
-                            return Err(format!("wrong compiler provider for {dep_crate}"));
-                        }
                         let dependency = contracts_verify::evidence::RustDependency {
+                            compiled_only: separate,
                             package: requested.clone(),
                             crate_name: raw.crate_name.clone(),
-                            provider: provider.to_owned(),
+                            provider,
                             instance_ids: raw.instance_ids.clone(),
                             compiler_sha256: compiler_digest(
                                 &dep_report, pinned, &dcfg,
                             )?,
                             target_ids: dep_report.units.iter().map(|u| u.id.clone()).collect(),
                         };
-                        let parent = rust_builds.last_mut().ok_or("missing parent build")?;
-                        if !parent.resolved_providers.iter().any(|(name, hash)| {
-                            *name == dependency.crate_name && *hash == dependency.provider
-                        }) {
+                        if separate && (dependency.instance_ids.is_none() || dependency.target_ids.is_empty()) {
                             return Err(format!(
-                                "dependency {dep_crate} provider {provider} was not loaded by {pkg} {:?}",
+                                "missing compiled dependency inventory for {dep_crate} in {pkg} {:?}",
                                 parent.target
                             ));
                         }
@@ -1319,6 +1414,12 @@ pub(crate) fn verify_rust_manifest(
                             proof_cache.as_ref(),
                         )
                         .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
+                        if separate {
+                            // Preserve report order without admitting this crate to
+                            // the parent's proof environment or call graph.
+                            separate_verdicts.push((cell_verdicts.len(), dep_verdicts));
+                            continue;
+                        }
                         cell_verdicts.extend(dep_verdicts);
                         if args.target.is_none() {
                             cell_dep_ids.extend(dep_report.units.iter().map(|unit| unit.id.clone()));
@@ -1345,9 +1446,23 @@ pub(crate) fn verify_rust_manifest(
                 &cell_extractions, &mut cell_verdicts, &cell_dep_ids, engine,
             ).map_err(|e| e.to_string())?;
         }
+        for (offset, verdicts) in separate_verdicts.into_iter().rev() {
+            cell_verdicts.splice(offset..offset, verdicts);
+        }
         all_verdicts.extend(cell_verdicts);
     }
 
+    for package in compiled_only {
+        let dep = package.replace('-', "_");
+        if let Some(parent) = rust_builds.iter().find(|build| {
+            build.resolved_providers.iter().any(|(name, _)| name == &dep)
+        }) {
+            return Err(format!(
+                "expected a separately compiled, unloaded dependency {package}, loaded by {} {:?}",
+                parent.package, parent.target
+            ));
+        }
+    }
     let missing = pending_verify_dep_crates(&args.verify_dep, &verified_dep_crates);
     if !missing.is_empty() {
         return Err(format!("no compiler extraction for requested dependencies {missing:?}"));
@@ -1744,7 +1859,7 @@ pub fn run<W1: Write, W2: Write>(
                 b.boundary_id == contracts_verify::rust_mir::closure::DELEGATED_BOUNDARY_ID
             })
         }));
-    let exit_code = match receipt.overall_status {
+    let mut exit_code = match receipt.overall_status {
         ProofStatus::ToolError => ExitCode::ToolOrIntegrityError,
         _ if budget_failed || progress_failed || calls_open => ExitCode::GateFailed,
         ProofStatus::Proved
@@ -1756,6 +1871,26 @@ pub fn run<W1: Write, W2: Write>(
             ExitCode::GateFailed
         }
     };
+
+    if args.manifest_path.is_some() && exit_code == ExitCode::Pass {
+        if let Some(policy) = loaded_cfg.as_ref().and_then(|c| c.rust_checks.as_ref()) {
+            let failures = if args.all_targets
+                && !args.feature_plan
+                && args.package.is_none()
+                && args.target.is_none()
+                && args.verify_dep.is_empty()
+            {
+                rust_checks::workspace_failures(&receipt, policy)
+            } else {
+                rust_checks::proof_failures(&receipt, policy)
+            };
+            for reason in failures {
+                let _ = writeln!(err, "contracts verify: {reason}");
+                exit_code = ExitCode::GateFailed;
+            }
+        }
+    }
+
     if let Some(ref out_path) = cli.output {
         if let Err(msg) = persist_output(
             out_path,
@@ -1804,6 +1939,39 @@ pub fn run<W1: Write, W2: Write>(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn dependency_group_is_the_only_cargo_selection_even_after_delegation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        fs::write(&manifest, "").unwrap();
+        let command = [
+            "contracts",
+            "verify",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--dependency-group",
+            "io",
+        ];
+        for flag in [
+            "--profile",
+            "--verify-dep",
+            "--features",
+            "--package",
+            "--target",
+        ] {
+            assert!(Cli::try_parse_from(command.into_iter().chain([flag, "other"])).is_err());
+        }
+        let cli = Cli::try_parse_from(command).unwrap();
+        let crate::cli::Commands::Verify(args) = &cli.command else {
+            unreachable!()
+        };
+        assert!(expand_dependency_group(args, None).is_err());
+        let mapped = build_delegated_verify_args(&cli, args, tmp.path()).unwrap();
+        assert!(mapped.windows(2).any(|p| p == ["--dependency-group", "io"]));
+        assert!(!mapped.iter().any(|s| s == "--profile"));
+        Cli::try_parse_from(std::iter::once("contracts".to_owned()).chain(mapped)).unwrap();
+    }
 
     #[test]
     fn manifest_feature_plans_bind_the_cargo_profile_and_required_bin_features() {
@@ -2081,7 +2249,7 @@ required-features = ["extra"]
         apply_verify_dep_env(&mut env1, &pending1, deps_dir);
         assert_eq!(
             env1.get("CPP_CONTRACTS_RUST_VERIFY_DEPS").map(String::as_str),
-            Some("scylla_cql,bytes")
+            Some("scylla-cql,bytes")
         );
         assert_eq!(
             env1.get("CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR")

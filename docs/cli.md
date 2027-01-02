@@ -135,7 +135,8 @@ contracts boundaries audit-tcb --manifest <PATH> [--attestation <PATH>]... [--de
 
 ```bash
 contracts features analyze [--profile <dev|release>] [--package <PKG>]... [--exclude <FEAT>]... [--no-cargo-probe]
-contracts features reconcile --profile <NAME> --report <SHARD>... --replay [--target-dir <DIR>]
+contracts features reconcile --profile <NAME> --report <SHARD>... --replay \
+  [--target-dir <DIR>] [--rust-limits <PATH>] [--require-complete]
 contracts features plan    [--profile <dev|release>] [--strategy <STRATEGY>] [--package <PKG>]... [--exclude <FEAT>]...
 contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consumer-manifest <CARGO_TOML>] \
                            [--feature <FEAT>]... [--no-default-features] [--unpinned] \
@@ -157,7 +158,7 @@ contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consum
 contracts inventory [--all-profiles | --profile <ID>] \
   [--compilation-database <PATH>] [--durable] [--jobs <N>] \
   [--libclang <PATH>] [--driver <PATH>] [--driver-sha256 <HEX>] \
-  [--workspace-coverage <PATH>] [--format <human|json>]
+  [--workspace-coverage <PATH> [--rust-identities]] [--format <human|json>]
 ```
 
 Extracts durable, cryptographically sealed inventories using parallel `libclang.so` parsing (C++) or pinned `cpp-contracts-rustc-driver` + Cargo feature partitioning (Rust).
@@ -173,6 +174,7 @@ Extracts durable, cryptographically sealed inventories using parallel `libclang.
 | `--driver <PATH>` | Explicit pinned `cpp-contracts-rustc-driver` binary (Rust projects). |
 | `--driver-sha256 <HEX>` | Expected 64-hex SHA-256 digest of the pinned rustc driver binary. |
 | `--workspace-coverage <PATH>` | Emit a sealed 2-profile Rust `WorkspaceCoverageReport` JSON consumable by `contracts gate --rust-coverage` and `contracts features shrink --coverage`. |
+| `--rust-identities` | Write the workspace coverage file and print the compiler IDs from that extraction to stdout as JSON. Each Cargo profile maps IDs to source files, compiler units, qualified names and definition kinds. The inventory fingerprint binds the listing to the build. Inventory alone leaves proof status unproved. |
 
 ---
 
@@ -395,6 +397,7 @@ the run. Use `--no-cache` to bypass both disk caches and in-run deduplication.
 | `--feature-plan` / `--shard <K/N>` | `false` / none | Execute across the selected FIM feature plan from `contracts.toml`, optionally sharded deterministically as 1-indexed `K/N`. |
 | `--verify-dep <LIST>` | none | Comma-separated pure-Rust dependency crates to extract & verify from the offline Cargo graph. |
 | `--target-dir <DIR>` / `--cache-dir <DIR>` / `--no-cache` | none / `false` | Shared Cargo target directory, content-addressed Rust MIR proof cache, or disable verdict and project caches and in-run AnTT deduplication. |
+| `--dependency-group <NAME>` | none | Use the parent, profile, features and dependency set from `[rust_dependencies.<NAME>]`. |
 | `--cache-trace <PATH>` | none | Write per-target cache keys and decisions to JSON. Requires a cached Rust manifest verification. |
 | `--budget-report <PATH>` | none | Write incremental telemetry and checks against `contracts.toml` to JSON. |
 | `--enforce-budget` | `false` | Fail the command if any incremental check fails. Requires `--budget-report` and a cached Rust manifest verification. |
@@ -505,14 +508,20 @@ contracts expectations mutate --all-profiles
 contracts expectations verify
 ```
 
-Use `--all-profiles` to require at least one expectation for every configured profile. Use `--format table` for inspection. Save the default JSON unchanged and use `--replay <JSON>` with the same scope to recompute and compare the entire assessment. See [Behavioral expectations](expectations.md) for the manifest, review policy, supported proof fragment and exit codes.
+Use `--all-profiles` to require at least one expectation for every configured
+profile. With `--rust-coverage`, each expectation must cover every profile.
+Use `--format table` for inspection. Save the default JSON unchanged and use
+`--replay <JSON>` with the same scope to recompute and compare the entire
+assessment. See [Behavioral expectations](expectations.md) for the manifest,
+review policy, supported proof fragment and exit codes.
 
 ### `scorecard` — 6-Axis Verification Coverage Scorecard
 
 ```bash
 contracts scorecard --verify <PATH>... [--matrix <PATH>]... \
   [--dep-verify <PATH>]... [--rust-target-dir <DIR>] \
-  [--rust-cache-report <PATH>] [--compact-rust-baseline] \
+  [--rust-cache-report <PATH>] [--require-rust-budgets] [--require-rust-complete] \
+  [--rust-limits <PATH>] [--compact-rust-baseline] \
   [--vc-benchmark <PATH>] \
   [--baseline <PATH>] [--fail-on-regression] [--no-sidecar-scan] \
   [--project <NAME>] [--lang <cpp|rust>] [--output <PATH>] \
@@ -556,19 +565,159 @@ definition, substituted instance, extra build or changed verdict fails before
 aggregation, even when the report has been resealed. The diagnostic identifies
 the profile and affected build or target. The scorecard uses the fresh compiler
 annotations for specification counts. Submit pure-Rust dependency receipts
-separately with `--dep-verify`. Each parent must match its workspace build,
-including features and build mode. The verifier checks the imported crate’s
-hash against the providers rustc loaded in that parent. A dependency counts
+separately with `--dep-verify`. Each parent must match the build of its
+declared dependency group, including features and build mode. The verifier
+checks the imported crate’s hash against the providers rustc loaded in
+that parent. A dependency counts
 as verified only when every imported variant has unconditional proofs.
 Conditional and outstanding obligations appear in the residuals.
 
 `--rust-cache-report` measures a fresh proof cache and then reuses it with new
 compiler extractions. Both runs must yield the same inventory and proof results.
 It requires `--rust-target-dir` and excludes imported `--budget` reports.
+The CLI checks the Rust baseline before starting compiler replay. An older
+aggregate scorecard without profile records cannot serve as a Rust baseline.
+Regenerate the comparison data at the trusted integration revision.
+
 `--compact-rust-baseline` emits comparison-only JSON retaining the per-build
 totals and target digest. Independent human approval of a requirement must
 come from the trusted integration baseline. A source receipt cannot approve
 its own premises, establish unconditional progress or certify a release.
+
+Declare the parent, profile, features and dependency packages in
+[`[rust_dependencies.<group>]`](contracts-toml.md). Move the selections
+from CI into these groups before using `scorecard --dep-verify`.
+Generate each report with `verify --dependency-group`. That option owns
+the Cargo selection and rejects additional selection flags.
+
+```sh
+contracts --root "$PWD" --output transport.json verify --manifest-path Cargo.toml \
+  --dependency-group transport --target-dir build/cargo-target --json
+contracts --root "$PWD" scorecard --verify dev.json --verify release.json \
+  --dep-verify transport.json --rust-target-dir build/cargo-target --format json
+```
+
+Every live Rust scorecard replay requires exactly one `--dep-verify <report>`
+per declared group, in any order. Supplying a report triggers replay. The
+manifest determines what to rebuild even if a report has been removed or
+replaced with another valid receipt. The verifier rebuilds each group from
+the offline Cargo graph after the measured workspace passes. It compares
+the parent, compiler digests, providers, ordered target IDs and verdicts
+against the sealed report. Only explicitly extracted dependencies count.
+For example, a benchmark with its own crate name remains a parent build.
+Missing dependencies or duplicate reports fail the check. Conditional
+dependency coverage retains its premises and cannot discharge a workspace
+call by name.
+
+The report marks a separately compiled dependency with `compiled_only`.
+Its targets and proof obligations stay in the receipt. The CLI verifies
+those targets in isolation and excludes them from parent call resolution
+and import counts. A conditional proof keeps its residual premise. A
+change to the declared relationship requires new live evidence.
+
+If the manifest declares [`rust_artifacts`](contracts-toml.md), supply one
+`--matrix` report per package to every live replay. Adding a Rust matrix
+also requests source replay. The CLI rejects omitted, repeated and
+undeclared packages or profiles and rebuilds even a package that reports
+zero semantic claims. See [artifact replay](rust-lowering.md) for the
+comparison and the distinction between direct object and linked proofs.
+
+The `--rust-cache-report` JSON binds both measurements and their checks to each
+profile's receipt digest. The scorecard uses these measurements and records
+`integrity.replay_equivalent`. This option conflicts with imported `--budget`
+files. Add `--require-rust-budgets` to exit with code 1 after writing the
+reports if any profile fails a clean or warm budget check. The diagnostics
+identify the profile, observed value and limit. Without this flag, the
+report records breaches for inspection. These measurements cover an
+unchanged checkout. Measuring the effect of edits requires a separate
+incremental run.
+
+Pass `--rust-limits limits.json` to require live replay and evaluate absolute
+limits per profile. Combine this option with `--baseline` and
+`--fail-on-regression` to require both checks. A limit failure exits with
+code 1. Invalid input or a replay mismatch exits with code 2.
+
+```json
+[
+  {"dimension":"safety", "min_coverage_percent":100},
+  {"dimension":"functional", "max_outstanding":0},
+  {"dimension":"progress", "max_outstanding":0},
+  {"dimension":"specification_adequacy", "max_outstanding":0},
+  {"dimension":"executable_preservation", "max_outstanding":0}
+]
+```
+
+Each dimension may appear once. Percentages are integers from 0 to 100,
+evaluated on the exact fraction of proved and conditional results. Set
+`max_conditional` to bound how many of those results may depend on premises.
+These limits measure the supplied source profiles. Full release verification
+also requires external premise review, feature equivalence and performance
+evidence.
+
+Add `--rust-limits limits.json` to `features reconcile --replay` to enforce
+the same absolute thresholds as the workspace scorecard. Every planned
+request must pass independently. Each entry in `projections` sums the
+target counts and proof dimensions of its original compiler invocations,
+including those reused from other requests or shards. Dependency proofs
+stay within their original physical build groups. This does not establish
+equivalence for feature combinations outside the plan.
+The command writes the full JSON report
+before exiting with code 1 on a breach. Each entry in `limit_failures`
+identifies the profile, shard, request, dimension and failed comparison.
+An empty array means all requested checks passed. The field is null when
+no limits or complete checks were requested and there were no policy failures.
+
+### Rust release checks
+
+`--require-rust-complete` on `scorecard` requires
+`--rust-cache-report`, `--baseline` and `--fail-on-regression`. It enforces
+the measured budgets and requires all five dimensions, concrete
+specifications, dependency closure, trust checks, whole-project coverage
+and executable correspondence. Source proofs alone leave independent
+adequacy and linked executable preservation open.
+
+Also run `features reconcile --replay --require-complete` for every
+configured profile and `expectations verify --all-profiles --rust-coverage`
+against the joint library inventory. Feature replay checks every retained
+cell and rejects unreviewed unsafe assumptions and unproved equivalence.
+The current planner reports equivalence as unproved. The independent
+expectation check requires a trusted integration baseline outside the
+checkout. Use `gate --rust-coverage ... --rust-library-proofs ...` for
+the whole-library gate. Require each command to succeed.
+
+For JSON output, `scorecard`, `features reconcile` and `expectations` keep
+their reports on stdout and emit diagnostics on stderr as a JSON object
+with `command`, `exit_code` and `reasons`. Policy failures exit 1. An invalid
+input or replay mismatch exits 2. A report containing blockers can be the
+only output of a failed gate.
+
+### Generic replacements for the checks tracked in #309
+
+The following tests live under `rust/crates/contracts-cli/tests`. The
+pinned proof job runs the compiler-backed tests offline with the matching
+nightly extractor and both kernels. Each run creates its own consumer
+workspace. No external receipt is required.
+
+| Check | Command and input | Regression |
+| --- | --- | --- |
+| Profile selection, source and dependency inventory | `verify --manifest-path`, `--dependency-group`, then `scorecard` with all reports | `features_cli.rs` checks a benchmark, missing, duplicate and substituted dependency reports. |
+| Build projections and shard coverage | `features reconcile --replay --rust-limits` with ordered raw shards | `features_cli.rs` checks a repeated shard, a resealed compiler substitution and per-request counts after reuse. |
+| Compiler annotations and progress | `[rust_checks]` and `scorecard --rust-limits` | `features_cli.rs` checks missing concrete postconditions and protocol claims. |
+| Cache equality, budgets and release readiness | `scorecard --rust-cache-report --require-rust-budgets` and `--require-rust-complete` | `features_cli.rs` checks clean and warm equality, a budget overrun and an incomplete baseline. |
+| Artifact identities | `exec rust` and `scorecard --matrix` with `[rust_artifacts]` | `rust_boolean.sh` checks omitted, duplicate, corrupted and stale receipts and a missed object floor. `changes_to_optimized_mir_invalidate_the_correspondence` checks altered LLVM, instructions and optimized MIR. |
+| Derive expansion | `verify-macros --verify-expanded-mir` with `[proc_macros]` | `verify_macros_tests.rs` exercises probe generation and broken derives. |
+| Conditional compilation controls | `mutate --rust-group` with [`rust_mutations`](contracts-toml.md) and `--replay` | `rust_boolean.sh` checks a concrete counterexample, a broken baseline, a wrong obligation and a changed report. |
+| Requirements, mutations, approval and library closure | `inventory --workspace-coverage`, `expectations mutate --all-profiles --replay`, `expectations verify` and `gate` | `rust_boolean.sh` checks changed behavior, altered controls, missing approval and uncovered declarations. |
+
+Rust Boolean expectations generate single-row behavioral changes from
+live compiler evidence for the supported Boolean and integer-order
+predicates. Use [`rust_checks.expectations`](contracts-toml.md) to require
+specific IDs, integer rank parameters, zero comparisons and distinct row
+counts in every profile. The check in `rust_boolean.sh` changes each
+requirement independently. These controls do not recompile arbitrary source edits. Mutation
+campaigns for generated conversion methods, stateful protocols and
+general recursive callees remain outside that scope. Runtime tests
+and benchmarks remain separate checks and cannot grant proof credit.
 
 ---
 
@@ -616,7 +765,7 @@ contracts exec ebpf   --object <PATH> [--program <SECTION>] [--allowed-helper <I
 | `exec verify` | Re-verifies a sealed `PilotEvidenceReceipt` against live on-disk inputs across all **10 invalidation axes** (header, sidecar, harness, models, profile, compiler/flags, LLVM IR, ELF64 object, kernel digests, receipt seal). |
 | `exec matrix` | Evaluates the 5-stage executable coverage matrix (with optional clean-vs-incremental equivalence) and replays `ExecutableMatrix.antt` across both kernels (or schema-only with `--eval-only`). |
 | `exec rust --check-mir` | [Source and optimized MIR correspondence](rust-lowering.md) for the selected Cargo library, including generic instances, open obligations and dual-kernel replay. |
-| `exec rust` | Generic Rust M2 executable assurance across `rust-dev` and `rust-release` (LLVM IR, ELF64, x86-64, `#341` accounting, and optional dual-kernel AnTT certificate replay). |
+| `exec rust` | Rust M2 artifact accounting and [per-function lowering proofs](rust-lowering.md) for supported integer operations. Per-profile claims bind the compiler settings, source, MIR and observed artifacts. All end-to-end obligations stay open pending linked code validation. |
 | `exec ebpf` | Standalone fail-closed eBPF ELF64 (`EM_BPF = 247`) verifier checking bounded packet/context/stack accesses, bounded forward CFG / loop termination, deny-by-default BPF helper allowlists (`--allowed-helper`), and safe `EXIT` reachability, emitting a sealed `EbpfVerificationWitness`. |
 
 ---

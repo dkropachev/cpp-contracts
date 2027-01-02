@@ -1243,6 +1243,7 @@ mod tests {
                 proc_macros: Vec::new(),
                 mir_inventory: serde_json::Value::Null,
                 resolved_providers: Vec::new(),
+                codegen_outputs: Vec::new(),
                 instance_ids: None,
                 compiler_items: Vec::new(),
                 missing_error_sources: Vec::new(),

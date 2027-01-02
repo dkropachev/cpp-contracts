@@ -86,6 +86,15 @@ fn detect_container_runtime() -> Option<ContainerRuntime> {
 
 fn build_inventory_subcommand_args(args: &InventoryArgs, fmt: OutputFormat) -> Vec<String> {
     let mut sub = vec!["inventory".to_string()];
+    if let Some(path) = &args.workspace_coverage {
+        sub.extend(["--workspace-coverage".into(), path.display().to_string()]);
+    }
+    if let Some(digest) = &args.driver_sha256 {
+        sub.extend(["--driver-sha256".into(), digest.clone()]);
+    }
+    if args.rust_identities {
+        sub.push("--rust-identities".into());
+    }
     if args.all_profiles {
         sub.push("--all-profiles".to_string());
     }
@@ -258,6 +267,10 @@ pub fn run<W1: Write, W2: Write>(
             }
         });
 
+    if args.rust_identities && language != ProjectLanguage::Rust {
+        let _ = writeln!(err, "contracts inventory: --rust-identities requires a Rust workspace");
+        return ExitCode::ToolOrIntegrityError;
+    }
     let ctx = InventoryContext {
         cli,
         args,
@@ -598,6 +611,36 @@ fn run_cpp_inventory<W1: Write, W2: Write>(
     exit_code
 }
 
+fn rust_identities(
+    report: &contracts_frontend_rust::coverage::WorkspaceCoverageReport,
+) -> Result<Value, String> {
+    let mut profiles = BTreeMap::new();
+    for profile in &report.profiles {
+        let mut targets = BTreeMap::new();
+        for (hash, definition) in &profile.definitions {
+            let unit = profile.invocations.get(&definition.unit)
+                .ok_or_else(|| format!("missing compiler unit for {hash}"))?;
+            let id = contracts_frontend_rust::rust_definition_id(
+                &unit.crate_name, hash, &definition.name
+            ).map_err(|e| e.to_string())?;
+            let row = json!({
+                "unit": definition.unit, "source_file": definition.source_file,
+                "qualified_name": definition.name, "kind": definition.kind,
+            });
+            if targets.insert(id.clone(), row).is_some() {
+                return Err(format!("duplicate target {id} in {}", profile.id));
+            }
+        }
+        if profiles.insert(&profile.id, targets).is_some() {
+            return Err(format!("duplicate compiler profile {}", profile.id));
+        }
+    }
+    Ok(json!({
+        "kind": "rust-compiler-identities", "proof_status": ProofStatus::Unproved,
+        "inventory_sha256": report.fingerprint, "profiles": profiles,
+    }))
+}
+
 fn run_rust_inventory<W1: Write, W2: Write>(
     ctx: &InventoryContext<'_>,
     out: &mut W1,
@@ -726,7 +769,15 @@ fn run_rust_inventory<W1: Write, W2: Write>(
             );
             return ExitCode::ToolOrIntegrityError;
         }
-        if fmt == OutputFormat::Json {
+        if args.rust_identities {
+            let output = rust_identities(&report).and_then(|rows| {
+                serde_json::to_writer_pretty(&mut *out, &rows).map_err(|e| e.to_string())
+            });
+            if let Err(e) = output {
+                let _ = writeln!(err, "contracts inventory: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        } else if fmt == OutputFormat::Json {
             if let Ok(s) = to_pretty_canonical_json_string(&report) {
                 let _ = write!(out, "{s}");
             }

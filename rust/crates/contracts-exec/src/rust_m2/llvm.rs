@@ -1585,7 +1585,15 @@ pub fn lower_rust_llvm_body(
                                     rhs: Box::new(right),
                                 }
                             }
-                            "xor" => PreservationExpr::XorBits {
+                            "or" if flag_set.is_empty() => PreservationExpr::UnionBits {
+                                lhs: Box::new(left),
+                                rhs: Box::new(right),
+                            },
+                            "and" if flag_set.is_empty() => PreservationExpr::Mask {
+                                lhs: Box::new(left),
+                                rhs: Box::new(right),
+                            },
+                            "xor" if flag_set.is_empty() => PreservationExpr::XorBits {
                                 lhs: Box::new(left),
                                 rhs: Box::new(right),
                             },

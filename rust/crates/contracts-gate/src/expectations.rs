@@ -384,6 +384,7 @@ pub(crate) fn assess_inputs(
         .join("contracts.toml")
         .try_exists()
         .map_err(|err| err.to_string())?;
+    let mut required_tables = BTreeMap::new();
     if stage == Stage::Inventory || (present && configured) {
         let text = live.read_input(root, "contracts.toml")?;
         let config = contracts_schema::parse_config_str(&text).map_err(|e| e.to_string())?;
@@ -410,6 +411,11 @@ pub(crate) fn assess_inputs(
                     .as_str()
                     .ok_or("missing discovered sidecar digest")?;
                 live.record(path, hash.to_owned())?;
+            }
+        }
+        if matches!(stage, Stage::Mutate | Stage::Verify) {
+            if let Some(policy) = config.rust_checks {
+                required_tables = policy.expectations;
             }
         }
         reviews.current = Some(config.profiles);
@@ -450,6 +456,16 @@ pub(crate) fn assess_inputs(
         return Ok(out);
     }
     let inv = live.inventory(root)?;
+    for id in required_tables.keys() {
+        match inv.expectations.iter().find(|e| &e.id == id) {
+            Some(e) if matches!(e.binding, Binding::RustBoolean { .. }) => {
+                for profile in profiles.keys().filter(|p| !e.profiles.contains(p)) {
+                    out.gaps.push(format!("{id} missing required Rust table for {profile}"));
+                }
+            }
+            _ => out.gaps.push(format!("{id} missing required Rust predicate")),
+        }
+    }
     // Enforce scope at the common release boundary, including callers
     // that do not use the standalone CLI's --all-profiles option.
     if release {
@@ -739,7 +755,15 @@ pub(crate) fn assess_inputs(
                     continue;
                 }
                 if matches!(e.binding, Binding::RustBoolean { .. }) {
-                    match rust_boolean::check(root, rust, e, profile, prove, mutate) {
+                    match rust_boolean::check(
+                        root,
+                        rust,
+                        e,
+                        profile,
+                        prove,
+                        mutate,
+                        required_tables.get(&e.id),
+                    ) {
                         Ok((mut checked, conditional, required, detected)) => {
                             out.conditional |= conditional;
                             m.required_mutations += required;
@@ -858,6 +882,21 @@ pub(crate) fn assess_inputs(
             result["provenance"] = live.evidence_graph(root, e)?;
         }
         out.results.push(result);
+    }
+    if !required_tables.is_empty() {
+        for (metric, count) in [
+            ("satisfiable triggers", m.satisfiable),
+            ("non-vacuous observations", m.non_vacuous),
+            ("proved implications", m.implication_proved),
+            ("proved sources", m.source_proved),
+        ] {
+            if count != m.candidates {
+                out.gaps.push(format!(
+                    "require {metric} for every candidate, got {count}/{}",
+                    m.candidates
+                ));
+            }
+        }
     }
     inputs.verify_live()?;
     live.verify_live(root)?;

@@ -4,12 +4,78 @@
 The driver resolves the exact workspace package and library target from
 locked Cargo metadata, including a custom `[lib]` name. It rechecks the
 selection before executing the plan. The default profiles are `rust-dev`
-and `rust-release`. Each profile has
-its own build identity and result. The endpoint is the MIR that rustc
+and `rust-release`. Both `exec rust` and `exec rust --check-mir` combine the
+declared profile features with explicit `--features`, apply the profile cfgs
+and rustflags, and check the target triple against compiler output. When
+the Rust project declares profiles, select one or more of those names with
+`--profiles`. Two distinct names may select the same Cargo mode. The MIR
+receipt keys each build by its requested name and records its Cargo mode
+separately. Each profile has its own build identity and result. The endpoint is the MIR that rustc
 supplies to code generation. LLVM, object code, executable correctness,
 source contracts and progress remain separate obligations.
 
-## Run and replay
+## Checking an ordinary library build
+
+Run this command in the pinned proof image with the matching compiler wrapper.
+
+```sh
+contracts --root "$repo" --output "$out" exec rust \
+  --manifest-path "$repo/Cargo.toml" --package "$package" \
+  --profiles rust-dev,rust-release --json
+```
+
+The command resolves each declared Cargo profile, adds its cfgs, rustflags
+and features, and checks the extracted target triple. It reads the typed
+source and both MIR graphs during the same codegen run. The profile digest
+in the kernel input covers the build configuration, compiler evidence,
+claims and artifact hashes, including profiles with no semantic claims.
+
+Declare each package under [`rust_artifacts`](contracts-toml.md).
+`contracts scorecard` rebuilds every declared package from the root Cargo
+manifest and reruns both kernels, including packages with no lowering proofs.
+Every configured profile must occur exactly once with its configured flags.
+The comparison checks every definition's source and signature, extracted
+lowering, compiler settings, LLVM partition digest, symbol, object digest
+and instructions. Rustc provides the exact primary archive and LLVM
+partition paths. The verifier compares the full extraction digest, every
+LLVM partition and the entire rlib byte-for-byte even if no direct proof
+was emitted. To keep generated paths reproducible the verifier reserves
+the same private directory for a build request on each run. A pre-existing
+directory blocks the run. Direct proofs admit no call or drop edges.
+
+Each entry in `profiles[].source_to_optimized` identifies a directly emitted
+monomorphic Rust definition by its compiler identity, source digest, symbol
+and codegen units. The current adapter accepts safe, single-block integer
+AND, OR and XOR operations on two same-width arguments. It independently
+follows source parameter bindings and MIR local copies, moves, storage ends
+and return assignments. These operators act independently at each bit
+position. Each kernel checks equality for arbitrary Boolean input bits at
+each stage and for the composition from source to optimized MIR.
+
+For unoptimized 64-bit instances with one codegen unit and LTO off, the
+adapter also reads the compiler's LLVM partitions and the corresponding
+ELF function from the rlib. It checks the partition inventory, signature,
+layout and instruction semantics. The `llvm`, `object` and `source_object`
+theorems compare optimized MIR with LLVM, LLVM with the symbolic x86-64
+return value, and source with that return value. Each theorem is bound to
+the exact evidence. The CPU model assumes the baseline Linux x86-64 ABI.
+A missing direct emission, an unsupported form or a missing stage supplies
+no proof for that stage. A reported correspondence must replay in both
+kernels. The live negative control compiles a temporary Cargo library, checks
+its object correspondence and invalidates individual stages. In the pinned
+image with `CPP_CONTRACTS_DRIVER_BIN` set, run the following command.
+
+```sh
+cargo test --release --locked --manifest-path rust/Cargo.toml \
+  -p contracts-cli --lib changes_to_optimized_mir -- --ignored
+```
+
+The certificate covers the observed stages. Linking, inlining into other
+callers, runtime bindings and loaded code identity remain separate
+obligations. The scorecard retains every end-to-end obligation. Evaluation
+with `--eval-only` emits no semantic claims.
+
+## Run and replay the MIR inventory with `--check-mir`
 
 In the pinned proof image, use the compiler wrapper built from this checkout.
 The following commands check the [generic library](../tests/fixtures/mir-preservation)

@@ -37,6 +37,9 @@ pub struct RawDriverExtraction {
     pub events: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub mir_inventory: Value,
+    /// Exact rustc output paths for the selected crate, independent of claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codegen_outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proc_macros: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

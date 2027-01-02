@@ -32,6 +32,9 @@ pub struct FeatureSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RustDependency {
+    /// Explicitly checked during the Cargo build, with no import into the
+    /// parent. These verdicts never discharge parent calls.
+    pub compiled_only: bool,
     pub package: String,
     pub crate_name: String,
     pub provider: String,
@@ -70,6 +73,9 @@ pub struct RustBuild {
     pub target_ids: Vec<String>,
     /// Metadata from the same rustc definitions, in target_ids order.
     pub annotations: Vec<Option<contracts_frontend_rust::ContractMetadata>>,
+    /// Invocation spans for direct contract attributes. Inherited contracts
+    /// and derives do not introduce additional source declarations.
+    pub direct_contracts: std::collections::BTreeMap<String, contracts_ir::shared_ir::SourceSpan>,
     pub delegations: Vec<crate::rust_mir::delegations::Delegations>,
     /// Expected structured theorems reconstructed from the same compiler pass.
     pub structured: Vec<Option<crate::rust_mir::functional::StructuredObligation>>,

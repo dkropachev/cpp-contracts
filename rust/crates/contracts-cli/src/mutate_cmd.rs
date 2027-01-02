@@ -1,6 +1,8 @@
 //! `contracts mutate` — run systematic negative-control mutation suite and fail
 //! closed if ANY mutant survives.
 
+mod rust;
+
 use contracts_antt::AnTTRunner;
 use contracts_schema::{atomic_write_json, reject_symlink_ancestors, ExitCode, RunManager};
 use contracts_verify::{MutationSuite, VerificationEngine};
@@ -47,6 +49,13 @@ pub fn build_delegated_mutate_args(
         sub.push(map_path_to_container(out_path, repo_root, "--output")?);
     }
     sub.push("mutate".to_string());
+    if let Some(group) = &args.rust_group {
+        sub.extend(["--rust-group".into(), group.clone()]);
+        if let Some(path) = &args.replay {
+            sub.extend(["--replay".into(), map_path_to_container(path, repo_root, "--replay")?]);
+        }
+        return Ok(sub);
+    }
     sub.push("--suite".to_string());
     sub.push(args.suite.clone());
     sub.push("--seed".to_string());
@@ -161,6 +170,16 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
+    if let Some(group) = &args.rust_group {
+        return match rust::run(cli, args, &root, group, &toolchain, out) {
+            Ok(true) => ExitCode::Pass,
+            Ok(false) => ExitCode::GateFailed,
+            Err(reason) => {
+                let _ = writeln!(err, "rust_mutations.{group}: {reason}");
+                ExitCode::ToolOrIntegrityError
+            }
+        };
+    }
     let engine = VerificationEngine::new(AnTTRunner::new(toolchain));
     let suite = MutationSuite::new(args.suite.clone(), args.seed, args.target.clone());
     let report = match suite.run(&engine) {

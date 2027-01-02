@@ -295,3 +295,333 @@ fi
     );
     assert_eq!(fs::read_to_string(trace).unwrap(), "metadata\nbuild\n");
 }
+
+#[test]
+#[ignore = "requires the pinned proof image and CPP_CONTRACTS_DRIVER_BIN"]
+fn replay_requires_each_declared_dependency_and_enforces_live_budgets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_demo_workspace(root);
+    // A benchmark has its own rustc crate name but belongs to the parent.
+    // It must never count as another compiler-linked dependency.
+    fs::create_dir(root.join("app_crate/benches")).unwrap();
+    fs::write(
+        root.join("app_crate/benches/throughput.rs"),
+        "#[cpp_contracts_macros::contract(ensures(true))]\nfn main() { app_crate::run_app(); }\n",
+    )
+    .unwrap();
+    for package in ["app_crate", "core_crate"] {
+        let cargo = root.join(package).join("Cargo.toml");
+        let mut manifest = fs::read_to_string(&cargo).unwrap();
+        if !manifest.contains("[dependencies]") {
+            manifest.push_str("\n[dependencies]\n");
+        }
+        manifest
+            .push_str("cpp-contracts-macros = { path = \"/workspace/rust/contracts-macros\" }\n");
+        if package == "app_crate" {
+            manifest.push_str("\n[[bench]]\nname = \"throughput\"\nharness = false\n");
+        }
+        fs::write(cargo, manifest).unwrap();
+        let lib = root.join(package).join("src/lib.rs");
+        let source = fs::read_to_string(&lib).unwrap().replace(
+            "pub fn ",
+            "#[cpp_contracts_macros::contract(ensures(true))]\npub fn ",
+        );
+        fs::write(lib, source).unwrap();
+    }
+    assert!(Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::write(
+        root.join("contracts/boundaries.toml"),
+        include_str!("../../contracts-boundaries/tests/fixtures/native-boundaries.toml")
+            .replace("src/tls.cc", "app_crate/src/lib.rs")
+            .replace("whole-file", "symbol-scoped"),
+    )
+    .unwrap();
+    let manifest = root.join("contracts.toml");
+    let text = fs::read_to_string(&manifest).unwrap().replace(
+        "[features]",
+        "[features]\ntarget_kinds = [\"lib\", \"bench\"]",
+    ) + r#"
+[rust_dependencies.basic]
+package = "app_crate"
+profile = "rust-dev"
+dependencies = ["core_crate"]
+
+[rust_dependencies.extra]
+package = "app_crate"
+profile = "rust-dev"
+dependencies = ["core_crate"]
+features = ["codec_a"]
+no_default_features = true
+
+[rust_checks]
+deny_cleanup_only = true
+
+[budgets]
+max_cold_elapsed_ms = 600000
+max_warm_elapsed_ms = 60000
+max_peak_memory_kib = 4194304
+"#;
+    fs::write(&manifest, &text).unwrap();
+    let invoke = |args: &[&str], expected| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let command = [
+            "contracts",
+            "--container",
+            "never",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+        ];
+        let rc = run_with_io(command.iter().chain(args).copied(), &mut out, &mut err);
+        let diagnostic = String::from_utf8(err).unwrap();
+        assert_eq!(
+            rc,
+            expected,
+            "{args:?}: {diagnostic} {}",
+            String::from_utf8_lossy(&out)
+        );
+        (out, diagnostic)
+    };
+    let cargo = root.join("Cargo.toml");
+    let target = root.join("target");
+    let target = target.to_str().unwrap();
+    let verify = |output: &str, flags: &[&str]| {
+        let mut args = vec![
+            "--output",
+            output,
+            "verify",
+            "--manifest-path",
+            cargo.to_str().unwrap(),
+            "--target-dir",
+            target,
+            "--json",
+        ];
+        args.extend_from_slice(flags);
+        invoke(&args, ExitCode::Pass);
+    };
+    let workspace = root.join("workspace.json");
+    verify(
+        workspace.to_str().unwrap(),
+        &[
+            "--all-targets",
+            "--cargo-check",
+            "--check-error-sources",
+            "--profile",
+            "rust-dev",
+        ],
+    );
+    let basic = root.join("basic.json");
+    let extra = root.join("extra.json");
+    let basic = basic.to_str().unwrap();
+    let extra = extra.to_str().unwrap();
+    verify(basic, &["--dependency-group", "basic"]);
+    verify(extra, &["--dependency-group", "extra"]);
+    let receipt: Value = serde_json::from_slice(&fs::read(basic).unwrap()).unwrap();
+    assert!(receipt["rust_builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|build| {
+            build["target"] == serde_json::json!(["--bench", "throughput"])
+                && !build["target_ids"].as_array().unwrap().is_empty()
+        }));
+    let cache = root.join("cache.json");
+    let replay = |reports: &[&str], expected| {
+        let mut args = vec![
+            "scorecard",
+            "--verify",
+            workspace.to_str().unwrap(),
+            "--rust-target-dir",
+            target,
+            "--rust-cache-report",
+            cache.to_str().unwrap(),
+            "--require-rust-budgets",
+        ];
+        for report in reports {
+            args.extend(["--dep-verify", *report]);
+        }
+        invoke(&args, expected)
+    };
+    let (out, _) = replay(&[extra, basic], ExitCode::Pass);
+    let card: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(card["integrity"]["replay_equivalent"], true);
+    assert_eq!(card["trust"]["imported_verified_dependencies"], 1);
+    let baseline = root.join("baseline.json");
+    fs::write(&baseline, &out).unwrap();
+    let (_, error) = invoke(
+        &[
+            "scorecard",
+            "--verify",
+            workspace.to_str().unwrap(),
+            "--dep-verify",
+            basic,
+            "--dep-verify",
+            extra,
+            "--rust-target-dir",
+            target,
+            "--rust-cache-report",
+            cache.to_str().unwrap(),
+            "--baseline",
+            baseline.to_str().unwrap(),
+            "--fail-on-regression",
+            "--require-rust-complete",
+        ],
+        ExitCode::GateFailed,
+    );
+    let diagnostics: Value = serde_json::from_str(&error).unwrap();
+    assert_eq!(diagnostics["exit_code"], 1);
+    assert!(error.contains("SpecificationAdequacy") && error.contains("ExecutablePreservation"));
+    for (reports, reason) in [
+        (vec![], "expected 2"),
+        (vec![extra], "expected 2"),
+        (vec![basic, basic], "duplicate dependency"),
+        (
+            vec![workspace.to_str().unwrap(), extra],
+            "no matching report for rust_dependencies.basic",
+        ),
+    ] {
+        let (_, error) = replay(&reports, ExitCode::ToolOrIntegrityError);
+        assert!(error.contains(reason), "{error}");
+        let diagnostics: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(diagnostics["exit_code"], 2);
+    }
+    fs::write(
+        &manifest,
+        text.replace("max_warm_elapsed_ms = 60000", "max_warm_elapsed_ms = 1"),
+    )
+    .unwrap();
+    let (_, error) = replay(&[basic, extra], ExitCode::GateFailed);
+    assert!(
+        error.contains("rust-dev budget failed") && error.contains("warm.elapsed_ms"),
+        "{error}"
+    );
+    let metrics: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(metrics["rust-dev"]["budget"]["passed"], false);
+
+    fs::write(
+        &manifest,
+        text.replace(
+            "[rust_checks]",
+            "[rust_checks]\nmin_postconditions = 1\nmin_protocol_claims = 1\nmin_proved_protocols = 1\nmin_annotations = 1",
+        ),
+    )
+    .unwrap();
+    let (_, error) = replay(&[basic, extra], ExitCode::GateFailed);
+    assert!(error.contains("0 postconditions") && error.contains("0 protocol claims"));
+    assert!(error.contains("0 conditional protocol proofs") && error.contains("0 distinct annotations"));
+
+    fs::write(&manifest, &text).unwrap();
+    let shard = root.join("shard.json");
+    verify(
+        shard.to_str().unwrap(),
+        &[
+            "--feature-plan",
+            "--shard",
+            "1/1",
+            "--cargo-check",
+            "--check-error-sources",
+            "--profile",
+            "rust-dev",
+        ],
+    );
+    let limits = root.join("limits.json");
+    let reconcile = [
+        "features",
+        "reconcile",
+        "--profile",
+        "rust-dev",
+        "--report",
+        shard.to_str().unwrap(),
+        "--replay",
+        "--target-dir",
+        target,
+        "--rust-limits",
+        limits.to_str().unwrap(),
+    ];
+    fs::write(
+        &limits,
+        r#"[{"dimension":"safety","min_coverage_percent":100}]"#,
+    )
+    .unwrap();
+    let (out, _) = invoke(&reconcile, ExitCode::Pass);
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(report["limit_failures"], serde_json::json!([]));
+    assert_eq!(report["equivalence"], "unproved");
+    let mut complete = reconcile.to_vec();
+    complete.push("--require-complete");
+    let (out, _) = invoke(&complete, ExitCode::GateFailed);
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    assert!(report["limit_failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s
+            .as_str()
+            .unwrap()
+            .contains("feature equivalence is unproved")));
+    let mut duplicate = reconcile.to_vec();
+    duplicate.extend_from_slice(&["--report", shard.to_str().unwrap()]);
+    let (_, error) = invoke(&duplicate, ExitCode::ToolOrIntegrityError);
+    assert!(error.contains("rust-dev shard 1/2"), "{error}");
+    fs::write(
+        &manifest,
+        text.replace("[rust_checks]", "[rust_checks]\nfeature_shards.rust-dev = 2"),
+    )
+    .unwrap();
+    let (_, error) = invoke(&reconcile, ExitCode::ToolOrIntegrityError);
+    assert!(error.contains("rust-dev requires 2 feature shards"), "{error}");
+    fs::write(&manifest, &text).unwrap();
+    fs::write(
+        &limits,
+        r#"[{"dimension":"functional","min_coverage_percent":100}]"#,
+    )
+    .unwrap();
+    let (out, error) = invoke(&reconcile, ExitCode::GateFailed);
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    let failures = report["limit_failures"].as_array().unwrap();
+    let projections = report["projections"].as_array().unwrap();
+    assert_eq!(failures.len(), projections.len());
+    let cells = report["shards"][0]["cells"].as_array().unwrap();
+    let mut saw_reuse = false;
+    for projection in projections {
+        let request = &projection["request"];
+        let total = projection["builds"].as_array().unwrap().iter()
+            .filter_map(|b| b["source"]["target_count"].as_u64())
+            .sum::<u64>();
+        assert_eq!(projection["target_count"], total);
+        assert_eq!(projection["counts"]["functional"]["outstanding"], total);
+        let physical = cells.iter().find(|c| c["request"] == *request)
+            .and_then(|c| c["target_count"].as_u64()).unwrap_or_default();
+        if total > physical {
+            saw_reuse = true;
+            assert!(failures.iter().any(|s| s.as_str().unwrap().contains(
+                &format!("request {request} Functional 0/{total}")
+            )));
+        }
+    }
+    assert!(saw_reuse);
+    assert!(
+        error.contains("rust-dev shard 1/1 request 0 Functional"),
+        "{error}"
+    );
+
+    // Reseal a substituted compiler digest. The plan and all target counts
+    // are unchanged, so only reconstruction can detect the substitution.
+    let mut receipt: contracts_verify::VerificationReceipt =
+        serde_json::from_slice(&fs::read(&shard).unwrap()).unwrap();
+    receipt.rust_builds[0].compiler_sha256 = "0".repeat(64);
+    receipt.receipt_sha256 = receipt.compute_sha256().unwrap();
+    receipt.verify_integrity().unwrap();
+    fs::write(&shard, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let (_, error) = invoke(&reconcile, ExitCode::ToolOrIntegrityError);
+    assert!(error.contains("rust-dev shard 1/1"), "{error}");
+}
