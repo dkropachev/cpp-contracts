@@ -132,11 +132,21 @@ overflow-checks=true
         .flat_map(|p| p.mir_to_llvm.values())
         .filter(|r| matches!(r, Row::WordPaths { .. }))
         .count();
+    let object_count = receipt
+        .profiles
+        .iter()
+        .flat_map(|p| &p.llvm_to_machine)
+        .filter(|r| crate::exec_cmd::object::proved_code(r).is_some())
+        .count();
+    assert!(object_count > 0, "expected a complete, closed machine body");
     assert_eq!(
         certificate.dual_kernel.shown_theorems.len(),
-        1 + 2 * checked
+        1 + 2 * checked + object_count
     );
-    assert_eq!(certificate.dual_kernel.axioms_none_count, 1 + 2 * checked);
+    assert_eq!(
+        certificate.dual_kernel.axioms_none_count,
+        1 + 2 * checked + object_count
+    );
     for (i, p) in receipt.profiles.iter().enumerate() {
         assert_eq!(p.mir_to_llvm.len(), p.total_mir_functions);
         assert_eq!(p.executable_unproved_341, p.total_mir_functions);

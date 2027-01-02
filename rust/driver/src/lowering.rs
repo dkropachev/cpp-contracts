@@ -255,6 +255,56 @@ pub(super) fn outputs(tcx: TyCtxt<'_>) -> Json {
     Json::Arr(paths)
 }
 
+// Some optimized library functions do not have a supported MIR proof.
+// Preserve the compiler-resolved ABI and inlined definitions for a separate
+// LLVM-to-object obligation in those cases.
+pub(super) fn object_abi<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<&'static str> {
+    if body.arg_count != 2 {
+        return None;
+    }
+    let id = body.source.def_id();
+    let first = body.local_decls[Local::from_usize(1)].ty;
+    let second = body.local_decls[Local::from_usize(2)].ty;
+    let abi = if body.return_ty() == tcx.types.u64 && second == tcx.types.u64 {
+        let TyKind::Ref(_, inner, mode) = first.kind() else {
+            return None;
+        };
+        match inner.kind() {
+            TyKind::Slice(t) if !mode.is_mut() && *t == tcx.types.u64 => "slice",
+            TyKind::Dynamic(..) if mode.is_mut() => "dispatch",
+            _ => return None,
+        }
+    } else if tcx.opt_associated_item(id)?.trait_item_def_id()?
+        == tcx.lang_items().future_poll_fn()?
+    {
+        "poll"
+    } else {
+        return None;
+    };
+    Some(abi)
+}
+
+fn object_origin<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    let abi = object_abi(tcx, body)?;
+    let id = body.source.def_id();
+    Some(Json::obj(vec![
+        ("abi", Json::Str(abi.into())),
+        ("definition", Json::Str(tcx.def_path_hash(id).0.to_string())),
+        (
+            "inlined",
+            Json::Arr(
+                body.source_scopes
+                    .iter()
+                    .filter_map(|s| {
+                        let (callee, _) = s.inlined?;
+                        Some(Json::Str(tcx.def_path_hash(callee.def_id()).0.to_string()))
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
 pub(super) fn capture<'tcx>(
     tcx: TyCtxt<'tcx>,
     selected: Vec<(LocalDefId, usize)>,
@@ -328,6 +378,9 @@ pub(super) fn capture<'tcx>(
                 .args_iter()
                 .next()
                 .map(|local| body.local_decls[local].ty);
+            if let Some(origin) = object_origin(tcx, body) {
+                pair.insert("object_origin".into(), origin);
+            }
             let words = (1..=2).contains(&body.arg_count)
                 && body
                     .local_decls
@@ -363,7 +416,17 @@ pub(super) fn capture<'tcx>(
             pair.insert("inventory".into(), inventory);
             pair.insert("sites".into(), sites);
         }
-        pair.insert("settings".into(), settings(tcx));
+        let mut flags = settings(tcx);
+        if let Json::Obj(attrs) = &mut flags {
+            attrs.insert(
+                "always_inline".into(),
+                Json::Bool(matches!(
+                    tcx.codegen_fn_attrs(id).inline,
+                    rustc_hir::attrs::InlineAttr::Always
+                )),
+            );
+        }
+        pair.insert("settings".into(), flags);
         pair.insert(
             "optimized".into(),
             stage(tcx, body, "instance_mir", graph_mode()).unwrap_or(Json::Null),

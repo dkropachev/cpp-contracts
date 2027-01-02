@@ -588,7 +588,16 @@ pub(super) fn observe(
             continue;
         };
         let [def] = defs.as_slice() else {
-            return Err("missing or ambiguous LLVM instance".into());
+            // rustc can assign an always-inline callee a partition even
+            // though only its callers survive as LLVM definitions. Keep
+            // its MIR proof and leave its own LLVM and object rows open.
+            if defs.is_empty() && claim.settings["always_inline"] == true {
+                continue;
+            }
+            return Err(format!(
+                "missing or ambiguous LLVM instance {}",
+                claim.symbol
+            ));
         };
         let llvm = Llvm {
             partition_sha256: observed.partition_sha256s[&def.unit].clone(),

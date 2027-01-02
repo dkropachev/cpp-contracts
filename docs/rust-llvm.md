@@ -11,7 +11,7 @@ contracts --root "$repo" --output "$out" exec rust \
   --profiles rust-dev,rust-release --json
 ```
 
-Each certified profile contains two inventories.
+Each certified profile contains the following inventories.
 
 * `mir_to_llvm` has one entry per extracted definition keyed by rustc
   definition hash. A `pointwise` entry refers to the existing bitwise
@@ -25,6 +25,10 @@ Each certified profile contains two inventories.
   can receive proof credit. Instances with open interactions are
   conditional. Unmatched symbols remain unproved even if another
   instance of that definition has a proof.
+
+* [`llvm_to_machine`](rust-machine.md) pairs each compiler instance with
+  its x86-64 object result. A proof of an emitted body can stand on its
+  own while the earlier MIR step is still open.
 
 Successful execution means the reported proofs checked in both kernels.
 It gives no whole-library, linked-executable, progress or independent

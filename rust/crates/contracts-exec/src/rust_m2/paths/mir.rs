@@ -111,7 +111,7 @@ impl State<'_> {
                 "invalid unary MIR operand",
             )?;
             return Ok(Local::Word(match op {
-                "Not" => format!("(bit_xor {a} 18446744073709551615)"),
+                "Not" => bit("xor", &a, "18446744073709551615"),
                 "Neg" if v["type"] == "i64" => negate(&a),
                 _ => return Err("unknown MIR unary operator".into()),
             }));
@@ -139,9 +139,9 @@ impl State<'_> {
             "unsupported MIR operand type or size",
         )?;
         Ok(match op {
-            "BitXor" => Local::Word(format!("(bit_xor {a} {b})")),
-            "BitAnd" => Local::Word(format!("(bit_and {a} {b})")),
-            "BitOr" => Local::Word(format!("(bit_or {a} {b})")),
+            "BitXor" => Local::Word(bit("xor", &a, &b)),
+            "BitAnd" => Local::Word(bit("and", &a, &b)),
+            "BitOr" => Local::Word(bit("or", &a, &b)),
             "Shl" => Local::Word(shift("shl", &a, &b)?),
             "Shr" => Local::Word(shift(if unsigned { "lshr" } else { "ashr" }, &a, &b)?),
             "Lt" if unsigned => Local::Bool(format!("(ltb {a} {b})")),
