@@ -597,11 +597,17 @@ aggregate scorecard without profile records cannot serve as a Rust baseline.
 Regenerate the comparison data at the trusted integration revision.
 
 `--compact-rust-baseline` emits comparison-only JSON retaining the per-build
-totals and target digest. A failed workspace proof blocks publication even
-when the manifest omits `[rust_checks]`. A regular scorecard still reports
-the affected targets and exits with code 1. If the source or progress
-checker reports a tool error, replay exits with code 2 and leaves both
-the scorecard and cache report destinations untouched.
+totals and target digest. Both this option and `--require-rust-complete`
+require successful workspace source proofs even when the manifest omits
+`[rust_checks]`.
+Configuring that table also enforces source proofs on ordinary scorecards.
+
+Without the table, ordinary scorecards retain unproved and unsupported
+targets as outstanding obligations. Independent checks such as memory and
+specialization can still pass. A source or progress violation always fails
+the gate with code 1. If either checker reports a tool error, replay exits
+with code 2 and leaves both the scorecard and cache report destinations
+untouched.
 
 Keep `--rust-cache-report` and `--output` separate from each other and
 from every input file supplied to the scorecard. The CLI checks these

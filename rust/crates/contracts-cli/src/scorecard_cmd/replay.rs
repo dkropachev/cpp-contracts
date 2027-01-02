@@ -102,19 +102,24 @@ fn replay_dependencies(
 fn check_workspace(
     submitted: &VerificationReceipt,
     live: &VerificationReceipt,
-    policy: &RustChecks,
+    policy: Option<&RustChecks>,
     failures: &mut Vec<String>,
 ) -> Result<(), String> {
     compare(submitted, live)?;
-    failures.extend(rust_checks::workspace_failures(live, policy));
+    if let Some(policy) = policy {
+        failures.extend(rust_checks::workspace_failures(live, policy));
+    }
     // The receipt counter covers source errors only. A progress checker may
     // fail independently, including on an already unproved source target.
     let mut tool_error = live.tool_error_count != 0;
     for row in &live.verdicts {
-        if row.proof_status == ProofStatus::ToolError
-            || row.progress.outcome == ProofStatus::ToolError
-        {
-            tool_error = true;
+        let checker_failed = row.proof_status == ProofStatus::ToolError
+            || row.progress.outcome == ProofStatus::ToolError;
+        tool_error |= checker_failed;
+        // Even a partial scorecard must fail on a counterexample.
+        let violated = row.proof_status == ProofStatus::Violated
+            || row.progress.outcome == ProofStatus::Violated;
+        if checker_failed || (policy.is_none() && violated) {
             failures.push(format!(
                 "{} {} {} source={} progress={} {}",
                 live.profile,
@@ -183,9 +188,11 @@ pub(super) fn check(
         }
         Ok(engine)
     };
-    // The table adds project thresholds. Without it, failed source proofs
-    // must still block publication of a comparison baseline.
-    let policy = config.rust_checks.as_ref().cloned().unwrap_or_default();
+    // Ordinary scorecards can measure partial coverage. Baselines and the
+    // complete gate require source proofs even without a project policy.
+    let default_policy = (args.compact_rust_baseline || args.require_rust_complete)
+        .then(RustChecks::default);
+    let policy = config.rust_checks.as_ref().or(default_policy.as_ref());
     let mut measurements = BTreeMap::new();
     let mut budgets = BTreeMap::new();
     for name in config.profiles.keys() {
@@ -234,7 +241,7 @@ pub(super) fn check(
             )
         };
         let (live, cold) = run()?;
-        check_workspace(&submitted, &live, &policy, failures)?;
+        check_workspace(&submitted, &live, policy, failures)?;
         if require_memory {
             for build in &live.rust_builds {
                 let report = build.memory.as_ref().ok_or("missing Rust memory evidence")?;
@@ -364,7 +371,11 @@ mod tests {
             let live = VerificationReceipt::build("rust-source", "development", vec![row]).unwrap();
             live.verify_integrity().unwrap();
             let mut failures = vec!["earlier policy failure".to_string()];
-            let result = check_workspace(&live, &live, &RustChecks::default(), &mut failures);
+            let mut partial = Vec::new();
+            let result = check_workspace(&live, &live, None, &mut partial);
+            assert_eq!(result.is_err(), source != Violated);
+            assert!(partial[0].contains("test-target example::entry"));
+            let result = check_workspace(&live, &live, Some(&RustChecks::default()), &mut failures);
             assert_eq!(failures[0], "earlier policy failure");
             if source == Violated {
                 assert!(result.is_ok());
