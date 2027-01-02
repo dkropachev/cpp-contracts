@@ -3037,7 +3037,7 @@ pub(crate) fn expectation_conditions(
     if cfg.contract.ensures.is_empty()
         || !cfg.contract.invariants.is_empty()
         || !cfg.contract.ensures_on_throw.is_empty()
-        || !cfg.contract.modifies.is_empty()
+        || !matches!(cfg.contract.modifies.as_slice(), [] | [ModifiesTarget::Nothing])
         || !scalar(&cfg.return_type)
         || !cfg.params.iter().all(|p| scalar(&p.ty))
     {

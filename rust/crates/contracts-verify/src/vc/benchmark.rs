@@ -11,6 +11,8 @@
 //! exact input/field values and failing CFG path), and every `fixed` fixture MUST
 //! verify green with `0/0` dual-kernel AnTT receipts (zero false positives).
 
+pub mod mutations;
+
 use contracts_antt::{AnTTRunner, DualKernelVerdict};
 use contracts_frontend_cpp::{
     lower_cpp_file_to_cfg, CalleeContractSpec, CfgLowerOptions, CfgLoweredFunction,
@@ -184,9 +186,28 @@ pub fn discover_clang_driver() -> Result<PathBuf, VerifyError> {
     ))
 }
 
+fn well_typed_input(ty: &crate::vc::VcType, value: &crate::vc::ConcreteValue) -> bool {
+    use crate::vc::{ConcreteValue as V, VcType as T};
+    match (ty, value) {
+        (T::Bool, V::Bool { .. }) | (T::Pointer, V::Null | V::Ptr { .. }) => true,
+        (T::Int { .. } | T::Opaque { .. }, V::Int { value }) => {
+            value.parse::<i128>().is_ok_and(|v| v.to_string() == *value)
+        }
+        (T::Array { elem }, V::Array { entries, default }) => {
+            well_typed_input(elem, default)
+                && entries.iter().all(|(index, entry)| {
+                    index.parse::<i128>().is_ok_and(|i| i.to_string() == *index)
+                        && well_typed_input(elem, entry)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Independently verify that a concrete counterexample literally satisfies all VC
 /// premises and falsifies the unsimplified VC goal (`ModelEvalOutcome::ViolatesGoal`)
-/// with a non-empty failing CFG path.
+/// and reconstruct the entire witness from those exact bindings. The trace,
+/// clause, location and post-state are outputs of the VC, never trusted inputs.
 pub fn verify_counterexample_against_vc(
     vc: &VerificationCondition,
     cex: &ConcreteCounterexample,
@@ -195,28 +216,30 @@ pub fn verify_counterexample_against_vc(
         return false;
     }
     let mut model = ConcreteModel::new();
-    for (k, v) in &cex.inputs {
-        model.values.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &cex.field_inputs {
-        if vc.free_vars.contains_key(k) {
-            model.values.insert(k.clone(), v.clone());
+    for (name, ty) in &vc.free_vars {
+        let value = if let Some(field) = name.strip_prefix("field::") {
+            cex.field_inputs.get(&field.replace("::", "."))
+        } else {
+            cex.inputs.get(name).or_else(|| cex.intermediate_bindings.get(name))
+        };
+        let Some(value) = value else {
+            return false;
+        };
+        if !well_typed_input(ty, value) {
+            return false;
         }
-        let raw = format!("field::{}", k.replace('.', "::"));
-        model.values.insert(raw, v.clone());
+        model.values.insert(name.clone(), value.clone());
     }
-    for (k, v) in &cex.intermediate_bindings {
-        if vc.free_vars.contains_key(k) {
-            model.values.insert(k.clone(), v.clone());
-        }
+    if eval_vc_under_model(&vc.premises, &vc.goal, &vc.free_vars, &model)
+        != ModelEvalOutcome::ViolatesGoal
+    {
+        return false;
     }
-    if vc.free_vars.contains_key("this") && !model.values.contains_key("this") {
-        model
-            .values
-            .insert("this".to_string(), crate::vc::ConcreteValue::Ptr { addr: 1 });
-    }
-    eval_vc_under_model(&vc.premises, &vc.goal, &vc.free_vars, &model)
-        == ModelEvalOutcome::ViolatesGoal
+    let mut expected = crate::vc::solver::build_counterexample(vc, &model);
+    // Domain checkers add context to the human explanation. It has no
+    // evidentiary value. Compare every structured field, including outputs.
+    expected.explanation.clone_from(&cex.explanation);
+    expected == *cex
 }
 
 fn verify_any_refuted_vc_model(results: &[VcResult]) -> bool {

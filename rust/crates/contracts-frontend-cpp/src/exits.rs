@@ -74,11 +74,13 @@ pub fn check_streamed_abi(flags: &[String]) -> Result<(), CppFrontendError> {
 // Share compact bytes only for bodies which can be lowered without TU context.
 #[derive(Debug, PartialEq, Eq)]
 struct LiveDefinition {
+    root: Option<PathBuf>,
     qualified_name: String,
     body: Result<Vec<u8>, String>,
 }
 
 fn live_definition(
+    root: Option<&Path>,
     node: &Value,
     scope: &[String],
     contexts: &BTreeMap<String, String>,
@@ -97,6 +99,7 @@ fn live_definition(
         .map_err(|e| e.to_string())
         .and_then(|()| serde_json::to_vec(node).map_err(|e| e.to_string()));
     Some(std::sync::Arc::new(LiveDefinition {
+        root: root.map(Path::to_owned),
         qualified_name,
         body,
     }))
@@ -298,9 +301,12 @@ impl CppExitSummary {
         source_digest: &str,
     ) -> Result<contracts_ir::CfgFunction, CppFrontendError> {
         let node = self.matched_definition(target)?;
-        let options = crate::CfgLowerOptions::new()
+        // Clang can retain absolute paths in nested source spans. Canonicalize
+        // them against the extraction root before sealing the control flow.
+        let mut options = crate::CfgLowerOptions::new()
             .with_profile(profile)
             .with_source_sha256(source_digest);
+        options.repo_root = self.functional.definition.as_ref().and_then(|d| d.root.clone());
         crate::ir::cfg_lower::lower_definition(
             &node,
             &self.owner_file,
@@ -3338,6 +3344,7 @@ impl ExtractionOutput {
             for summary in self.summaries.values_mut().chain(definitions) {
                 if let Some(live) = &mut summary.functional.definition {
                     *live = std::sync::Arc::new(LiveDefinition {
+                        root: live.root.clone(),
                         qualified_name: live.qualified_name.clone(),
                         body: Err(error.to_string()),
                     });
@@ -3508,7 +3515,7 @@ fn walk_decl(
         advance_loc_and_collect_candidates(loc, cur_file, cur_line, false, &mut loc_candidates);
         if !skip_decls && node["isImplicit"] != true && is_supported_decl_kind(kind) {
             let live =
-                std::cell::LazyCell::new(|| live_definition(node, scope_stack, decl_ctx_names));
+                std::cell::LazyCell::new(|| live_definition(Some(root), node, scope_stack, decl_ctx_names));
             for (path, line, col, offset, is_macro) in &loc_candidates {
                 if path.starts_with(root) {
                     if let Some(blocks) = wanted.get(&(path.clone(), *line, *col, *offset)) {
@@ -4112,8 +4119,14 @@ fn walk_generated_decl(
                         matched_blocks.extend(blocks.iter().copied());
                     }
                 }
-                let live =
-                    std::cell::LazyCell::new(|| live_definition(node, scope_stack, decl_ctx_names));
+                let live = std::cell::LazyCell::new(|| {
+                    // A generated file can live under a separate build tree.
+                    // Strip only the root that leaves its complete logical path.
+                    let root = gen_abs_path.ancestors().find(|base| {
+                        gen_abs_path.strip_prefix(base) == Ok(Path::new(gen_relpath))
+                    });
+                    live_definition(root, node, scope_stack, decl_ctx_names)
+                });
                 for block in matched_blocks {
                     let id = &block.bind.id;
                     if poisoned.contains(id) {
@@ -4460,8 +4473,9 @@ mod tests {
     fn generated_and_ordinary_lowering_follow_the_same_live_body() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let file = "output.cc";
+        let file = "generated/output.cc";
         let path = root.join(file);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
         let mut target = target_block("answer()", "clang:answer", file, 1, 5, 4);
         target.bind.canonical_signature = "int () noexcept".into();
         let lower = |statement: &str| {

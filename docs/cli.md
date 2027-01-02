@@ -495,11 +495,28 @@ contracts --container never cpp vc-benchmark > benchmark.json
 contracts scorecard --verify verify-summary.json --vc-benchmark benchmark.json
 ```
 
-The importer verifies the report fingerprint, identities of all standard
-cases, counterexample records, fixed-case receipt metadata and totals.
+The scorecard importer checks the fingerprint, case identities, fixed-case
+receipt metadata and totals. It requires Clang to re-extract the standard
+programs and reproduce every credited refutation, including its failing path.
+It does not rerun the fixed-case kernels during import.
 The fingerprint detects stale data. It cannot authenticate a producer.
 Generate the report in the trusted CI job that consumes it. These rates
 measure the generic test suite and confer no production proof credit.
+
+To test the automatic mutation engine, run the separate controls twice
+with the same toolchain. Save the first command's output unchanged.
+
+```bash
+contracts --container never cpp vc-benchmark --mutations > controls.json
+contracts --container never cpp vc-benchmark --mutations --replay controls.json
+```
+
+The verifier builds five isolated C++ projects and discovers edits from each
+live definition. The controls cover detected and surviving edits, equivalent
+unreachable code, an invalid edit, an unsupported return type change, a
+compiler timeout and a changed header. Replay repeats extraction and compares
+the entire output byte for byte. These controls contribute no credit to the
+paired benchmark rate or to a target's mutation score.
 
 ### `expectations`
 
