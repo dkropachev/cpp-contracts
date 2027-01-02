@@ -640,25 +640,62 @@ code 1. Invalid input or a replay mismatch exits with code 2.
 
 ```json
 [
-  {"dimension":"safety", "min_coverage_percent":100},
-  {"dimension":"functional", "max_outstanding":0},
-  {"dimension":"progress", "max_outstanding":0},
+  {"dimension":"safety", "min_coverage_percent":100, "max_errors":0},
+  {"dimension":"functional", "min_unconditional_percent":90},
+  {"dimension":"functional", "per_build":true, "max_outstanding":0},
+  {"dimension":"progress", "max_outstanding":0, "max_conditional":0, "max_assumptions":0},
   {"dimension":"specification_adequacy", "max_outstanding":0},
   {"dimension":"executable_preservation", "max_outstanding":0}
 ]
 ```
 
-Each dimension may appear once. Percentages are integers from 0 to 100,
-evaluated on the exact fraction of proved and conditional results. Set
-`max_conditional` to bound how many of those results may depend on premises.
-These limits measure the supplied source profiles. Full release verification
-also requires external premise review, feature equivalence and performance
-evidence.
+Each dimension may appear once per scope. The default scope checks each
+configured profile independently. Use `"per_build":true` for a separate
+check on each compiler invocation in each profile. A missing, zero or
+inconsistent denominator fails the check. Counts use the complete inventory
+from live replay, including unannotated targets.
+
+| Limit | Measurement for the selected dimension |
+| --- | --- |
+| `min_coverage_percent` | Proved plus conditional as a fraction of all targets |
+| `min_unconditional_percent` | Proved without premises as a fraction of all targets |
+| `max_outstanding` | Targets without a discharged proof |
+| `max_conditional` | Targets proved under premises |
+| `max_assumptions` | Total boundary and scheduling premises, counted at every use |
+| `max_errors` | Outstanding results marked violated, unsupported or tool-error |
+
+Percentages use integer thresholds from 0 to 100 and exact fractions.
+All bounds include equality. A conditional proof may carry several premises.
+Allowing a premise grants no approval. Full release verification still
+requires independent review of accepted requirements against the trusted
+integration baseline, feature equivalence and executable evidence.
+
+To enforce timing as well, configure `max_cold_elapsed_ms` and
+`max_warm_elapsed_ms` under `[budgets]` in `contracts.toml` and request
+fresh measurements.
+
+```sh
+contracts --root "$PWD" scorecard --verify dev.json --verify release.json \
+  --rust-target-dir build/cargo-target --rust-limits limits.json \
+  --rust-cache-report cache.json --require-rust-budgets \
+  --baseline baseline.json --fail-on-regression --format json
+```
+
+With `--rust-limits`, the JSON report contains the sealed `scorecard`,
+one `limit_checks` entry per threshold and scope, any live `budget_checks`
+by profile and the optional baseline `comparison`. A percentage check gives
+the exact `actual` numerator, its `denominator` and the `required` percentage.
+A ceiling check gives the observed and required counts. A failed proof check
+identifies an affected compiler target in `example_target` when available.
+The wrapper can serve as a comparison baseline. Regenerate earlier Rust
+baselines from the trusted integration revision to include the new counters.
 
 Add `--rust-limits limits.json` to `features reconcile --replay` to enforce
 the same absolute thresholds as the workspace scorecard. Every planned
-request must pass independently. Each entry in `projections` sums the
-target counts and proof dimensions of its original compiler invocations,
+request must pass independently. Per-build limits apply once to each
+physical invocation and include its compiler digest in `limit_checks`.
+Each entry in `projections` sums the target counts and proof dimensions
+of its original compiler invocations,
 including those reused from other requests or shards. Dependency proofs
 stay within their original physical build groups. This does not establish
 equivalence for feature combinations outside the plan.

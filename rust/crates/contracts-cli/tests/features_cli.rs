@@ -549,12 +549,27 @@ max_peak_memory_kib = 4194304
     ];
     fs::write(
         &limits,
-        r#"[{"dimension":"safety","min_coverage_percent":100}]"#,
+        r#"[{"dimension":"safety","min_coverage_percent":100},
+            {"dimension":"safety","per_build":true,"max_errors":0}]"#,
     )
     .unwrap();
     let (out, _) = invoke(&reconcile, ExitCode::Pass);
     let report: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(report["limit_failures"], serde_json::json!([]));
+    let checks = report["limit_checks"].as_array().unwrap();
+    let builds = report["shards"][0]["builds"].as_u64().unwrap() as usize;
+    assert_eq!(
+        checks.len(),
+        report["projections"].as_array().unwrap().len() + builds
+    );
+    assert!(checks.iter().all(|row| row["passed"] == true));
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|row| row["metric"] == "max_errors")
+            .count(),
+        builds
+    );
     assert_eq!(report["equivalence"], "unproved");
     let mut complete = reconcile.to_vec();
     complete.push("--require-complete");
