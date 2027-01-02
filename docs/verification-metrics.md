@@ -213,6 +213,30 @@ evidence digest. Missing, repeated or unmatched target IDs fail the join.
 The report seal protects the supplied inventory. Establishing freshness and
 scope also requires replaying verification on the intended source and builds.
 
+### Replaying the compiler inventory
+
+The `rust-replay` CI job compiles two Cargo profiles with different
+definitions. It runs the reports in both orders and compares the
+clean and warm receipts for each run. After a successful test, open
+`rust-inventory/inventory.json` in the
+`contract-proof-rust-replay-<run-id>-<attempt>` artifact to see the
+compiler identities, targets, emitted instances, receipt digests and
+individual rejection diagnostics. These records cover the regression
+workspace. A production scorecard still requires fresh extraction from
+the production checkout.
+
+Run the same check in the pinned image with the built compiler wrapper.
+
+```sh
+mkdir -p build/rust-inventory
+CONTRACTS_RUST_INVENTORY_EVIDENCE="$PWD/build/rust-inventory" \
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_replay -- --ignored compiled_profiles_reconcile
+```
+
+### Reading a target
+
 Each target has five independent obligations. The JSON, table and Markdown
 outputs show applicability, status, assumptions and the matching kernel
 receipt digests and theorems. All five apply to every live definition.
