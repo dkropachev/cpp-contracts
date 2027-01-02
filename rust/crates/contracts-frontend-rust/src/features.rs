@@ -491,6 +491,30 @@ impl FeatureSpace {
         Self::from_packages(&specs, unstable, target, cargo_inputs)
     }
 
+    /// Decode one raw request in certification order without visiting any
+    /// preceding request. Bit zero enables Cargo defaults and bit i+1
+    /// selects the feature at position i.
+    pub fn request_at(&self, index: usize) -> Option<FeatureRequest> {
+        (index < self.requests).then(|| self.decode_request(index))
+    }
+
+    fn decode_request(&self, index: usize) -> FeatureRequest {
+        let mut bits = index >> 1;
+        FeatureRequest {
+            defaults: index & 1 != 0,
+            features: self
+                .axes
+                .iter()
+                .filter(|_| {
+                    let enabled = bits & 1 != 0;
+                    bits >>= 1;
+                    enabled
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Compute the exact transitive feature closure for a `FeatureRequest`.
     pub fn closure(&self, request: &FeatureRequest) -> Result<BTreeSet<String>, RustFrontendError> {
         let axis_set: BTreeSet<&str> = self.axes.iter().map(String::as_str).collect();
@@ -582,7 +606,8 @@ fn count_closed_sets(implications: &BTreeMap<String, Vec<String>>) -> usize {
 ///
 /// When `representatives_only` is `true`, yields one closed-set representative per
 /// candidate equivalence class (with `defaults = false` and explicit implied set).
-/// When `false`, yields all `2^(|axes| + 1)` raw `(defaults, features)` requests.
+/// When `false`, collects every request in [`FeatureSpace::request_at`] order.
+/// Use indexed access directly for large spaces.
 pub fn enumerate_requests(space: &FeatureSpace, representatives_only: bool) -> Vec<FeatureRequest> {
     if representatives_only {
         fn collect(
@@ -609,25 +634,9 @@ pub fn enumerate_requests(space: &FeatureSpace, representatives_only: bool) -> V
         collect(&space.implications, all, BTreeSet::new(), &mut out);
         out
     } else {
-        let mut out = Vec::with_capacity(space.requests);
-        let n = space.axes.len();
-        for mask in 0..space.requests {
-            let defaults = (mask >> n) != 0;
-            let features = space
-                .axes
-                .iter()
-                .enumerate()
-                .filter_map(|(i, axis)| {
-                    if (mask & (1usize << i)) != 0 {
-                        Some(axis.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            out.push(FeatureRequest { defaults, features });
-        }
-        out
+        (0..space.requests)
+            .map(|index| space.decode_request(index))
+            .collect()
     }
 }
 

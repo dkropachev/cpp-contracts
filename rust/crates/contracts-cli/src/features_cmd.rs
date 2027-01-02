@@ -901,8 +901,21 @@ pub fn run<W1: Write, W2: Write>(
     };
 
     let res = match &args.command {
-        FeaturesCommand::Certify { profile, expected, max_requests } => {
-            match certify::run(cli, &root, profile, expected.as_deref(), *max_requests, out) {
+        FeaturesCommand::Certify {
+            profile,
+            expected,
+            max_requests,
+            request_index,
+        } => {
+            match certify::run(
+                cli,
+                &root,
+                profile,
+                expected.as_deref(),
+                *max_requests,
+                request_index,
+                out,
+            ) {
                 Ok(true) => return ExitCode::Pass,
                 Ok(false) => return ExitCode::GateFailed,
                 Err(error) => Err(error),
