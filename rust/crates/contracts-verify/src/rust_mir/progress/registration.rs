@@ -1,5 +1,6 @@
 //! A local ordering property of normal Poll::Pending returns. Checking
 //! registration never discharges a wake, response, or termination goal.
+pub mod resolution;
 use super::*;
 use crate::model::TargetVerdict;
 use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex};
@@ -20,6 +21,18 @@ struct Block {
     ops: Vec<Vec<Value>>,
     call: Option<Call>,
     test: Option<usize>,
+    slot: Option<Slot>,
+    dispose: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slot {
+    state: String,
+    adt: String,
+    provider: String,
+    tag: usize,
+    field: usize,
 }
 
 #[derive(Deserialize)]
@@ -46,15 +59,11 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn read(raw: &'a RawRustFunction, facts: &'a Transfers) -> Option<Self> {
+    fn read(raw: &'a RawRustFunction, rows: &'a [Block]) -> Option<Self> {
         let mir = &raw.mir_safety;
         let flow = raw.synchronization.as_array()?;
-        let blocks: BTreeMap<_, _> = facts.blocks.iter().map(|b| (b.block, b)).collect();
-        if blocks.len() != facts.blocks.len()
-            || index(&mir["block_count"])? != blocks.len()
-            || facts.context == 0
-            || facts.context > raw.parameters.len()
-        {
+        let blocks: BTreeMap<_, _> = rows.iter().map(|b| (b.block, b)).collect();
+        if blocks.len() != rows.len() || index(&mir["block_count"])? != blocks.len() {
             return None;
         }
         let mut sites = BTreeMap::new();
@@ -67,7 +76,7 @@ impl<'a> Graph<'a> {
             }
         }
         // Reconstruct normal reachability from the separate synchronization CFG.
-        // A missing arm could conceal a Pending return with no registration.
+        // Missing arms can conceal an unregistered return or a lost wake.
         let mut predecessors = BTreeMap::from([(0, vec![])]);
         let mut stack = vec![0];
         while let Some(bb) = stack.pop() {
@@ -271,20 +280,7 @@ impl Trace {
         expected: Option<usize>,
         b: &Value,
     ) -> Option<usize> {
-        let mut arms = BTreeMap::new();
-        let mut edges = Vec::new();
-        for case in b["cases"].as_array()? {
-            let target = index(&case["target"])?;
-            if arms.insert(index(&case["value"])?, target).is_some() {
-                return None;
-            }
-            edges.push(target);
-        }
-        let otherwise = index(&b["otherwise"])?;
-        edges.push(otherwise);
-        if edges != Vec::<usize>::deserialize(&b["successors"]).ok()? {
-            return None;
-        }
+        let (arms, otherwise) = switch(b)?;
         match *self.locals.get(&test)? {
             Origin::Flag(flag) => Some(arms.get(&usize::from(flag)).copied().unwrap_or(otherwise)),
             Origin::Tag(state) => {
@@ -387,6 +383,7 @@ pub struct Registration {
     observation_sha256: String,
     context: usize,
     paths: BTreeMap<usize, Vec<Event>>,
+    slots: BTreeMap<usize, Slot>,
 }
 
 impl Registration {
@@ -409,13 +406,22 @@ impl Registration {
             return None;
         }
         let transfers = Transfers::deserialize(facts).ok()?;
-        let graph = Graph::read(raw, &transfers)?;
+        let graph = Graph::read(raw, &transfers.blocks)?;
         let context = transfers.context;
+        if context == 0 || context > raw.parameters.len() {
+            return None;
+        }
+        let mut slots = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for block in &transfers.blocks {
             for op in &block.ops {
                 if op.first()?.as_str()? == "pending" {
                     let path = graph.path(context, block.block)?;
+                    if let [_, _, Event::Guard(bb, _), ..] = path.as_slice() {
+                        if let Some(slot) = &graph.blocks.get(bb)?.slot {
+                            slots.insert(block.block, slot.clone());
+                        }
+                    }
                     paths.insert(block.block, path);
                 }
             }
@@ -436,6 +442,7 @@ impl Registration {
             observation_sha256,
             context,
             paths,
+            slots,
         };
         // Only store obligations for complete traces in the supported fragment.
         let project = observation.project(target)?;
@@ -456,6 +463,13 @@ impl Registration {
             if !matches!(path.as_slice(), [.., Event::Pending(bb), Event::Return(_)] if bb == block)
             {
                 return None;
+            }
+            if let Some(slot) = self.slots.get(block) {
+                if !matches!(path.as_slice(), [_, _, _, _, _, Event::Replace(_, _, tag, field, _, _), ..]
+                    if *tag == slot.tag && *field == slot.field && !slot.adt.is_empty() && !slot.provider.is_empty())
+                {
+                    return None;
+                }
             }
             let name = format!("pending_registration_{digest}_{block}");
             writeln!(text, "{}", theorem(path, self.context, &name)?).ok()?;
@@ -479,14 +493,47 @@ pub(in crate::rust_mir) fn attach<E: AnTTExecutor>(
     v: &mut TargetVerdict,
     engine: &VerificationEngine<E>,
 ) -> Result<(), VerifyError> {
-    let Some((_, project)) = Registration::prepare(raw, &v.target_id) else {
-        return Ok(());
-    };
+    if let Some((_, project)) = Registration::prepare(raw, &v.target_id) {
+        record(v, engine, project,
+            ". On normal Pending returns, the cloned context waker replaces the guarded field before the guard and then the prior value are dropped. Wake delivery remains open")?;
+    }
+    if let Some((_, project)) = resolution::Resolution::prepare(raw, &v.target_id) {
+        record(v, engine, project,
+            ". For the selected guarded variant, normal execution writes a different variant and drops the guard before waking exactly the displaced Some value. None skips wake. Delivery and reachability remain open")?;
+    }
+    Ok(())
+}
+
+fn record<E: AnTTExecutor>(
+    v: &mut TargetVerdict,
+    engine: &VerificationEngine<E>,
+    project: AnTTProjectInput,
+    summary: &str,
+) -> Result<(), VerifyError> {
     let receipt = engine.executor().execute(&project)?;
     check_project(&receipt, &project)?;
     v.theorem_names.extend(project.shown_theorems);
     v.conjunct_receipts.push(receipt);
-    v.diagnostic.get_or_insert_with(String::new).push_str(
-        ". On normal Pending returns, the cloned context waker replaces the guarded field before the guard and then the prior value are dropped. Wake delivery remains open");
+    v.diagnostic
+        .get_or_insert_with(String::new)
+        .push_str(summary);
     Ok(())
+}
+
+fn switch(b: &Value) -> Option<(BTreeMap<usize, usize>, usize)> {
+    let mut arms = BTreeMap::new();
+    let mut edges = Vec::new();
+    for case in b["cases"].as_array()? {
+        let target = index(&case["target"])?;
+        if arms.insert(index(&case["value"])?, target).is_some() {
+            return None;
+        }
+        edges.push(target);
+    }
+    let otherwise = index(&b["otherwise"])?;
+    edges.push(otherwise);
+    if edges != Vec::<usize>::deserialize(&b["successors"]).ok()? {
+        return None;
+    }
+    Some((arms, otherwise))
 }

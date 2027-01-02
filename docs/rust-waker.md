@@ -431,3 +431,41 @@ RUSTC_RECEIPT_DRIVER=/path/to/cpp-contracts-rustc-driver \
   cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
   --test rust_registration -- --ignored --nocapture
 ```
+
+## Checking notification after publication
+
+The source verifier can check a producer that acquires a standard mutex
+guard over an enum with one direct `Option<Waker>` field. The local
+obligation starts when the guard factory returns and the protected value
+has the variant containing that field. It covers two ways to remove the
+registration.
+
+- Take the guarded enum with `mem::take`, test the returned discriminant
+  and move the field out of the selected variant.
+- Test the discriminant through the guard and call `Option::take` on
+  the matching mutable field.
+
+The verifier checks both possible contents of the displaced option. The
+producer must write a different variant through the same guard and drop
+that guard. For `Some`, the producer must move the stored waker into
+exactly one direct `Waker::wake` call. For `None`, it must skip the
+call. Both paths must reach a common normal return or go back to a block
+on the guard's unique incoming path. A join after the wake is insufficient
+because the shared code could issue another wake.
+
+The two kernels check the ordering, operand identities and variant change.
+Look for `obligations.waker_resolution_` among the target's conjuncts.
+Each build records the resolver paths in `resolutions` and the poll paths
+in `registrations`. Where a unique slot exists, compare the declaration,
+provider, concrete type fingerprint, discriminant and field within that
+build. Equal descriptors establish a common field definition. They cannot
+establish that a caller used the same mutex or that the field retained
+its value between the two calls.
+
+This result assumes normal execution, including normal returns from any
+payload clone and previous-state destructor. It covers direct calls on
+the checked paths. Callbacks, the meaning of the new variant, selection
+of a particular slot, iteration coverage, unwinding, cancellation, eventual
+delivery and scheduling remain separate obligations. The theorem adds no
+credit to safety, functional or progress counts. The registration test
+above exercises both forms, including repeated polls and changed producers.

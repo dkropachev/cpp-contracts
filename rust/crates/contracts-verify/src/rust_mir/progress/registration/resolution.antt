@@ -1,0 +1,45 @@
+from Prim.Native.Nat use ℕ, ◌<◌
+
+-- Operands are compiler origin locals. The two ways to displace an
+-- optional waker have distinct observation orders.
+pub data Removal : Type 0 where
+  borrowed : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Removal
+  byValue : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Removal
+
+pub data Acquired : ℕ → ℕ → ℕ → ℕ → Removal → Type 0 where
+  takeField : (view tag field signal check take : ℕ) →
+    Acquired view tag field signal
+      (borrowed check view tag take view tag field signal)
+  moveField : (view tag field signal take old check moveBlock : ℕ) →
+    Acquired view tag field signal
+      (byValue take view old check old tag moveBlock old tag field signal)
+
+pub data Exit : Type 0 where
+  returned : ℕ → Exit
+  repeated : ℕ → Exit
+
+pub data Fork : Type 0 where
+  checkBoth : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Exit → ℕ → ℕ → Exit → Fork
+
+-- The Some branch moves the contained Waker into wake. The None
+-- branch skips the call. Both resume at the same endpoint.
+pub data Notified : ℕ → Fork → Type 0 where
+  exact : (signal check moveBlock waker call : ℕ) → (endPoint : Exit) →
+    Notified signal (checkBoth check signal moveBlock signal waker call waker endPoint check signal endPoint)
+
+pub data Changed : ℕ → ℕ → Type 0 where
+  greaterTag : (a b : ℕ) → a < b → Changed a b
+  smallerTag : (a b : ℕ) → b < a → Changed a b
+
+pub data Path : Type 0 where
+  resolve : ℕ → ℕ → ℕ → ℕ → ℕ → Removal →
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Fork → Path
+
+-- The second borrow, previous state drop and assignment refer to
+-- the same guard. Its explicit drop precedes the Option branch.
+pub data Resolves : ℕ → ℕ → Path → Type 0 where
+  beforeWake : (tag field enter guard a view b place destroy write next unlock signal : ℕ) →
+    {removal : Removal} → {fork : Fork} →
+    Acquired view tag field signal removal → Changed tag next → Notified signal fork →
+    Resolves tag field (resolve enter guard a guard view removal
+      b guard place destroy place write place next unlock guard fork)

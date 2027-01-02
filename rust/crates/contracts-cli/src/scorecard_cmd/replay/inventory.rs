@@ -118,6 +118,7 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
             Some(_) if a.registrations.get(id) != b.registrations.get(id) => {
                 "changed pending registration"
             }
+            Some(_) if a.resolutions.get(id) != b.resolutions.get(id) => "changed waker resolution",
             Some(j) if a.delegations[j] != b.delegations[i] => "changed call or drop evidence",
             Some(_) => continue,
         };

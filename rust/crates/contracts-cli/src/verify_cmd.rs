@@ -943,6 +943,17 @@ pub(crate) fn rust_build_evidence(
                 .map(|r| (u.id.clone(), r))
             })
             .collect(),
+        resolutions: extraction
+            .units
+            .iter()
+            .filter_map(|u| {
+                contracts_verify::rust_mir::progress::registration::resolution::Resolution::extract(
+                    &raw.functions[u.function_index],
+                    &u.id,
+                )
+                .map(|r| (u.id.clone(), r))
+            })
+            .collect(),
         structured: extraction
             .units
             .iter()
