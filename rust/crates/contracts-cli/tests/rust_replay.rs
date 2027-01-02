@@ -1,5 +1,7 @@
 //! Exercise the pinned driver and both kernels. Every mutation starts with a
 //! complete, freshly compiled workspace and is sealed again before replay.
+#[path = "../../contracts-gate/tests/support/dimensions.rs"]
+mod dimensions;
 #[path = "rust_replay/poll_state.rs"]
 mod poll_state;
 
@@ -1239,4 +1241,50 @@ pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
             name
         );
     }
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn reconcile_live_dimensions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_workspace(root);
+    let file = root.join("src/lib.rs");
+    fs::write(
+        &file,
+        fs::read_to_string(&file).unwrap()
+            + r#"
+#[contract(ensures(true))]
+pub async fn waiting() {
+    std::future::pending::<()>().await;
+}
+#[contract(exits(unwind))]
+pub async fn may_unwind() {
+    std::future::pending::<()>().await;
+}
+"#,
+    )
+    .unwrap();
+    let verify = || {
+        let args = [
+            "verify",
+            "--manifest-path",
+            "Cargo.toml",
+            "--profile",
+            "instrumented",
+            "--all-targets",
+            "--target-dir",
+            "target",
+            "--cache-dir",
+            "proofs",
+            "--json",
+        ];
+        let report: VerificationReceipt =
+            serde_json::from_value(contracts(root, &args).unwrap()).unwrap();
+        report.verify_integrity().unwrap();
+        report
+    };
+    let clean = verify();
+    assert_eq!(clean, verify());
+    dimensions::check(clean);
 }
