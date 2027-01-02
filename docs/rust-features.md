@@ -8,6 +8,73 @@ All other targets, including Linux AArch64 and 32-bit targets, and the
 unstable features listed below require separate checks.
 General driver coverage and executable preservation remain open.
 
+The planner distinguishes a guard on an item from a guard on an attribute.
+For example, `#![cfg_attr(test, allow(dead_code))]` changes a lint during
+tests. Features used by later library items still belong in the plan.
+Only the compiled partition can establish equivalence between requests.
+
+## Certify a compiled partition
+
+Run these commands from a Rust workspace with a lockfile and a declared
+`contracts.toml` profile. Use the pinned compiler driver and both AnTT
+kernels. Keep the checkout, scratch path, profile and toolchain fixed.
+Repeat for each profile and target.
+
+```sh
+contracts --format json --output build/certification features certify --profile rust-dev
+contracts --format json features certify --profile rust-dev \
+  --expected build/certification/feature-partition.json
+```
+
+The universe includes every package-qualified axis after explicit
+`[features].exclude` entries and one independent switch for Cargo defaults.
+Profile features and cfgs apply to every invocation. The default selector
+builds libraries. Set `[features].target_kinds` to include binaries,
+examples and benchmarks. Cargo resolves required features, the dependency
+graph and target-specific edges jointly for the selected packages. The
+driver checks the actual target triple, cfgs and compiler identities.
+By default certification includes every workspace package that provides
+a selected target kind. A package can load a module under a project source
+root even when both its manifest and entry point are elsewhere. To certify
+a smaller declared universe set `[features].packages` explicitly. Include
+every package with a manifest or selected target inside a declared source
+root. Nested source directories use the nearest matching package or target.
+Each project source root must exist. A complete run must
+observe each declared source root in at least one fresh rustc source map.
+Partial reports list any `unobserved_source_roots`.
+Implicit test harnesses built by Cargo for `--benches` remain in the graph
+and artifact checks. Only explicitly selected targets enter source replay.
+
+The checker keeps a conservative denominator. Declared incompatibilities,
+failed builds and unknown combinations cannot remove requests. If the raw
+count exceeds `max_builds_per_profile`, the command first reports the full
+gap without compiling any request. Use `--max-requests 2` to check a bounded
+prefix within that budget, starting with defaults off and on. Repeat the
+same bound when replaying that evidence.
+
+For each examined selection the command builds from scratch with pinned
+Cargo and a fresh rustc extraction. The report records the invocation,
+resolved graph, digests of all compiled artifacts, compiler identities,
+codegen instances, source obligations and proof receipts. Requests share a
+class only when all compiled and proof evidence agrees exactly. Each member
+also has to pass its own proof checks. A class never gives credit to an
+unexamined selection. `--expected` repeats the work and compares every
+field, including membership and totals. Replay also requires matching
+source receipts after rechecking with the in-process AnTT project cache
+warmed by the fresh run. Each request starts with its own empty cache. Cargo incremental compilation stays disabled.
+Even an incidental change to a compiled byte can invalidate the comparison.
+
+`configuration_coverage_complete` requires unconditional safety, functional
+and progress proofs for every in-scope definition of every raw request.
+Missing or unsupported definitions, unmatched codegen instances, open
+dependencies and conditional proofs leave a gap. `uncovered` includes
+`unexamined`. The command returns 0 for complete configuration coverage,
+1 for a remaining gap and 2 on tool failure or stale evidence. A failed
+build stops enumeration and leaves that selection and the rest uncovered.
+The per-class scorecard tracks adequacy and executable preservation
+separately. Neither artifact identity nor configuration coverage grants
+those claims or supplies independent human approval.
+
 ## Enumerate requests
 
 Each feature declared by a selected package has a switch. Cargo's default
@@ -27,12 +94,11 @@ export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=
 export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
 ```
 
-Feature-space enumeration, Cargo feature-partition resolution, and matrix
-verification live natively in `contracts-frontend-rust`:
+Inspect the feature space and candidate jobs before compiling. The plan
+alone cannot establish configuration coverage.
 
 ```sh
-# Inspect the Scylla Rust driver feature domain and matrix jobs
-contracts --root /path/to/driver scylla run matrix --verifier . --run-id local-001
+contracts --root /path/to/workspace --format json features plan --profile dev
 ```
 
 The unstable Cargo feature axes explicitly excluded from the stable domain are:

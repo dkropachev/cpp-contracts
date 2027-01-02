@@ -885,7 +885,7 @@ fn compiler_digest(
     .map_err(|e| format!("failed to bind compiler evidence for {}: {e}", raw.crate_name))
 }
 
-fn rust_build_evidence(
+pub(crate) fn rust_build_evidence(
     extraction: &contracts_frontend_rust::RustExtractionReport,
     pinned: &PinnedDriver,
     dcfg: &DriverConfig,

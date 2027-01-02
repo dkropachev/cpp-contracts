@@ -428,6 +428,31 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
     Json::Obj(rows)
 }
 
+fn in_inventory(tcx: TyCtxt<'_>, local: LocalDefId) -> bool {
+    tcx.mir_keys(()).contains(&local)
+        || matches!(
+            tcx.def_kind(local),
+            DefKind::Fn
+                | DefKind::AssocFn
+                | DefKind::Ctor(..)
+                | DefKind::AssocConst { .. }
+                | DefKind::Macro(_)
+                | DefKind::GlobalAsm
+        )
+}
+
+/// Use exactly the coverage inventory, independently of scalar lowering.
+/// An unsupported item must remain a gap in the compiled feature partition.
+pub(super) fn definition_ids(tcx: TyCtxt<'_>) -> Json {
+    Json::Obj(tcx.iter_local_def_id()
+        .filter(|&local| in_inventory(tcx, local))
+        .map(|local| {
+            let def = local.to_def_id();
+            (id(tcx, def), Json::Str(name(tcx, def)))
+        })
+        .collect())
+}
+
 pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
     let mut definitions = Vec::new();
     let nested = nested_bodies(tcx);
@@ -502,17 +527,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                 }
             }
         }
-        if tcx.mir_keys(()).contains(&local)
-            || matches!(
-                tcx.def_kind(local),
-                DefKind::Fn
-                    | DefKind::AssocFn
-                    | DefKind::Ctor(..)
-                    | DefKind::AssocConst { .. }
-                    | DefKind::Macro(_)
-                    | DefKind::GlobalAsm
-            )
-        {
+        if in_inventory(tcx, local) {
             let mut row = definition(tcx, local, &trait_contracts, &extern_contracts, &nested);
             if let Some(frames) = coroutines.remove(&local) {
                 let Json::Obj(fields) = &mut row else {

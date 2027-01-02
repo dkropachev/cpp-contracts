@@ -1560,7 +1560,9 @@ fn probe_workspace_root(manifest: &Path, tc: &str) -> Result<PathBuf, RustFronte
         .ok_or_else(|| RustFrontendError::Feature("cargo metadata missing `workspace_root`".into()))
 }
 
-type ArtifactReconcileKey = (String, String, Vec<String>, Vec<String>, String, bool, bool);
+// A single Cargo invocation can emit a library and its test harness.
+type ArtifactIdentity = (String, String, Vec<String>, bool);
+type ArtifactReconcileKey = (ArtifactIdentity, Vec<String>, String, bool, bool);
 
 fn artifact_key(
     package_id: &str,
@@ -1568,13 +1570,12 @@ fn artifact_key(
     kind: &[String],
     features: &[String],
     profile: &CargoUnitProfile,
+    test_mode: bool,
 ) -> ArtifactReconcileKey {
     let mut sorted_features = features.to_vec();
     sorted_features.sort();
     (
-        package_id.to_string(),
-        crate_name.to_string(),
-        kind.to_vec(),
+        (package_id.to_string(), crate_name.to_string(), kind.to_vec(), test_mode),
         sorted_features,
         profile.opt_level.clone(),
         profile.debug_assertions,
@@ -1589,6 +1590,18 @@ fn unit_reconcile_key(unit: &CargoUnit) -> ArtifactReconcileKey {
         &unit.target.kind,
         &unit.features,
         &unit.profile,
+        unit.mode == "test",
+    )
+}
+
+fn observed_key(a: &CargoArtifactRecord) -> ArtifactReconcileKey {
+    artifact_key(
+        &a.package_id,
+        &a.crate_name,
+        &a.kind,
+        &a.features,
+        &a.profile,
+        a.profile.extra.get("test") == Some(&Value::Bool(true)),
     )
 }
 
@@ -1603,13 +1616,14 @@ pub fn check_artifacts(
 
     let mut observed: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
     for a in artifacts {
-        let key = artifact_key(&a.package_id, &a.crate_name, &a.kind, &a.features, &a.profile);
+        let key = observed_key(a);
         *observed.entry(key).or_insert(0) += 1;
     }
 
     let mut expected: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
     for unit in &graph.units {
-        if unit.mode == "build" {
+        // Cargo can emit an ordinary library and its test harness in one build.
+        if matches!(unit.mode.as_str(), "build" | "test") {
             *expected.entry(unit_reconcile_key(unit)).or_insert(0) += 1;
         }
     }
@@ -1621,21 +1635,21 @@ pub fn check_artifacts(
     }
 
     let mut roots: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
-    let mut root_identities: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
+    let mut root_identities: BTreeSet<ArtifactIdentity> = BTreeSet::new();
     for &idx in &graph.roots {
         let unit = graph.units.get(idx).ok_or_else(|| {
             RustFrontendError::Feature(format!("invalid Cargo root index {idx}"))
         })?;
         let key = unit_reconcile_key(unit);
-        root_identities.insert((key.0.clone(), key.1.clone(), key.2.clone()));
+        root_identities.insert(key.0.clone());
         *roots.entry(key).or_insert(0) += 1;
     }
 
     let mut selected: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
-    let mut selected_identities: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
+    let mut selected_identities: BTreeSet<ArtifactIdentity> = BTreeSet::new();
     for a in artifacts.iter().filter(|a| a.selected) {
-        let key = artifact_key(&a.package_id, &a.crate_name, &a.kind, &a.features, &a.profile);
-        selected_identities.insert((key.0.clone(), key.1.clone(), key.2.clone()));
+        let key = observed_key(a);
+        selected_identities.insert(key.0.clone());
         *selected.entry(key).or_insert(0) += 1;
     }
 
