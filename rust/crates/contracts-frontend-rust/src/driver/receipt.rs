@@ -52,6 +52,9 @@ pub struct RawDriverExtraction {
     /// Crate names and rustc hashes loaded while checking dependency imports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_providers: Vec<(String, String)>,
+    /// Every definition from the compiler inventory, before proof lowering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_ids: Option<BTreeMap<String, String>>,
     /// Symbol and DefPathHash pairs observed in this rustc session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_ids: Option<Vec<(String, String)>>,

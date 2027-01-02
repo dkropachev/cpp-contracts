@@ -7862,7 +7862,8 @@ impl ExtractCallbacks {
                 Json::Arr(vec![Json::Str(name), Json::Str(hash)])
             }).collect())));
         }
-        if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some() {
+        let verify_inventory = env::var_os("CPP_CONTRACTS_RUST_VERIFY_INVENTORY").is_some();
+        if !self.coverage && (verify_inventory || env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some()) {
             payload_fields.push(("compiler_items", compiler_items::collect(tcx)));
         }
         if let Some(inventory) = inventory {
@@ -7870,6 +7871,9 @@ impl ExtractCallbacks {
         }
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_SPECIALIZATIONS").is_some() {
             payload_fields.push(("specializations", dispatch::inventory(tcx)));
+        }
+        if !self.coverage && verify_inventory {
+            payload_fields.push(("definition_ids", coverage::definition_ids(tcx)));
         }
         if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_VERIFY_INSTANCES").is_some() {
             payload_fields.push(("instance_ids", coverage::instance_ids(tcx)));
@@ -7964,6 +7968,18 @@ fn main() {
         || (!is_primary && !coverage && !joint && !is_verified_dep)
     {
         pass_through(actual_rustc, rustc_args);
+    }
+
+    // Cargo --benches may build implicit lib/bin test harnesses alongside
+    // explicit bench targets. When requested, extract only the latter in
+    // test mode. The caller reconciles each production unit against Cargo.
+    if let Some(paths) = env::var_os("CPP_CONTRACTS_RUST_BENCH_PATHS") {
+        if rustc_args.iter().any(|arg| arg == "--test") {
+            let cwd = env::current_dir().expect("expected Cargo working directory");
+            if !env::split_paths(&paths).any(|src| rustc_args.iter().any(|arg| cwd.join(arg) == src)) {
+                pass_through(actual_rustc, rustc_args);
+            }
+        }
     }
 
     // The coverage build and explicit proc-macro verification also extract proc-macro crates.

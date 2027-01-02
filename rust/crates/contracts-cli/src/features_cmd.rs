@@ -2,6 +2,8 @@
 //! minimal sound build-plan generator, and consumer/user-specific verification
 //! slicer (`#185`, `#339`).
 
+mod certify;
+
 use contracts_frontend_rust::{
     build_feature_interference_matrix, extract_consumer_features_from_manifest,
     plan_feature_builds, shrink_verification_for_usage, FeatureBuildPlan,
@@ -36,7 +38,14 @@ struct CargoMetaPkg {
     id: String,
     manifest_path: PathBuf,
     dependencies: Vec<CargoMetaDep>,
+    targets: Vec<CargoMetaTarget>,
     features: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct CargoMetaTarget {
+    src_path: PathBuf,
+    kind: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,11 +93,89 @@ fn default_features_config() -> FeaturesConfig {
     }
 }
 
+impl CargoMetaTarget {
+    fn selected(&self, kinds: &[String]) -> bool {
+        self.kind.iter().any(|kind| match kind.as_str() {
+            "lib" | "rlib" | "staticlib" | "cdylib" | "dylib" | "proc-macro" => {
+                kinds.is_empty() || kinds.iter().any(|k| k == "lib" || k == "proc-macro")
+            }
+            _ => kinds.contains(kind),
+        })
+    }
+}
+
+// A package can load code below its manifest through an entry point
+// elsewhere. Both the manifest and every selected target path contribute
+// to inference. Keep all candidates when multiple packages overlap.
+fn source_packages(
+    root: &Path,
+    packages: &[CargoMetaPkg],
+    sources: &[String],
+    kinds: Option<&[String]>,
+) -> Result<BTreeSet<String>, String> {
+    let mut owners: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for package in packages {
+        let manifest = package
+            .manifest_path
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve manifest for {}: {e}", package.name))?;
+        let dir = manifest
+            .parent()
+            .ok_or("package manifest has no directory")?;
+        for target in package
+            .targets
+            .iter()
+            .filter(|t| kinds.is_none_or(|k| t.selected(k)))
+        {
+            owners
+                .entry(dir.to_owned())
+                .or_default()
+                .insert(package.name.clone());
+            // Cargo may preserve ".." in a custom [lib].path.
+            if let Ok(src) = target.src_path.canonicalize() {
+                if let Some(parent) = src.parent() {
+                    owners
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .insert(package.name.clone());
+                }
+                owners.entry(src).or_default().insert(package.name.clone());
+            }
+        }
+    }
+    let mut inferred = BTreeSet::new();
+    for source in sources {
+        let path = root
+            .join(source)
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve source root {source}: {e}"))?;
+        let mut matches = owners
+            .iter()
+            .filter(|(p, _)| p.starts_with(&path))
+            .peekable();
+        if matches.peek().is_some() {
+            for (_, names) in matches {
+                inferred.extend(names.iter().cloned());
+            }
+        } else if let Some(names) = path.ancestors().find_map(|p| owners.get(p)) {
+            // A member's source directory belongs to its closest owner,
+            // even if the outer workspace also contains a root package.
+            inferred.extend(names.iter().cloned());
+        } else if kinds.is_none() {
+            return Err(format!("no Cargo target covers source root {source}"));
+        }
+        // Explicit certification also checks every source root against
+        // the compiler's loaded files, including paths outside this map.
+    }
+    Ok(inferred)
+}
+
 fn load_workspace_features(
     cli: &Cli,
     root: &Path,
     override_packages: &[String],
     override_exclude: &[String],
+    certify: bool,
 ) -> Result<LoadedWorkspaceFeatures, String> {
     let config = load_config_optional(cli, root)?;
     let mut features_cfg = config
@@ -123,32 +210,40 @@ fn load_workspace_features(
         .canonicalize()
         .unwrap_or_else(|_| meta.workspace_root.clone());
 
-    // Select packages: explicit `features.packages`, else packages under `project.source_roots`, else all workspace packages
-    let wanted_pkgs: BTreeSet<String> = if !features_cfg.packages.is_empty() {
-        features_cfg.packages.iter().cloned().collect()
-    } else if let Some(ref cfg) = config {
-        let mut inferred = BTreeSet::new();
-        for p in &meta.packages {
-            if let Ok(rel) = p.manifest_path.strip_prefix(&ws_root) {
-                let dir_rel = rel
-                    .parent()
-                    .map(|d| d.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                let matches_root = cfg.project.source_roots.iter().any(|sr| {
-                    sr == "."
-                        || sr == &dir_rel
-                        || sr.starts_with(&format!("{dir_rel}/"))
-                        || dir_rel.starts_with(&format!("{sr}/"))
-                });
-                if matches_root {
-                    inferred.insert(p.name.clone());
-                }
-            }
+    let mut wanted_pkgs: BTreeSet<String> = features_cfg.packages.iter().cloned().collect();
+    if certify && wanted_pkgs.is_empty() {
+        // Neither manifest locations nor entry point paths bound the set
+        // of modules that can be loaded by #[path], cfg or expansion.
+        // Only an explicit package list may narrow the compiled universe.
+        wanted_pkgs = meta
+            .packages
+            .iter()
+            .filter(|p| {
+                p.targets
+                    .iter()
+                    .any(|t| t.selected(&features_cfg.target_kinds))
+            })
+            .map(|p| p.name.clone())
+            .collect();
+        if wanted_pkgs.is_empty() {
+            return Err("no workspace package has a selected Cargo target".into());
         }
-        inferred
-    } else {
-        meta.packages.iter().map(|p| p.name.clone()).collect()
-    };
+    } else if let Some(cfg) = config
+        .as_ref()
+        .filter(|_| certify || wanted_pkgs.is_empty())
+    {
+        let inferred = source_packages(
+            root,
+            &meta.packages,
+            &cfg.project.source_roots,
+            certify.then_some(features_cfg.target_kinds.as_slice()),
+        )?;
+        if wanted_pkgs.is_empty() {
+            wanted_pkgs = inferred;
+        } else if let Some(missing) = inferred.difference(&wanted_pkgs).next() {
+            return Err(format!("feature selection omits source package {missing}"));
+        }
+    }
 
     let selected: Vec<CargoMetaPkg> = meta
         .packages
@@ -760,7 +855,7 @@ pub(crate) fn live_build_plan(
     root: &Path,
     profile: &str,
 ) -> Result<FeatureBuildPlan, String> {
-    let loaded = load_workspace_features(cli, root, &[], &[])?;
+    let loaded = load_workspace_features(cli, root, &[], &[], false)?;
     let fim = build_feature_interference_matrix(
         &loaded.workspace_root,
         &loaded.manifest_path,
@@ -806,6 +901,13 @@ pub fn run<W1: Write, W2: Write>(
     };
 
     let res = match &args.command {
+        FeaturesCommand::Certify { profile, expected, max_requests } => {
+            match certify::run(cli, &root, profile, expected.as_deref(), *max_requests, out) {
+                Ok(true) => return ExitCode::Pass,
+                Ok(false) => return ExitCode::GateFailed,
+                Err(error) => Err(error),
+            }
+        }
         FeaturesCommand::Reconcile(args) => {
             match crate::verify_cmd::reconcile::run(cli, &root, args, out) {
                 Ok(failures) if !failures.is_empty() => {
@@ -824,7 +926,7 @@ pub fn run<W1: Write, W2: Write>(
             exclude,
             no_cargo_probe,
         } => (|| -> Result<(), String> {
-            let loaded = load_workspace_features(cli, &root, packages, exclude)?;
+            let loaded = load_workspace_features(cli, &root, packages, exclude, false)?;
             let fim = build_feature_interference_matrix(
                 &loaded.workspace_root,
                 &loaded.manifest_path,
@@ -854,7 +956,7 @@ pub fn run<W1: Write, W2: Write>(
             no_cargo_probe,
             strategy,
         } => (|| -> Result<(), String> {
-            let mut loaded = load_workspace_features(cli, &root, packages, exclude)?;
+            let mut loaded = load_workspace_features(cli, &root, packages, exclude, false)?;
             if let Some(ref s) = strategy {
                 loaded.features_cfg.strategy = parse_strategy(s)?;
             }
@@ -896,7 +998,7 @@ pub fn run<W1: Write, W2: Write>(
             exclude,
             no_cargo_probe,
         } => (|| -> Result<(), String> {
-            let loaded = load_workspace_features(cli, &root, &[], exclude)?;
+            let loaded = load_workspace_features(cli, &root, &[], exclude, false)?;
             let fim = build_feature_interference_matrix(
                 &loaded.workspace_root,
                 &loaded.manifest_path,

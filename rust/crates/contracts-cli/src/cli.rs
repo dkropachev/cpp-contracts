@@ -376,6 +376,21 @@ pub struct ReconcileArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FeaturesCommand {
+    /// Certify a feature partition using fresh compiled artifacts and source proofs
+    Certify {
+        /// Name of a declared Rust profile
+        #[arg(long)]
+        profile: String,
+
+        /// Compare every class and witness with an earlier certification
+        #[arg(long)]
+        expected: Option<PathBuf>,
+
+        /// Bound the number of raw requests to build. Omitted requests remain uncovered.
+        #[arg(long)]
+        max_requests: Option<usize>,
+    },
+
     /// Reconcile a complete set of Cargo feature shards against the workspace
     Reconcile(ReconcileArgs),
 

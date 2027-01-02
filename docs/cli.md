@@ -135,6 +135,7 @@ contracts boundaries audit-tcb --manifest <PATH> [--attestation <PATH>]... [--de
 
 ```bash
 contracts features analyze [--profile <dev|release>] [--package <PKG>]... [--exclude <FEAT>]... [--no-cargo-probe]
+contracts features certify --profile <NAME> [--max-requests <N>] [--expected <FILE>]
 contracts features reconcile --profile <NAME> --report <SHARD>... --replay \
   [--target-dir <DIR>] [--rust-limits <PATH>] [--require-complete]
 contracts features plan    [--profile <dev|release>] [--strategy <STRATEGY>] [--package <PKG>]... [--exclude <FEAT>]...
@@ -146,6 +147,7 @@ contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consum
 | Subcommand | Purpose & Fail-Closed Guarantees |
 | --- | --- |
 | `analyze` | Builds the 5-edge Feature Interference Matrix (pre-expansion AST `cfg`-support, out-of-line `#[cfg(test)] mod` resolution, item-scope & trait-coherence edges, live Cargo `--unit-graph` transitive unification & baseline-dep mutations, and conservative `build.rs`/env checks). Eliminates provably dead/forwarding axes and decomposes active axes into connected components (`proof_status = "unproved"`). |
+| `certify` | [Compile a feature partition](rust-features.md#certify-a-compiled-partition) and replay the source obligations of every examined request. Compare each witness with `--expected`. Unexamined and conditional requests block completeness. |
 | `reconcile` | Recompute one declared profile’s live plan and recheck its complete set of Cargo shards. Supply `--report` once per shard in increasing order and use the original Cargo target directory. |
 | `plan` | Derives the representative build plan and component-state coverage accounting from `contracts.toml` `[features]` (and `[usage]` when pinned). Enforces `max_component_size` and `max_builds_per_profile` fail-closed. |
 | `shrink` | Intersects a consumer's pinned feature set (or consumer `Cargo.toml`) and API entrypoints against the live coverage `DependencyGraph` and FIM, shrinking feature configs, reachable definitions, monomorphized instances, and boundary edges to the user's exact slice. Fails closed if any entrypoint matches zero definitions. |

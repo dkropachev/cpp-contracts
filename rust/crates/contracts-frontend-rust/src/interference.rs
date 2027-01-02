@@ -721,21 +721,21 @@ fn scan_cfg_tokens(
                                 let enclosing_test = scopes.iter().any(|s| s.is_test_scope);
                                 let is_test_only = enclosing_test || pred.is_non_lib_only();
 
-                                if !is_inner && is_test_only {
+                                // A false cfg_attr predicate removes the attribute, leaving
+                                // the annotated item (or the whole crate for #!) in the build.
+                                let gates_scope = attr_name == "cfg" && is_test_only;
+                                if is_inner {
+                                    if let Some(top) = scopes.last_mut() {
+                                        top.is_test_scope |= gates_scope;
+                                        if !is_test_only {
+                                            top.enclosing_features
+                                                .extend(referenced.iter().cloned());
+                                        }
+                                    }
+                                } else if gates_scope {
                                     pending_test = true;
-                                }
-                                if !is_inner && !is_test_only {
+                                } else if !is_test_only {
                                     pending_features.extend(referenced.iter().cloned());
-                                }
-                                if is_inner && is_test_only {
-                                    if let Some(top) = scopes.last_mut() {
-                                        top.is_test_scope = true;
-                                    }
-                                }
-                                if is_inner && !is_test_only {
-                                    if let Some(top) = scopes.last_mut() {
-                                        top.enclosing_features.extend(referenced.iter().cloned());
-                                    }
                                 }
 
                                 if !referenced.is_empty() {
@@ -2764,6 +2764,33 @@ mod tests {}
             .unwrap()
             .scope_id;
         assert_ne!(gamma_scope, delta_scope);
+    }
+
+    #[test]
+    fn cfg_attr_does_not_hide_library_items_in_test_scopes() {
+        for source in [
+            r#"#![cfg_attr(docsrs, feature(doc_cfg))]
+               #![cfg_attr(test, allow(dead_code))]
+               #[cfg(feature = "live")] pub fn example() {}"#,
+            r#"#[cfg_attr(test, allow(dead_code))]
+               pub mod api { #[cfg(feature = "live")] pub fn example() {} }"#,
+            r#"#[cfg_attr(all(test, feature = "checks"), allow(dead_code))]
+               pub mod api { #[cfg(feature = "live")] pub fn example() {} }"#,
+        ] {
+            let (sites, _) = scan_rust_file_cfgs("demo", "src/lib.rs", source);
+            let active: Vec<_> = sites.iter().filter(|site| !site.is_test_only).collect();
+            assert_eq!(active.len(), 1, "{sites:?}");
+            assert_eq!(active[0].features, ["live"]);
+        }
+        let (sites, _) = scan_rust_file_cfgs(
+            "demo",
+            "src/lib.rs",
+            r#"#[cfg(test)]
+               #[cfg_attr(test, allow(dead_code))]
+               mod tests { #[cfg(feature = "checks")] fn example() {} }"#,
+        );
+        assert_eq!(sites.len(), 1);
+        assert!(sites[0].is_test_only);
     }
 
     #[test]
