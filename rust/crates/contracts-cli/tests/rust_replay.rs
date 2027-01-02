@@ -1,5 +1,8 @@
 //! Exercise the pinned driver and both kernels. Every mutation starts with a
 //! complete, freshly compiled workspace and is sealed again before replay.
+#[path = "rust_replay/poll_state.rs"]
+mod poll_state;
+
 use contracts_verify::VerificationReceipt;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};

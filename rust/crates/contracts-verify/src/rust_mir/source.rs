@@ -517,13 +517,14 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
         }
     }
     let unwind_meta = synthetic_dep_meta(true);
-    if let Some(verdict) =
+    if let Some(mut verdict) =
         super::structural::try_verify_in_batch(raw, &def.id, &unwind_meta, batch)?
     {
         if matches!(
             verdict.proof_status,
             ProofStatus::Proved | ProofStatus::Conditional
         ) {
+            super::poll_state::attach(raw, &mut verdict, batch.engine)?;
             validate_target_verdict(&verdict)?;
             return Ok(verdict);
         }
