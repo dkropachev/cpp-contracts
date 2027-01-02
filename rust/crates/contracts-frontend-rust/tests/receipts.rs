@@ -47,6 +47,23 @@ fn real_driver_extracts_evidence_without_proof_credit() {
 }
 
 #[test]
+fn llvm_instance_identity_requires_a_unit_and_unique_symbol_within_it() {
+    let mut raw = fixture();
+    let id = raw["functions"][0]["def_hash"].clone();
+    for invalid in [
+        json!([["", "symbol", id]]),
+        json!([["a", "", id]]),
+        json!([["a", "symbol", ""]]),
+        json!([["a", "symbol", id], ["a", "symbol", id]]),
+        json!([["b", "symbol", id], ["a", "symbol", id]]),
+    ] {
+        raw["codegen_instances"] = invalid;
+        let error = parse_driver_output(&raw.to_string(), NONCE, "dev").unwrap_err();
+        assert!(error.to_string().contains("LLVM instance identity"));
+    }
+}
+
+#[test]
 fn generic_receipts_cannot_relabel_an_input_read_as_type_independent() {
     let mut forged = fixture();
     forged["functions"][0]["is_generic"] = json!(true);

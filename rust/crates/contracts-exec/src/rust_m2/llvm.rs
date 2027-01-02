@@ -719,6 +719,35 @@ pub fn observe_rust_llvm_partitions(
     target_dir: &Path,
     since_ns: u128,
 ) -> Result<RustLlvmPartitionObservation, ExecError> {
+    let selections: Vec<_> = claims
+        .iter()
+        .map(|c| PartitionSelection {
+            claim_name: &c.claim_name,
+            symbol: &c.symbol,
+            abi: &c.abi,
+            standalone: !c.units.is_empty(),
+            inline_sites: &c.inline_sites,
+        })
+        .collect();
+    observe_partitions(&selections, partitions, target_dir, since_ns)
+}
+
+/// File and compiler identity only. Each translator checks its own ABI and
+/// memory model against the retained definition and compiler layouts.
+pub struct PartitionSelection<'a> {
+    pub claim_name: &'a str,
+    pub symbol: &'a str,
+    pub abi: &'a str,
+    pub standalone: bool,
+    pub inline_sites: &'a [RustInlineSiteRef],
+}
+
+pub fn observe_partitions(
+    claims: &[PartitionSelection<'_>],
+    partitions: &[RustLlvmPartitionFile],
+    target_dir: &Path,
+    since_ns: u128,
+) -> Result<RustLlvmPartitionObservation, ExecError> {
     if claims.is_empty() {
         return Err(ExecError::RustM2("no LLVM roots supplied".to_string()));
     }
@@ -754,25 +783,25 @@ pub fn observe_rust_llvm_partitions(
                 c.claim_name, c.abi
             )));
         }
-        symbols.insert(c.symbol.clone());
+        symbols.insert(c.symbol.to_owned());
         let mut owners = BTreeSet::new();
-        for site in &c.inline_sites {
+        for site in c.inline_sites {
             owners.insert(site.symbol.clone());
         }
         if owners.is_empty() {
-            owners.insert(c.symbol.clone());
+            owners.insert(c.symbol.to_owned());
         }
         all_wanted.extend(owners.iter().cloned());
-        claim_owners.insert(c.claim_name.clone(), owners);
+        claim_owners.insert(c.claim_name.to_owned(), owners);
     }
 
     let mut claim_definitions: BTreeMap<String, Vec<ObservedLlvmDefinition>> = claims
         .iter()
-        .map(|c| (c.claim_name.clone(), Vec::new()))
+        .map(|c| (c.claim_name.to_owned(), Vec::new()))
         .collect();
     let mut claim_inventories: BTreeMap<String, Vec<LlvmInventoryRecord>> = claims
         .iter()
-        .map(|c| (c.claim_name.clone(), Vec::new()))
+        .map(|c| (c.claim_name.to_owned(), Vec::new()))
         .collect();
     let mut partition_sha256s = BTreeMap::new();
 
@@ -891,12 +920,12 @@ pub fn observe_rust_llvm_partitions(
             }
 
             for claim in claims {
-                if fname == &claim.symbol && claim.units.is_empty() {
+                if fname == claim.symbol && !claim.standalone {
                     return Err(ExecError::RustM2(format!(
                         "unexpected standalone LLVM copy of inline-only symbol `{fname}`"
                     )));
                 }
-                let wanted_for_claim = &claim_owners[&claim.claim_name];
+                let wanted_for_claim = &claim_owners[claim.claim_name];
                 let mut matched_owners = BTreeMap::new();
                 for (owner, doms) in &belongs {
                     if wanted_for_claim.contains(owner) {
@@ -907,7 +936,7 @@ pub fn observe_rust_llvm_partitions(
                     continue;
                 }
                 let inv = claim_inventories
-                    .get_mut(&claim.claim_name)
+                    .get_mut(claim.claim_name)
                     .expect("claim exists");
                 for (owner, doms) in &matched_owners {
                     for dom in doms {
@@ -920,7 +949,7 @@ pub fn observe_rust_llvm_partitions(
                     }
                 }
                 claim_definitions
-                    .get_mut(&claim.claim_name)
+                    .get_mut(claim.claim_name)
                     .expect("claim exists")
                     .push(ObservedLlvmDefinition {
                         unit: part.unit.clone(),

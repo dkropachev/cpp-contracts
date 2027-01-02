@@ -1244,6 +1244,7 @@ mod tests {
                 mir_inventory: serde_json::Value::Null,
                 resolved_providers: Vec::new(),
                 codegen_outputs: Vec::new(),
+                codegen_instances: None,
                 instance_ids: None,
                 compiler_items: Vec::new(),
                 missing_error_sources: Vec::new(),

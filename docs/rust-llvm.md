@@ -1,9 +1,92 @@
 # Rust codegen MIR to LLVM IR
 
-Run Rust codegen MIR to LLVM IR preservation via `cargo contracts exec ir --lang rust`
-(and `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec`). A successful report has
-`source_correspondence`, `lowering` and `llvm` checked. The executable claim
-remains open.
+## Check a Cargo library
+
+Run the following commands inside the pinned proof image with the matching
+compiler wrapper in `CPP_CONTRACTS_DRIVER_BIN`.
+
+```sh
+contracts --root "$repo" --output "$out" exec rust \
+  --manifest-path "$repo/Cargo.toml" --package "$package" \
+  --profiles rust-dev,rust-release --json
+```
+
+Each certified profile contains two inventories.
+
+* `mir_to_llvm` has one entry per extracted definition keyed by rustc
+  definition hash. A `pointwise` entry refers to the existing bitwise
+  proof under `source_to_optimized`. A `word-paths` entry retains the
+  optimized MIR, LLVM definition and module context, partition digest,
+  compiler settings, both observation trees and exact interaction symbols.
+  An `unsupported` entry records the outstanding obligation.
+* `llvm_instances` lists rustc's full code generation inventory including
+  shims, statics, external definitions and repeated copies across codegen
+  units. Only an exact match on unit, definition hash and emitted symbol
+  can receive proof credit. Instances with open interactions are
+  conditional. Unmatched symbols remain unproved even if another
+  instance of that definition has a proof.
+
+Successful execution means the reported proofs checked in both kernels.
+It gives no whole-library, linked-executable, progress or independent
+approval credit. `--eval-only` omits both semantic inventories.
+`contracts scorecard` rebuilds declared libraries and checks fresh
+inventories, artifacts and complete kernel receipts against the submitted
+matrix. See [the artifact replay procedure](rust-lowering.md).
+
+### Acyclic word operations
+
+The direct path interpreter checks safe, monomorphic Rust functions on
+Linux x86-64. It supports one or two 64-bit integer arguments with an
+integer result, and updates through an exclusive borrow of a pair of
+unsigned 64-bit integers with a word argument and optional owned guard.
+The guard must be a local struct containing one unsigned word with a
+destructor. The target layout must give the two fields offsets 0 and 8,
+size 16 and alignment 8. Compiler-observed widths, alignment and field
+offsets feed the `layout_` theorem for each definition.
+
+The `paths_` theorem compares independent executions of optimized MIR and
+LLVM for arbitrary input words. The terms model bit masks, complement,
+signed and unsigned constant shifts, same-width casts, negation, unsigned
+addition with carry, comparisons, branches, private spills and phi nodes.
+They preserve ordered field stores, final memory, return values, panic
+kind, destructor arguments, resumed unwind and termination after a second
+panic. Each checked operation uses the actual MIR and LLVM operators.
+Overshifts, unaccounted blocks, unsupported flags such as `add nuw`,
+unmatched landing pads and incomplete exception records prevent a proof.
+
+The external interface assumes valid Rust arguments and the pinned Rust
+ABI. An exclusive borrow supplies initialized aligned storage disjoint
+from private stack allocations. Overflow reports expose the panic kind
+and continuation. The panic runtime, diagnostic location and formatting,
+effects of a destructor or its glue, and personality implementation
+remain external. The compiler identifies all panic and destructor
+symbols. An interaction records the result for each continuation without
+claiming its callee has been verified. The path interpreter does not
+support cyclic control flow, general calls, arbitrary references,
+additional integer widths, enum representations, or inlined copies.
+
+### Reproduce the controls
+
+```sh
+cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+  --lib changes_to_optimized_mir_paths -- --ignored --nocapture
+```
+
+This test compiles a Cargo library twice under both profiles, including
+release overflow checks. It executes normal returns and catches overflow
+and destructor panics. It checks equality of the fresh reports and the
+dual-kernel evidence. Independent mutations change comparison signedness,
+a byte offset, an unwind edge, an overflow flag, the required alignment
+and a function attribute.
+A different supported comparison reaches the kernels and fails the
+observation equality. The test also removes a compiler instance and
+attempts to promote a conditional proof.
+
+## Other LLVM translation rules
+
+The standalone and inline adapters below have their own proof obligations.
+The Cargo library check only claims the directly emitted relations
+recorded in its inventories.
 
 ## Compiler observations
 

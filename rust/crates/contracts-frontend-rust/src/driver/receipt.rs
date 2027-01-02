@@ -40,6 +40,9 @@ pub struct RawDriverExtraction {
     /// Exact rustc output paths for the selected crate, independent of claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub codegen_outputs: Vec<String>,
+    /// LLVM codegen unit, symbol and DefPathHash for every compiler item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codegen_instances: Option<Vec<(String, String, String)>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proc_macros: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -262,6 +265,14 @@ fn check_envelope(raw: &RawDriverExtraction, nonce: &str, profile: &str) -> Resu
         return Err(Error::Driver(
             "unknown rustc driver schema, version or MIR stage".into(),
         ));
+    }
+    if let Some(instances) = &raw.codegen_instances {
+        if instances.iter().any(|(unit, symbol, def)| {
+            !valid_name(unit) || !valid_name(symbol) || !valid_hash(def)
+        }) || !instances.windows(2).all(|p| (&p[0].0, &p[0].1) < (&p[1].0, &p[1].1))
+        {
+            return Err(Error::Driver("invalid or duplicate LLVM instance identity".into()));
+        }
     }
     if let Some(instances) = &raw.instance_ids {
         if instances.iter().any(|(symbol, def)| !valid_name(symbol) || !valid_hash(def))

@@ -41,7 +41,10 @@ partition paths. The verifier compares the full extraction digest, every
 LLVM partition and the entire rlib byte-for-byte even if no direct proof
 was emitted. To keep generated paths reproducible the verifier reserves
 the same private directory for a build request on each run. A pre-existing
-directory blocks the run. Direct proofs admit no call or drop edges.
+directory blocks the run. The direct source proofs admit no call or drop
+edges. The separate [optimized MIR to LLVM check](rust-llvm.md) records
+each codegen instance, including arithmetic and aggregate updates with
+conditional destructor and panic continuations.
 
 Each entry in `profiles[].source_to_optimized` identifies a directly emitted
 monomorphic Rust definition by its compiler identity, source digest, symbol
