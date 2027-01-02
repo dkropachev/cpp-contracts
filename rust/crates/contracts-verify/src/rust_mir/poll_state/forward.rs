@@ -1,7 +1,9 @@
 //! A wrapper can forward permission to poll its inner field again only
 //! after Pending. Use the actual callee's state theorem and every observed
 //! exit. This does not discharge the wrapper's unwind or progress obligations.
+mod awaits;
 mod factory;
+pub(in crate::rust_mir) use awaits::check_awaits;
 
 use super::*;
 use contracts_frontend_rust::RustExtractionReport;
@@ -142,6 +144,16 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
     verdicts: &mut [TargetVerdict],
     engine: &VerificationEngine<E>,
 ) -> Result<(), VerifyError> {
+    protocols(report, verdicts, Some(engine)).map(|_| ())
+}
+
+// A workspace may only use evidence already checked in the dependency
+// pass. Rebuild the same projects without issuing missing receipts.
+fn protocols<E: AnTTExecutor>(
+    report: &RustExtractionReport,
+    verdicts: &mut [TargetVerdict],
+    engine: Option<&VerificationEngine<E>>,
+) -> Result<BTreeMap<String, factory::Witness>, VerifyError> {
     let mut polls = BTreeMap::new();
     let functions = &report.extraction.functions;
     for unit in &report.units {
@@ -195,17 +207,9 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
         let Some((machine, mut project)) = state_project(child, &inner.id)? else {
             continue;
         };
-        let Some(proof) = v
-            .conjunct_receipts
-            .iter()
-            .find(|r| r.dual_kernel.shown_theorems == project.shown_theorems)
-        else {
-            continue;
-        };
-        if !v.theorem_names.contains(&project.shown_theorems[0]) {
+        if !recorded(v, &project)? {
             continue;
         }
-        check_project(proof, &project)?;
         let digest = canonical_json_sha256(&(
             &unit.id,
             &raw.def_hash,
@@ -230,19 +234,23 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
             path.map_err_block.is_some(),
         )
         .ok_or_else(|| VerifyError::RustMir("invalid forwarded poll observations".into()))?;
-        let receipt = engine.executor().execute(&project)?;
-        check_project(&receipt, &project)?;
-        outer
-            .theorem_names
-            .extend_from_slice(&project.shown_theorems);
-        outer.conjunct_receipts.push(receipt);
-        let premise = if path.map_err_block.is_some() {
-            " assuming Poll::map_err preserves the poll tag on normal return"
-        } else {
-            ""
-        };
-        outer.diagnostic.get_or_insert_with(String::new).push_str(&format!(
+        if let Some(engine) = engine {
+            let receipt = engine.executor().execute(&project)?;
+            check_project(&receipt, &project)?;
+            outer
+                .theorem_names
+                .extend_from_slice(&project.shown_theorems);
+            outer.conjunct_receipts.push(receipt);
+            let premise = if path.map_err_block.is_some() {
+                " assuming Poll::map_err preserves the poll tag on normal return"
+            } else {
+                ""
+            };
+            outer.diagnostic.get_or_insert_with(String::new).push_str(&format!(
             ". MIR poll forwarding: field {} via {} remains live on Pending and terminal on Ready{premise}. Initial state, caller discipline, delegated calls and destruction remain open", path.field, inner.id));
+        } else if !recorded(outer, &project)? {
+            continue;
+        }
         let poll = Protocol {
             id: &unit.id,
             provider,
@@ -257,4 +265,19 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
         }
     }
     factory::attach(report, verdicts, engine, &polls)
+}
+
+fn recorded(v: &TargetVerdict, project: &AnTTProjectInput) -> Result<bool, VerifyError> {
+    let Some(receipt) = v
+        .conjunct_receipts
+        .iter()
+        .find(|r| r.dual_kernel.shown_theorems == project.shown_theorems)
+    else {
+        return Ok(false);
+    };
+    check_project(receipt, project)?;
+    Ok(project
+        .shown_theorems
+        .iter()
+        .all(|name| v.theorem_names.contains(name)))
 }

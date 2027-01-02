@@ -21,6 +21,7 @@ mod suspension;
 mod poll_state;
 mod poll_forward;
 mod poll_factory;
+mod await_protocol;
 mod frame;
 mod guarded_call;
 mod cleanup;
@@ -6833,6 +6834,11 @@ fn extract_mir_safety<'tcx>(
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ];
+    if is_coroutine_body && !has_unsafe_block {
+        if let Some(protocol) = await_protocol::get(local_def_id) {
+            fields.push(("await_protocol", protocol));
+        }
+    }
     let poll = if let Some((state, machine)) = poll_state::capture(tcx, body) {
         fields.push(("poll_enum", Json::Str(coverage::id(tcx, state))));
         Some(("poll_state", machine))

@@ -2,7 +2,7 @@
 //! poll is permitted only after Pending. This is a partial correctness
 //! property of normal control flow, independent of progress and unwind.
 mod forward;
-pub(super) use forward::compose;
+pub(super) use forward::{check_awaits, compose};
 
 use super::*;
 use crate::{
