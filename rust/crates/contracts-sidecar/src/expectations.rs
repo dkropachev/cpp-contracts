@@ -44,8 +44,28 @@ fn parse_inventory(data: &str) -> Result<Inventory, String> {
             qualified_name,
             parameters,
             targets,
+        }
+        | Binding::RustRollback {
+            source,
+            qualified_name,
+            parameters,
+            targets,
+        }
+        | Binding::RustScalar {
+            source,
+            qualified_name,
+            parameters,
+            targets,
+            ..
         } = &e.binding
         {
+            if let Binding::RustScalar { activation, .. } = &e.binding {
+                if parameters.len() != activation.len()
+                    || parameters.iter().any(|p| !activation.contains_key(p))
+                {
+                    return Err(format!("incomplete Rust activation for {}", e.id));
+                }
+            }
             if !source.ends_with(".rs")
                 || e.evidence.contains(source)
                 || qualified_name.trim().is_empty()
@@ -62,7 +82,7 @@ fn parse_inventory(data: &str) -> Result<Inventory, String> {
                         .is_some_and(contracts_schema::is_valid_sha256_hex)
                 })
             {
-                return Err(format!("invalid Rust boolean binding {}", e.id));
+                return Err(format!("invalid Rust binding {}", e.id));
             }
         }
         for list in [
@@ -259,7 +279,9 @@ impl ReviewBindings {
             add(file, "evidence")?;
         }
         match &e.binding {
-            Binding::RustBoolean { source, .. } => add(source, "source")?,
+            Binding::RustBoolean { source, .. }
+            | Binding::RustScalar { source, .. }
+            | Binding::RustRollback { source, .. } => add(source, "source")?,
             Binding::Function {
                 source, sidecar, ..
             } => {
@@ -382,7 +404,9 @@ pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
 
 pub fn review_files(e: &Expectation) -> impl Iterator<Item = &String> {
     let bindings = match &e.binding {
-        Binding::RustBoolean { source, .. } => vec![source],
+        Binding::RustBoolean { source, .. }
+        | Binding::RustScalar { source, .. }
+        | Binding::RustRollback { source, .. } => vec![source],
         Binding::Transition {
             implementation: Some(i),
             ..
@@ -553,6 +577,36 @@ int c_first(int x);
         assert!(index.verify_live(root).is_err());
         assert_ne!(digest(root, "org/project", &first).unwrap(), hash);
     }
+    #[test]
+    fn rust_activation_covers_every_argument_once_and_is_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("lib.rs"), "pub fn f(x: u8) -> u8 { x }").unwrap();
+        std::fs::write(root.join("requirement.md"), "Keep every value.").unwrap();
+        let mut manifest = serde_json::json!({
+            "repository":"org/project","expectations":[{
+                "id":"keep","behavior":"Keep input","profiles":["dev"],"evidence":["requirement.md"],
+                "assumptions":[],"exclusions":[],"trigger":"true","property":"result == x",
+                "binding":{"kind":"rust-scalar","source":"lib.rs","qualified_name":"f","parameters":["x"],
+                    "targets":{"dev":format!("rustc:{}", "a".repeat(64))},"activation":{"x":1}},
+                "require_executable":false
+            }]
+        });
+        let original = manifest.to_string();
+        let before = parse_inventory(&original).unwrap().expectations.remove(0);
+        assert!(parse_inventory(&original.replace(r#""x":1"#, r#""x":0,"x":1"#)).is_err());
+        assert!(parse_inventory(&original.replace(r#""x":1"#, r#""y":1"#)).is_err());
+        manifest["expectations"][0]["binding"]["activation"]["x"] = serde_json::json!(2);
+        let after = parse_inventory(&manifest.to_string())
+            .unwrap()
+            .expectations
+            .remove(0);
+        let reviewed = digest(root, "org/project", &before).unwrap();
+        assert_ne!(reviewed, digest(root, "org/project", &after).unwrap());
+        std::fs::write(root.join("lib.rs"), "pub fn f(x: u8) -> u8 { 0 }").unwrap();
+        assert_ne!(reviewed, digest(root, "org/project", &before).unwrap());
+    }
+
     #[test]
     fn manifest_and_config_are_rechecked_after_reading() {
         let dir = tempfile::tempdir().unwrap();

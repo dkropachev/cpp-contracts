@@ -146,6 +146,38 @@ fn policy_digest<E: AnTTExecutor>(engine: &VerificationEngine<E>) -> Result<Stri
     ))?)
 }
 
+pub(super) fn normalize_scalar(
+    unit: &mut contracts_frontend_rust::SharedVerificationUnit,
+    def: &RustDefinition,
+    report: &RustExtractionReport,
+    raw: &RawRustFunction,
+) -> Result<(), VerifyError> {
+    // The receipt covers the extraction nonce and every other function
+    // in the crate. Validate it against the live report before removing
+    // it from the key copy. Keep the exact rustc identity, full MIR,
+    // lowered body (including inlined callees), and all other extensions.
+    unit.validate()?;
+    let receipt = unit.lifetime_extensions.remove("rustc_receipt_sha256");
+    if !is_valid_sha256_hex(&report.receipt_sha256)
+        || receipt.as_ref().and_then(|v| v.as_str()) != Some(report.receipt_sha256.as_str())
+        || unit.id != def.id
+        || unit.qualified_name != raw.qualified_name
+        || unit
+            .lifetime_extensions
+            .get("rustc_def_hash")
+            .and_then(|v| v.as_str())
+            != Some(raw.def_hash.as_str())
+        || Some(&unit.source_sha256) != def.source_sha256.as_ref()
+    {
+        return Err(VerifyError::IntegrityViolation(format!(
+            "scalar unit does not match the current Rust extraction for `{}`",
+            def.id
+        )));
+    }
+    unit.fingerprint.clear();
+    Ok(())
+}
+
 /// Fail-closed, thread-safe content-addressed cache for Rust MIR verification verdicts.
 pub struct RustMirProofCache {
     store_dir: PathBuf,
@@ -246,29 +278,7 @@ impl RustMirProofCache {
             })?;
         let mut norm_translation = def.translation.clone();
         if let Translation::Shared { ref mut unit } = norm_translation {
-            // The receipt covers the extraction nonce and every other function
-            // in the crate. Validate it against the live report before removing
-            // it from the key copy. Keep the exact rustc identity, full MIR,
-            // lowered body (including inlined callees), and all other extensions.
-            unit.validate()?;
-            let receipt = unit.lifetime_extensions.remove("rustc_receipt_sha256");
-            if !is_valid_sha256_hex(&report.receipt_sha256)
-                || receipt.as_ref().and_then(|v| v.as_str()) != Some(report.receipt_sha256.as_str())
-                || unit.id != def.id
-                || unit.qualified_name != raw.qualified_name
-                || unit
-                    .lifetime_extensions
-                    .get("rustc_def_hash")
-                    .and_then(|v| v.as_str())
-                    != Some(raw.def_hash.as_str())
-                || Some(&unit.source_sha256) != def.source_sha256.as_ref()
-            {
-                return Err(VerifyError::IntegrityViolation(format!(
-                    "scalar unit does not match the current Rust extraction for `{}`",
-                    def.id
-                )));
-            }
-            unit.fingerprint.clear();
+            normalize_scalar(unit, def, report, raw)?;
         }
         let raw_function_sha256 = inputs.digest(def.function_index)?;
         let translation_sha256 = canonical_json_sha256(&norm_translation)?;

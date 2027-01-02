@@ -33,7 +33,28 @@ pub enum Binding {
         source: String,
         qualified_name: String,
         parameters: Vec<String>,
+        #[serde(deserialize_with = "unique_bindings")]
         targets: BTreeMap<String, String>,
+    },
+    RustRollback {
+        source: String,
+        qualified_name: String,
+        parameters: Vec<String>,
+        #[serde(deserialize_with = "unique_bindings")]
+        targets: BTreeMap<String, String>,
+    },
+    RustScalar {
+        source: String,
+        qualified_name: String,
+        parameters: Vec<String>,
+        #[serde(deserialize_with = "unique_bindings")]
+        targets: BTreeMap<String, String>,
+        /// A reviewed, concrete trigger witness. Domain and implication
+        /// obligations still quantify over every machine input.
+        #[serde(deserialize_with = "unique_bindings")]
+        activation: BTreeMap<String, u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response: Option<RustResponse>,
     },
     Function {
         source: String,
@@ -48,6 +69,16 @@ pub enum Binding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         implementation: Option<Box<Implementation>>,
     },
+}
+
+/// In a sequence of synchronous calls, each return becomes the next
+/// value of `state`. Assume `recurring` is asserted infinitely often.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RustResponse {
+    pub state: String,
+    pub recurring: String,
+    pub goal: bool,
 }
 
 /// The default map deserializer silently keeps the last occurrence. Reject

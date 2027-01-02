@@ -12,6 +12,7 @@
 //! counterexample extraction (via native evaluator or `execute_ir_function`),
 //! `#219` boundary caps, and `progress.discharged_by_safety == false`.
 
+pub mod expectation;
 mod witness;
 
 use contracts_antt::{AnTTProjectInput, AnTTReceipt};

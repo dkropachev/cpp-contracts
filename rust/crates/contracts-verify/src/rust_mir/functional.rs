@@ -1424,6 +1424,7 @@ mod sequence;
 mod structured;
 mod transaction;
 pub use structured::{structured_obligation, StructuredObligation};
+pub use transaction::rollback::Rollback;
 pub(super) use transaction::return_paths;
 
 /// Dispatch complete compiler observations. Standalone buffer windows,

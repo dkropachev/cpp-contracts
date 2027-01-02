@@ -12,7 +12,9 @@ use contracts_verify::{model::VerificationDomain, VerificationReceipt};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn inventory(receipt: &VerificationReceipt) -> Result<BTreeMap<&str, &[String]>, String> {
+pub(super) fn inventory(
+    receipt: &VerificationReceipt,
+) -> Result<BTreeMap<&str, &[String]>, String> {
     receipt.verify_integrity().map_err(|e| e.to_string())?;
     let mut ids = BTreeMap::new();
     for build in &receipt.rust_builds {
@@ -222,7 +224,20 @@ pub(super) fn run(
         "baseline_receipt_sha256": baseline.receipt_sha256, "variant_receipt_sha256": variant.receipt_sha256,
         "controls": controls, "failures": failures, "passed": passed,
     });
-    let text = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+    emit(cli, args, root, name, &report, &failures, out)
+}
+
+pub(super) fn emit(
+    cli: &Cli,
+    args: &MutateArgs,
+    root: &Path,
+    name: &str,
+    report: &serde_json::Value,
+    failures: &[String],
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    let passed = failures.is_empty();
+    let text = to_pretty_canonical_json_string(report).map_err(|e| e.to_string())?;
     if let Some(path) = &args.replay {
         if read_regular_to_string(path)
             .map_err(|e| e.to_string())?
@@ -238,7 +253,7 @@ pub(super) fn run(
         } else {
             ExitCode::GateFailed
         };
-        persist_mutation_output(path, root, &report, code)?;
+        persist_mutation_output(path, root, report, code)?;
     }
     if !cli.quiet {
         if args.json || cli.format == OutputFormat::Json {
@@ -247,7 +262,7 @@ pub(super) fn run(
             writeln!(
                 out,
                 "{name}: {} controls, {} failures",
-                controls.len(),
+                report["controls"].as_array().map_or(0, Vec::len),
                 failures.len()
             )
             .map_err(|e| e.to_string())?;

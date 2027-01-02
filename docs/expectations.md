@@ -151,6 +151,102 @@ triggered truth-table row independently. A surviving change blocks release.
 These controls cover the finite input and output relation. They do not
 exercise source edits, side effects, progress or machine code.
 
+Use `contracts expectations inventory --all-profiles --rust-coverage PATH`
+to compare the candidates with fresh Rust library definitions. The
+`discovered` list includes each compiler ID, source status and any related
+candidate IDs, even when the proof is missing or unsupported. A candidate
+link alone grants no proof credit. The release check reports a gap for
+every unbound definition in each profile. Targeted `prove` and `mutate`
+runs still allow individual candidates to be developed in isolation.
+
+### Arithmetic and response expectations in Rust
+
+The `rust-scalar` binding uses the same reviewed compiler identity fields as
+`rust-boolean`. Add an `activation` object with exactly one value per named
+parameter. Use 0 or 1 for Booleans. Unsigned fixed-width arguments and results
+can be `u8`, `u16`, `u32` or `u64`. Arithmetic clauses can use mathematical
+addition, subtraction, multiplication, comparison and Boolean connectives.
+Machine casts, division, remainder, mixed signedness and erased parameters
+remain unsupported.
+
+For a bounded counter with one argument `x`, an expectation can specify
+`"trigger": "x <= 11"`, `"property": "result == 1 + x"` and the binding field
+`"activation": {"x": 11}`. The activation belongs to the independent
+requirement. It gives a concrete input that must enable the trigger and meet
+the preconditions. Both kernels check that the compiled function returns a
+permitted value at this input and that an alternate result violates the
+requirement.
+
+For both Rust binding kinds, `prove` checks two universal obligations after
+the witness check. The trigger and assumptions must establish the contract
+domain. Every machine result allowed by the postconditions in that domain
+must satisfy the independent property. This second check quantifies over a
+fresh output variable. For example, a postcondition promising only
+`result <= 12` can fail implication even if the body increments exactly.
+A separate receipt retains the witness in that case.
+
+During `mutate` and `verify`, each arithmetic binding also requires a proof
+that the property distinguishes the actual result from **every** different
+machine result on each activated input. The mutation check drops the
+postconditions. A requirement such as `result <= x + 1` that accepts a
+smaller value leaves this control outstanding. Existing `rust-boolean`
+tables retain their individual row controls and reviewed row counts.
+
+A synchronous two-input Boolean step can add an optional response requirement
+to its `rust-scalar` binding. For example, the field
+
+```json
+"response": {"state": "waiting", "recurring": "notify", "goal": false}
+```
+
+means that repeated calls pass the previous return value to `waiting`.
+Assume that after every point in this sequence a call eventually receives
+`notify = true`. The verifier checks an eventual return of `false` after
+every starting point under this premise. The checker requires `trigger` to
+be `true`, a total input domain and separate compiler control-flow evidence
+that each call returns. The kernels check the response over arbitrary state
+and signal streams, a cycle omitting service and the rejected mutation that
+keeps the pending state on a service step. This result is conditional on
+the call sequence and service premise. Async scheduling and liveness of the
+caller remain separate obligations.
+
+Run `contracts expectations mutate --all-profiles --rust-coverage PATH`
+in JSON mode. Each profile's `observation` records the typed clauses, input
+and rejected result, compiler inventory, checked theorems and mutation checks.
+Use `--replay` to compare a saved report with fresh extraction and proofs.
+A changed witness or implementation invalidates the corresponding review.
+Only `verify` with a trusted baseline and a current independent approval
+can accept the requirement for release.
+
+### Rust rollback requirements
+
+Use `rust-rollback` for a [byte transaction](rust-collections.md) returning
+`Result<u8, u8>` with an input cursor and a fixed output buffer. Supply the
+same `source`, `qualified_name`, ordered `parameters` and per-profile `targets`
+as a Boolean binding. Give each observed input length a separate reviewed
+requirement. For parameters named `bytes` and `out`, the supported form is
+
+```json
+{
+  "trigger": "bytes.len() == 1",
+  "property": "result == err(7) && bytes == old(bytes) && out == old(out)"
+}
+```
+
+Keep the operator spacing and order shown. The trigger selects a length
+between 0 and 16, and the error payload must be a decimal byte constant.
+Use empty assumptions and exclusions. The checker rejects missing frame
+conditions, mismatched lengths and swapped error codes.
+
+The checker joins the live structured transaction and return proofs to the
+same compiler identity and MIR. It evaluates the compiled writes and error
+exit on a concrete input. Both kernels then check the implementation for
+all byte values at that length and show that every exit allowed by the
+inline contract entails the reviewed error, unconsumed input and original
+output. Separate controls check that changing either the payload or output
+buffer invalidates the requirement. Other lengths remain outside this
+specific observation, even when the source proof covers them.
+
 ### Transition control flow
 
 Each selected C++ method carries its live Clang tree and a control-flow graph
@@ -338,3 +434,42 @@ suffix has no copies or outstanding release obligations and never becomes
 ready. The receipt binds this separate temporal theorem to the edited
 path and its terminal state. Other changed steps remain unsupported
 unless they have a separate proof.
+
+## Check proposed source edits against live Rust obligations
+
+Use `contracts mutate --rust-edits controls.toml --json` for changes to
+an implementation or a contract. The CLI works in a private copy of the
+checkout. It excludes the top-level `.git`, `target` and `build` directories.
+The checker verifies the whole package so that local calls retain their
+callee proofs. Select a package with a single Cargo target.
+The temporary directory depends on the plan digest so compiler paths are
+stable. Concurrent runs of the same plan need separate temporary roots.
+A pre-existing directory stops the run.
+
+Use a TOML file with `schema_version = 1`, a Cargo `package`, a verifier
+`profile` and one or more `[[edit]]` entries. Each entry needs these fields.
+
+| Field | Value |
+| --- | --- |
+| `id` | A distinct descriptive name for the change |
+| `target_id`, `definition`, `file` | The rustc identity, qualified definition and relative source file from the same package's `verify --cargo-check --check-error-sources` report |
+| `before`, `after` | Exact source text to replace once in that file and the replacement text |
+| `expect` | One of the four checks below |
+| `diagnostic_contains` | Required diagnostic text for a precondition failure and optional for other failures |
+
+* `source` requires a proved source postcondition and a violation after the edit.
+* `payload` requires a proved structured payload, proved progress and a
+  structured violation after the edit.
+* `precondition` requires a call-site proof and a violation of the specified
+  precondition. The caller can still depend on an external premise. Its
+  conditional status stays visible.
+* `progress` requires a proved normal return and loss of that proof when the
+  implementation changes. A safety verdict cannot supply a progress proof.
+
+Keep the complete reports when running in CI. Each edit must change the
+compiler digest, match the selected definition before and after the edit,
+and reproduce the original receipt after restoration with the same cache.
+A surviving change fails the check. An invalid selection or an extraction
+error cannot count as a detection. Pass `--replay previous.json` to compare
+a prior report with a fresh run of the entire plan. These controls grant
+no requirement approval or additional coverage.

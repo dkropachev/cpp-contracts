@@ -80,7 +80,7 @@ where
     // without having to recognize human error prefixes or parse log files.
     let stage = match &parsed.command {
         Commands::Mutate(args)
-            if args.rust_group.is_some()
+            if (args.rust_group.is_some() || args.rust_edits.is_some())
                 && (args.json || parsed.format == cli::OutputFormat::Json) =>
         {
             Some("mutate")
