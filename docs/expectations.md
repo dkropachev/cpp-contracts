@@ -214,6 +214,11 @@ Run `contracts expectations mutate --all-profiles --rust-coverage PATH`
 in JSON mode. Each profile's `observation` records the typed clauses, input
 and rejected result, compiler inventory, checked theorems and mutation checks.
 Use `--replay` to compare a saved report with fresh extraction and proofs.
+Rust scalar observations bind the extracted function and its transitive
+local inputs. A temporary build directory can change rustc's crate hash
+even when the function stays the same. After validating the fresh extraction,
+the verifier normalizes local provider references in the observation digest.
+External providers and the original compiler records remain intact.
 A changed witness or implementation invalidates the corresponding review.
 Only `verify` with a trusted baseline and a current independent approval
 can accept the requirement for release.

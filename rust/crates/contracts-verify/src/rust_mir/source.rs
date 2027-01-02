@@ -854,6 +854,7 @@ impl LibraryReplay {
         let mut observations = std::collections::BTreeMap::new();
         let nested = Mutex::new(nested::NestedProofs::default());
         for unit in units {
+            let inputs = CacheInputs::new(unit);
             for item in &unit.extraction.compiler_items {
                 if !item.observed() {
                     continue;
@@ -888,12 +889,14 @@ impl LibraryReplay {
                         continue;
                     }
                     // Keep the original, nonce-bound extraction for verification.
-                    // Bind the replayable observation to the entire fresh MIR.
+                    // A scratch build path can change the entire crate hash.
+                    // Use the same definition and dependency digest as fresh
+                    // cache lookups, including exact external providers.
                     let mut observed = scalar.as_ref().clone();
                     super::cache::normalize_scalar(&mut observed, def, unit, raw)?;
                     observed.lifetime_extensions.insert(
                         "rustc_function_sha256".into(),
-                        serde_json::Value::String(contracts_schema::canonical_json_sha256(raw)?),
+                        serde_json::Value::String(inputs.digest(def.function_index)?),
                     );
                     if raw.parameters.len() == 2
                         && matches!(scalar.return_type, contracts_frontend_rust::SharedType::Bool { .. })
