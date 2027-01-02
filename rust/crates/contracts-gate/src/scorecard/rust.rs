@@ -77,6 +77,15 @@ pub enum Assumption {
     Scheduling(String),
 }
 
+impl Obligation {
+    pub fn is_error(&self) -> bool {
+        matches!(
+            self.status,
+            ProofStatus::Violated | ProofStatus::Unsupported | ProofStatus::ToolError
+        )
+    }
+}
+
 impl Default for Obligation {
     fn default() -> Self {
         Self {
@@ -116,10 +125,28 @@ pub struct Counts {
     pub proved: usize,
     pub conditional: usize,
     pub outstanding: usize,
+    /// Premise occurrences, including scheduling requirements. One
+    /// conditional obligation may depend on several independent premises.
+    pub assumptions: usize,
+    /// Violated, unsupported and tool-error results among outstanding rows.
+    pub errors: usize,
 }
 
 impl Counts {
+    /// Return the discharged numerator only for a complete, consistent
+    /// accounting of a nonempty compiler inventory.
+    pub fn discharged(&self, total: usize) -> Option<usize> {
+        let checked = self.proved.checked_add(self.conditional)?;
+        (total != 0
+            && checked.checked_add(self.outstanding)? == total
+            && self.errors <= self.outstanding
+            && self.assumptions >= self.conditional)
+            .then_some(checked)
+    }
+
     fn record(&mut self, entry: &Obligation) {
+        self.assumptions += entry.assumptions.len();
+        self.errors += usize::from(entry.is_error());
         match entry.status {
             ProofStatus::Proved => self.proved += 1,
             ProofStatus::Conditional => self.conditional += 1,
@@ -139,6 +166,8 @@ impl Dimensions<Counts> {
             total.proved += source.proved;
             total.conditional += source.conditional;
             total.outstanding += source.outstanding;
+            total.assumptions += source.assumptions;
+            total.errors += source.errors;
         }
     }
 
@@ -950,12 +979,12 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
 }
 
 fn render_counts(out: &mut String, counts: &Dimensions<Counts>) {
-    out.push_str("Dimension | Proved | Conditional | Outstanding\n--- | ---: | ---: | ---:\n");
+    out.push_str("Dimension | Proved | Conditional | Outstanding | Assumptions | Errors\n--- | ---: | ---: | ---: | ---: | ---:\n");
     for (label, count) in counts.entries() {
         let _ = writeln!(
             out,
-            "{label} | {} | {} | {}",
-            count.proved, count.conditional, count.outstanding
+            "{label} | {} | {} | {} | {} | {}",
+            count.proved, count.conditional, count.outstanding, count.assumptions, count.errors
         );
     }
 }

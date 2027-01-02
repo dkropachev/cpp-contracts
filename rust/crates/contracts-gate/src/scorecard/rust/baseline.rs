@@ -17,6 +17,17 @@ pub fn compact_baseline(
     Ok(card)
 }
 
+fn metrics(counts: &Counts) -> [u128; 5] {
+    [
+        counts.proved,
+        counts.conditional,
+        counts.outstanding,
+        counts.assumptions,
+        counts.errors,
+    ]
+    .map(|n| n as u128)
+}
+
 pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateError> {
     if card.rust_profiles.is_empty() || card.rust_profiles.len() != card.breadth.examined_profiles {
         return Err(invalid("missing Rust baseline profiles"));
@@ -49,7 +60,7 @@ pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateErr
         {
             return Err(fail());
         }
-        let mut sums = [(0u128, 0u128, 0u128); 5];
+        let mut sums = [[0u128; 5]; 5];
         for (digest, build) in &profile.builds {
             if !is_valid_sha256_hex(digest)
                 || build.target_count == 0
@@ -62,26 +73,16 @@ pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateErr
                 return Err(fail());
             }
             for (total, (_, c)) in sums.iter_mut().zip(build.counts.entries()) {
-                if c.proved
-                    .checked_add(c.conditional)
-                    .and_then(|v| v.checked_add(c.outstanding))
-                    != Some(build.target_count)
-                {
+                if c.discharged(build.target_count).is_none() {
                     return Err(fail());
                 }
-                total.0 += c.proved as u128;
-                total.1 += c.conditional as u128;
-                total.2 += c.outstanding as u128;
+                for (sum, value) in total.iter_mut().zip(metrics(c)) {
+                    *sum += value;
+                }
             }
         }
         for (sum, (_, c)) in sums.into_iter().zip(profile.counts.entries()) {
-            if sum
-                != (
-                    c.proved as u128,
-                    c.conditional as u128,
-                    c.outstanding as u128,
-                )
-            {
+            if sum != metrics(c) {
                 return Err(fail());
             }
         }

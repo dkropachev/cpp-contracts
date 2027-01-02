@@ -359,7 +359,7 @@ pub struct ReconcileArgs {
     #[arg(long, requires = "replay")]
     pub target_dir: Option<PathBuf>,
 
-    /// Apply absolute scorecard limits independently to each retained feature request.
+    /// Apply absolute limits to projected feature requests or individual compiler builds.
     #[arg(long, requires = "replay")]
     pub rust_limits: Option<PathBuf>,
 
@@ -1184,7 +1184,7 @@ pub struct ScorecardArgs {
     #[arg(long, conflicts_with_all = ["baseline", "fail_on_regression", "rust_limits"])]
     pub compact_rust_baseline: bool,
 
-    /// Apply absolute per-profile Rust proof limits from JSON after live replay.
+    /// Apply absolute Rust proof limits per profile or compiler build after live replay.
     #[arg(long)]
     pub rust_limits: Option<PathBuf>,
 

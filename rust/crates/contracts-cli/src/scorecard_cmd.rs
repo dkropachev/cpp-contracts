@@ -282,6 +282,7 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
     let mut failures = Vec::new();
+    let mut budget_checks = BTreeMap::new();
     let rust_matrix = matrix_val.as_ref().is_some_and(|m| {
         matches!(
             m["kind"].as_str(),
@@ -317,6 +318,7 @@ pub fn run<W1: Write, W2: Write>(
                     }
                 }
                 verify_val["budgets"] = json!(budgets.values().collect::<Vec<_>>());
+                budget_checks.extend(budgets.into_iter().map(|(name, b)| (name, b.checks)));
             }
             Ok(_) => (),
             Err(e) => {
@@ -371,7 +373,35 @@ pub fn run<W1: Write, W2: Write>(
     } else {
         card
     };
-    let rendered = match fmt {
+    let checks = limits
+        .as_ref()
+        .map(|limits| limits::evaluate(&card.rust_profiles, limits));
+    if let Some(rows) = &checks {
+        if rows.is_empty() {
+            failures.push("no Rust profile or build evidence for limits".into());
+        }
+        failures.extend(rows.iter().filter_map(limits::Check::failure));
+    }
+    if args.require_rust_complete {
+        failures.extend(limits::release_failures(&card));
+    }
+    let mut rendered = match fmt {
+        OutputFormat::Json if checks.is_some() => {
+            let mut report = json!({"scorecard":card, "limit_checks": checks});
+            if let Some(cmp) = &comparison {
+                report["comparison"] = json!(cmp);
+            }
+            if !budget_checks.is_empty() {
+                report["budget_checks"] = json!(budget_checks);
+            }
+            match contracts_schema::to_pretty_canonical_json_string(&report) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(err, "contracts scorecard: JSON serialization failed: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        }
         OutputFormat::Json => match render_scorecard_json(&card, comparison.as_ref()) {
             Ok(s) => s,
             Err(e) => {
@@ -392,6 +422,14 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
+    if !matches!(fmt, OutputFormat::Json) {
+        if let Some(rows) = checks {
+            rendered.push_str("\nRust absolute limits\n\n");
+            for row in rows {
+                rendered.push_str(&format!("- {}\n", row.description()));
+            }
+        }
+    }
     if let Some(ref dest) = args.output {
         if let Err(e) = atomic_write_text(dest, &rendered) {
             let _ = writeln!(
@@ -407,18 +445,15 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::ToolOrIntegrityError;
     }
 
-    if let Some(limits) = &limits {
-        failures.extend(limits::failures(&card.rust_profiles, limits));
-    }
-    if args.require_rust_complete {
-        failures.extend(limits::release_failures(&card));
-    }
     for reason in &failures {
         let _ = writeln!(err, "contracts scorecard: {reason}");
     }
     if args.fail_on_regression {
         if let Some(ref cmp) = comparison {
             if !cmp.passed {
+                for reason in &cmp.regressions {
+                    let _ = writeln!(err, "contracts scorecard: {reason}");
+                }
                 return ExitCode::GateFailed;
             }
         } else {

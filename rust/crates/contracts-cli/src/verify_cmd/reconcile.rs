@@ -145,6 +145,7 @@ pub(crate) fn run(
     let target_dir = args.target_dir.as_deref();
     let limits = args.rust_limits.as_deref().map(limits::load).transpose()?;
     let mut failures = Vec::new();
+    let mut checks = Vec::new();
     if !replay {
         return Err(
             "feature reconciliation requires --replay to check every shard against live source"
@@ -319,6 +320,19 @@ pub(crate) fn run(
                 counts: totals.next().ok_or("missing feature build totals")?.clone(),
                 target_count: evidence.target_ids.len(),
             };
+            if let Some(limits) = &limits {
+                let scope = format!(
+                    "{profile} shard {shard} request {request} build {}",
+                    reference.compiler_sha256
+                );
+                checks.extend(limits::scope_checks(
+                    &scope,
+                    &reference.counts,
+                    reference.target_count,
+                    true,
+                    limits,
+                ));
+            }
             if positions.insert((request, target), reference).is_some() {
                 return Err(format!(
                     "duplicate build for request {request}, target {target}"
@@ -344,10 +358,14 @@ pub(crate) fn run(
                 let indices = origins.iter().map(usize::to_string).collect::<Vec<_>>();
                 let shard = format!("{}/{}", indices.join(","), reports.len());
                 let scope = format!("{profile} shard {shard} request {request}");
-                failures.extend(limits::scope_failures(&scope, counts, total, limits));
+                checks.extend(limits::scope_checks(&scope, counts, total, false, limits));
             }
         },
     )?;
+    if limits.is_some() && checks.is_empty() {
+        failures.push(format!("{profile} has no feature evidence for limits"));
+    }
+    failures.extend(checks.iter().filter_map(limits::Check::failure));
     let cargo_targets: Vec<_> = targets.iter().map(|(package, kind, required)| {
         serde_json::json!({"package": package, "target": kind.cargo_args(), "required": required})
     }).collect();
@@ -365,6 +383,7 @@ pub(crate) fn run(
         "effective_space_size": space.effective_space_size,
         "unplanned_raw_requests": space.unplanned_raw_requests,
         "source_replayed": replay,
+        "limit_checks": limits.as_ref().map(|_| &checks),
         "limit_failures": (limits.is_some() || args.require_complete || !failures.is_empty()).then_some(&failures),
         "shards": checked,
         "cargo_targets": cargo_targets,

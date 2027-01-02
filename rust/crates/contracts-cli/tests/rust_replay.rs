@@ -4,8 +4,8 @@ use contracts_verify::VerificationReceipt;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
-fn contracts(root: &Path, args: &[&str]) -> Result<Value, String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_contracts"))
+fn invoke(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_contracts"))
         .current_dir(root)
         .args([
             "--root",
@@ -17,7 +17,11 @@ fn contracts(root: &Path, args: &[&str]) -> Result<Value, String> {
         ])
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn contracts(root: &Path, args: &[&str]) -> Result<Value, String> {
+    let output = invoke(root, args);
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
@@ -806,4 +810,209 @@ pub fn build_only() -> bool { true }
         .unwrap()
         .iter()
         .any(|p| p[0] == "dual_role" && p[1] == dep["provider"]));
+}
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn absolute_limits_on_live_builds_and_regression_are_independent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_workspace(root);
+    let target = root.join("target");
+    let target = target.to_str().unwrap();
+    let source = root.join("src/lib.rs");
+    let original = fs::read_to_string(&source).unwrap();
+    let compile = |expected| {
+        for (profile, file) in [("shipping", "ship.json"), ("instrumented", "dev.json")] {
+            let result = invoke(
+                root,
+                &[
+                    "verify",
+                    "--all-targets",
+                    "--manifest-path",
+                    "Cargo.toml",
+                    "--profile",
+                    profile,
+                    "--target-dir",
+                    target,
+                    "--output",
+                    file,
+                    "--json",
+                ],
+            );
+            let code = if profile == "shipping" { 0 } else { expected };
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let receipt: VerificationReceipt = serde_json::from_slice(&result.stdout).unwrap();
+            receipt.verify_integrity().unwrap();
+            assert!(receipt.rust_builds[0]
+                .instance_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty()));
+        }
+    };
+    let run = |limits: &str, options: &[&str], code| {
+        fs::write(root.join("limits.json"), limits).unwrap();
+        let mut args = vec![
+            "scorecard",
+            "--verify",
+            "dev.json",
+            "--verify",
+            "ship.json",
+            "--rust-target-dir",
+            target,
+            "--rust-limits",
+            "limits.json",
+        ];
+        args.extend_from_slice(options);
+        let output = invoke(root, &args);
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{limits} {diagnostic}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        eprintln!(
+            "{} {args:?} {limits} exit {code} {} {diagnostic}",
+            root.display(),
+            value["limit_checks"]
+        );
+        if code == 1 {
+            assert_eq!(
+                serde_json::from_str::<Value>(&diagnostic).unwrap()["exit_code"],
+                1
+            );
+        }
+        value
+    };
+    let exact = r#"[{"dimension":"functional","min_coverage_percent":100,"max_outstanding":0,
+        "max_conditional":0,"max_assumptions":0,"max_errors":0},
+        {"dimension":"functional","per_build":true,"min_unconditional_percent":100}]"#;
+    compile(0);
+    let initial = run(exact, &["--rust-cache-report", "cache.json"], 0);
+    let checks = initial["limit_checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 12);
+    assert!(checks
+        .iter()
+        .all(|c| c["passed"] == true && c["denominator"] == 2));
+    let cache: Value = serde_json::from_slice(&fs::read(root.join("cache.json")).unwrap()).unwrap();
+    for name in ["instrumented", "shipping"] {
+        assert_eq!(
+            cache[name]["receipt_sha256"],
+            cache[name]["warm_receipt_sha256"]
+        );
+        assert_eq!(
+            initial["budget_checks"][name],
+            cache[name]["budget"]["checks"]
+        );
+        let builds = initial["scorecard"]["rust_profiles"][name]["builds"]
+            .as_object()
+            .unwrap();
+        let digest = builds.keys().next().unwrap();
+        assert!(checks
+            .iter()
+            .any(|c| c["scope"] == format!("{name} build {digest}")));
+    }
+    fs::write(
+        root.join("baseline.json"),
+        serde_json::to_vec(&initial).unwrap(),
+    )
+    .unwrap();
+    let compare = ["--baseline", "baseline.json", "--fail-on-regression"];
+
+    // Only the instrumented build loses its concrete conjunction postcondition.
+    fs::write(
+        &source,
+        original.replace("result == (enabled && allowed)", "true"),
+    )
+    .unwrap();
+    compile(0);
+    let half = r#"[{"dimension":"functional","min_coverage_percent":50,"max_outstanding":1}]"#;
+    let regression = run(half, &compare, 1);
+    assert_eq!(regression["comparison"]["passed"], false);
+    assert!(regression["comparison"]["regressions"]
+        .to_string()
+        .contains("instrumented Functional regressed"));
+    assert!(regression["limit_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["passed"] == true));
+
+    // Hold that incomplete inventory fixed. Regression alone now passes.
+    fs::write(
+        root.join("baseline.json"),
+        serde_json::to_vec(&regression).unwrap(),
+    )
+    .unwrap();
+    for (limit, actual, required) in [
+        (
+            r#"[{"dimension":"functional","min_coverage_percent":51}]"#,
+            1,
+            51,
+        ),
+        (r#"[{"dimension":"functional","max_outstanding":0}]"#, 1, 0),
+    ] {
+        let result = run(limit, &compare, 1);
+        assert_eq!(result["comparison"]["passed"], true);
+        let rows = result["limit_checks"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["passed"], true);
+        let failed = &rows[0];
+        assert_eq!(failed["scope"], "instrumented");
+        assert_eq!(failed["actual"], actual);
+        assert_eq!(failed["required"], required);
+        assert_eq!(failed["passed"], false);
+        let target = failed["example_target"].as_str().unwrap();
+        assert_eq!(
+            result["scorecard"]["rust_profiles"]["instrumented"]["targets"][target]
+                ["qualified_name"],
+            "envelope::detailed"
+        );
+    }
+    fs::write(&source, &original).unwrap();
+    compile(0);
+    assert_eq!(run(half, &compare, 0)["comparison"]["passed"], true);
+
+    // A false postcondition and a delegated call have independent outcomes.
+    let changed = original.replace("{ enabled && allowed }", "{ enabled || allowed }");
+    fs::write(
+        &source,
+        changed
+            + r#"
+#[cfg(feature="detailed")]
+#[contract(ensures(true))]
+pub fn delegated(input: bool) -> bool { std::hint::black_box(input) }
+"#,
+    )
+    .unwrap();
+    compile(1);
+    let result = run(
+        r#"[{"dimension":"safety","per_build":true,"max_assumptions":0},
+        {"dimension":"functional","max_errors":0}]"#,
+        &[],
+        1,
+    );
+    let failed = result["limit_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["passed"] == false)
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 2);
+    for row in failed {
+        assert_eq!(row["actual"], 1);
+        let name = match row["metric"].as_str().unwrap() {
+            "max_errors" => "envelope::detailed",
+            "max_assumptions" => "envelope::delegated",
+            _ => panic!("unexpected metric"),
+        };
+        let target = row["example_target"].as_str().unwrap();
+        assert_eq!(
+            result["scorecard"]["rust_profiles"]["instrumented"]["targets"][target]
+                ["qualified_name"],
+            name
+        );
+    }
 }
