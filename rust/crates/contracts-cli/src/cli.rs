@@ -768,6 +768,10 @@ pub struct VerifyArgs {
         "no_default_features", "target_dir", "cache_dir", "budget_report", "cfg"])]
     pub library_inventory: Option<PathBuf>,
 
+    /// Fail when a call, closure invocation, or drop lacks a closed proof.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["spec", "target", "cargo_check"])]
+    pub require_closed_calls: bool,
+
     /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,

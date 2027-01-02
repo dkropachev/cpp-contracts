@@ -114,10 +114,15 @@ fn normalize_local_provider(mir: &mut Value, provider: &str) {
             }
         }
     }
-    if let Some(Value::Array(sites)) = mir.get_mut("call_sites") {
-        for site in sites {
-            if let Some(value) = site.get_mut("callee_provider") {
-                normalize(value, provider);
+    for (key, field) in [
+        ("call_sites", "callee_provider"),
+        ("interaction_sites", "provider"),
+    ] {
+        if let Some(Value::Array(sites)) = mir.get_mut(key) {
+            for site in sites {
+                if let Some(value) = site.get_mut(field) {
+                    normalize(value, provider);
+                }
             }
         }
     }

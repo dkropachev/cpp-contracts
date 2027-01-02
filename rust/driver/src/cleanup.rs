@@ -22,11 +22,11 @@ fn index(i: usize) -> Json {
     Json::Uint(i as u128)
 }
 
-fn block(bb: BasicBlock) -> Json {
+pub(super) fn block(bb: BasicBlock) -> Json {
     index(bb.index())
 }
 
-fn unwind(action: mir::UnwindAction) -> Json {
+pub(super) fn unwind(action: mir::UnwindAction) -> Json {
     match action {
         mir::UnwindAction::Cleanup(bb) => block(bb),
         mir::UnwindAction::Continue => Json::Str("resume".into()),

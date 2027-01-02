@@ -2259,83 +2259,6 @@ pub(crate) fn resolve_callee<'tcx>(
     (resolved_id, qualified)
 }
 
-/// Collect compiler-resolved `Drop::drop` callees and detect unresolved drops
-/// for a dropped type `ty` (#500 B-2).
-pub(crate) fn collect_drop_glue_info<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: ty::TypingEnv<'tcx>,
-    ty: Ty<'tcx>,
-    local_drops: &mut Vec<(String, String, String)>,
-    has_external_drop: &mut bool,
-    visited: &mut HashSet<Ty<'tcx>>,
-) {
-    if !ty.needs_drop(tcx, typing_env) {
-        return;
-    }
-    match ty.kind() {
-        TyKind::Adt(adt_def, args) => {
-            let def_id = adt_def.did();
-            let krate = tcx.crate_name(def_id.krate);
-            let krate_str = krate.as_str();
-            if let Some(dtor) = adt_def.destructor(tcx) {
-                // A non-local destructor may be in a verified workspace
-                // library. Retain its exact provider and definition. An
-                // absent provider leaves this dependency open.
-                let edge = (
-                    tcx.def_path_str(dtor.did),
-                    tcx.def_path_hash(dtor.did).0.to_string(),
-                    crate::origins::safety_provider(tcx, dtor.did),
-                );
-                if !local_drops.contains(&edge) {
-                    local_drops.push(edge);
-                }
-            } else if matches!(krate_str, "core" | "alloc" | "std") {
-                // Non-destructed stdlib wrapper with dropping fields — recurse into type args
-                for arg in args.types() {
-                    collect_drop_glue_info(
-                        tcx,
-                        typing_env,
-                        arg,
-                        local_drops,
-                        has_external_drop,
-                        visited,
-                    );
-                }
-                return;
-            }
-            // Different instantiations of the same container can have
-            // different dropping fields. Memoize the full compiler type.
-            if visited.insert(ty) {
-                for variant in adt_def.variants() {
-                    for field in &variant.fields {
-                        let fty = field.ty(tcx, args).skip_norm_wip();
-                        collect_drop_glue_info(
-                            tcx,
-                            typing_env,
-                            fty,
-                            local_drops,
-                            has_external_drop,
-                            visited,
-                        );
-                    }
-                }
-            }
-        }
-        TyKind::Tuple(elems) => {
-            for e in elems.iter() {
-                collect_drop_glue_info(tcx, typing_env, e, local_drops, has_external_drop, visited);
-            }
-        }
-        TyKind::Array(elem, _) | TyKind::Slice(elem) => {
-            collect_drop_glue_info(tcx, typing_env, *elem, local_drops, has_external_drop, visited);
-        }
-        // Generic type parameter, trait object, closure, or coroutine with unknown drop glue
-        _ => {
-            *has_external_drop = true;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // B-3 (#501): Uninhabited-Err unwrap detection + precondition & struct-invariant
 // bound extraction for panic-freedom discharge
@@ -2389,12 +2312,23 @@ pub(crate) enum ParsedBoundHint {
     },
 }
 
+// A leading underscore starts an identifier (for example `_1` or `_0e0`).
+// Check the first digit before removing any Rust digit separators.
+fn numeric_literal(s: &str) -> Option<String> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    digits
+        .as_bytes()
+        .first()?
+        .is_ascii_digit()
+        .then(|| s.replace('_', ""))
+}
+
 fn parse_float_const(raw: &str) -> Option<f64> {
-    let stripped = raw
-        .strip_suffix("f64")
-        .or_else(|| raw.strip_suffix("f32"))
-        .unwrap_or(raw)
-        .replace('_', "");
+    let stripped = numeric_literal(
+        raw.strip_suffix("f64")
+            .or_else(|| raw.strip_suffix("f32"))
+            .unwrap_or(raw),
+    )?;
     if !(stripped.contains('.') || stripped.contains('e') || stripped.contains('E')) {
         return None;
     }
@@ -2502,7 +2436,7 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
             if lhs.is_empty() || rhs.is_empty() {
                 return;
             }
-            if let Ok(v) = rhs.replace('_', "").parse::<i128>() {
+            if let Some(v) = numeric_literal(rhs).and_then(|s| s.parse::<i128>().ok()) {
                 out.push(ParsedBoundHint::ConstCmp {
                     name: lhs.to_string(),
                     op,
@@ -2518,7 +2452,7 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
                 });
                 return;
             }
-            if let Ok(v) = lhs.replace('_', "").parse::<i128>() {
+            if let Some(v) = numeric_literal(lhs).and_then(|s| s.parse::<i128>().ok()) {
                 let flipped = match op {
                     BinOp::Lt => BinOp::Gt,
                     BinOp::Le => BinOp::Ge,
@@ -5060,5 +4994,21 @@ pub(crate) fn collect_defaulted_error_source_omissions<'tcx>(tcx: TyCtxt<'tcx>) 
     out
 }
 
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
 
-
+    #[test]
+    fn a_numeric_identifier_is_not_an_interval_hint() {
+        for expr in ["n < _1", "_1 > n", "n > _0e0", "_0e0 < n"] {
+            assert!(matches!(
+                parse_bound_conjuncts_public(expr).as_slice(),
+                [ParsedBoundHint::PlaceCmp { .. }]
+            ));
+        }
+        assert!(matches!(
+            parse_bound_conjuncts_public("n < 1_000").as_slice(),
+            [ParsedBoundHint::ConstCmp { val: 1000, .. }]
+        ));
+    }
+}

@@ -354,6 +354,43 @@ fn external_obligations<E: AnTTExecutor>(
     }
 }
 
+/// Even a fully proved implication requires external callers to meet
+/// its premise. Apply on structural proofs and after every cache lookup.
+pub(super) fn apply_caller_precondition(
+    raw: &RawRustFunction,
+    meta: &ContractMetadata,
+    verdict: &mut TargetVerdict,
+) {
+    if raw.mir_safety["is_public_api"] != true
+        || verdict
+            .active_boundaries
+            .iter()
+            .any(super::closure::is_caller_premise)
+    {
+        return;
+    }
+    let non_trivial_requires: Vec<&str> = meta
+        .requires
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.trim().is_empty() && r.trim() != "true")
+        .collect();
+    if !non_trivial_requires.is_empty() {
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: "public-api-caller-precondition".to_string(),
+            category: "caller_precondition".to_string(),
+            reason: "unverified-external-callers".to_string(),
+            assumption_text: format!(
+                "public API function requires external callers to uphold: {}",
+                non_trivial_requires.join(" && ")
+            ),
+        });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
+}
+
 fn apply_external_boundaries(
     verdict: &mut TargetVerdict,
     extern_matched_boundaries: &[(String, String)],
@@ -1533,33 +1570,8 @@ pub(super) fn verify_effects_exits<E: AnTTExecutor>(
         }
     }
 
-    // WS-3: A publicly exported function with a non-trivial `requires(...)` precondition
-    // relies on external callers upholding that precondition and cannot be unconditionally `Proved`.
-    let is_public_api = raw
-        .mir_safety
-        .get("is_public_api")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let non_trivial_requires: Vec<&str> = meta
-        .requires
-        .iter()
-        .map(String::as_str)
-        .filter(|r| !r.trim().is_empty() && r.trim() != "true")
-        .collect();
-    if is_public_api && !non_trivial_requires.is_empty() {
-        verdict.active_boundaries.push(crate::model::ActiveBoundary {
-            boundary_id: "public-api-caller-precondition".to_string(),
-            category: "caller_precondition".to_string(),
-            reason: "unverified-external-callers".to_string(),
-            assumption_text: format!(
-                "public API function requires external callers to uphold: {}",
-                non_trivial_requires.join(" && ")
-            ),
-        });
-        if verdict.proof_status == ProofStatus::Proved {
-            verdict.proof_status = ProofStatus::Conditional;
-        }
-    }
+    let is_public_api = raw.mir_safety["is_public_api"] == true;
+    apply_caller_precondition(raw, meta, &mut verdict);
 
     apply_external_boundaries(&mut verdict, &extern_matched_boundaries);
 

@@ -684,6 +684,9 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                         &failures,
                     );
                 }
+                if let Some(meta) = def.annotation.as_ref() {
+                    super::structural::apply_caller_precondition(raw, meta, &mut verdict);
+                }
                 // Scalar lowering can succeed even for ensures(true).
                 // That theorem supplies exit safety only. Apply this rule
                 // after cache lookup using the current parsed annotation.
@@ -742,21 +745,17 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 
     // A target filter limits verdicts, but the complete crate's callee
     // preconditions are still present in this compiler extraction.
-    crate::rust_mir::closure::verify_call_site_preconditions(&mut verdicts, &[report]);
+    super::closure::verify_call_site_preconditions(&mut verdicts, &[report], engine)?;
 
-    // WS-2: Fail-closed inter-procedural exits(unwind) propagation before closure promotion.
+    let dep_ids: std::collections::BTreeSet<String> = if is_dep_crate {
+        report.units.iter().map(|unit| unit.id.clone()).collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     if target_filter.is_none() {
-        let dep_ids: std::collections::BTreeSet<String> = if is_dep_crate {
-            report.units.iter().map(|unit| unit.id.clone()).collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
-        crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_ids);
-        crate::rust_mir::closure::verify_iterator_error_progress(&mut verdicts, &[report]);
-        // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
-        // (promotes pure acyclic caller chains from Conditional to Proved).
-        crate::rust_mir::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report]);
+        super::closure::verify_iterator_error_progress(&mut verdicts, &[report]);
     }
+    super::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report], &dep_ids)?;
 
     // WS-6: When `check_error_sources` is enabled, fail closed on defaulted local
     // `impl std::error::Error for T {}` items that omit `fn source` despite holding Error fields.
@@ -896,7 +895,7 @@ impl LibraryReplay {
             }
             verdicts.extend(results);
         }
-        check_workspace_edges(units, &mut verdicts, &Default::default());
+        check_workspace_edges(units, &mut verdicts, &Default::default(), engine)?;
         let receipt = VerificationReceipt::build(
             format!("rust-source:library-inventory:{}units", units.len()),
             profile.to_owned(),
@@ -944,16 +943,16 @@ impl LibraryReplay {
     }
 }
 
-pub fn check_workspace_edges(
+pub fn check_workspace_edges<E: AnTTExecutor>(
     extractions: &[RustExtractionReport],
     verdicts: &mut [TargetVerdict],
     dependencies: &std::collections::BTreeSet<String>,
-) {
+    engine: &VerificationEngine<E>,
+) -> Result<(), VerifyError> {
     let refs: Vec<&_> = extractions.iter().collect();
-    super::closure::propagate_unwind_exits(verdicts, &refs, dependencies);
-    super::closure::verify_call_site_preconditions(verdicts, &refs);
+    super::closure::verify_call_site_preconditions(verdicts, &refs, engine)?;
     super::closure::verify_iterator_error_progress(verdicts, &refs);
-    super::closure::apply_workspace_call_graph_closure(verdicts, &refs);
+    super::closure::apply_workspace_call_graph_closure(verdicts, &refs, dependencies)
 }
 
 #[cfg(test)]
