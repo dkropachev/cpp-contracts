@@ -1,7 +1,10 @@
 //! Match unresolved generic poll sites with concrete compiler selections.
 //! This is a dispatch proof, not a proof that the selected bodies are safe.
 //! Never edit the unspecialized call graph or its unwind boundaries.
+mod box_cleanup;
 mod proof;
+
+pub use box_cleanup::BoxCleanup;
 
 use super::check_project;
 use crate::engine::{AnTTExecutor, VerificationEngine};
@@ -52,6 +55,7 @@ pub struct Report {
     /// Includes the recursive drop and call shims, even when their
     /// callees remain unknown. Local selection does not close those edges.
     pub interactions: Vec<Value>,
+    pub box_cleanup: Vec<BoxCleanup>,
     pub open_dispatch: bool,
     pub unknown_drop: bool,
     pub theorem: Option<String>,
@@ -236,13 +240,14 @@ impl<'a> Definitions<'a> {
                 concrete_sha256: None,
                 sites: Vec::new(),
                 interactions: Vec::new(),
+                box_cleanup: Vec::new(),
                 open_dispatch: true,
                 unknown_drop: true,
                 theorem: None,
                 diagnostic: None,
             };
             match report.resolve(&request, wrapper, inner, &open) {
-                Ok(()) => {
+                Ok(concrete) => {
                     let digest = canonical_json_sha256(&(
                         &report,
                         &request.instances.digest,
@@ -257,6 +262,7 @@ impl<'a> Definitions<'a> {
                     report.theorem = project.shown_theorems.first().cloned();
                     v.theorem_names.extend(project.shown_theorems);
                     v.conjunct_receipts.push(receipt);
+                    box_cleanup::check(&mut report, concrete, request.inventory, v, engine)?;
                 }
                 Err(reason) => report.diagnostic = Some(reason.into()),
             }
@@ -301,13 +307,13 @@ fn link(pre: &Value, block_id: usize, optimized: &Value, target: &Instance) -> C
 }
 
 impl Report {
-    fn resolve(
+    fn resolve<'a>(
         &mut self,
-        r: &Request<'_>,
+        r: &Request<'a>,
         wrapper: &RawRustFunction,
         inner: &RawRustFunction,
         open: &[&Value],
-    ) -> Check<()> {
+    ) -> Check<&'a Value> {
         if !r.instances.exact {
             return Err("incomplete poll instance inventory");
         }
@@ -376,7 +382,7 @@ impl Report {
         }) {
             return Err("additional open optimized poll site");
         }
-        Ok(())
+        Ok(concrete)
     }
 }
 

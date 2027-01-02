@@ -1,0 +1,28 @@
+-- One invoked method, with its outcomes kept separate. A non-returning
+-- method is never assumed to take either continuation.
+pub data Exit : Type 0 where
+  returned : Exit
+  resumed : Exit
+  terminated : Exit
+
+pub data Phase : Type 0 where
+  ordinary : Phase
+  cleaning : Phase
+
+-- The first two locals are the source and destination of a copy.
+-- The third is the receiver actually moved into the call.
+pub data Tail : Type 0 where
+  invoke : ℕ → Phase → ℕ → ℕ → ℕ → Method → Exit → Exit → Tail
+
+-- Read the box field, drop through the resulting pointer, then follow
+-- one of the two continuations. Numbers identify locals and MIR blocks.
+pub data Glue : Type 0 where
+  projectField : ℕ → ℕ → ℕ → ℕ → ℕ → Tail → Tail → Glue
+
+-- One invocation on the same owner's copy on either exit of the
+-- dynamic drop. The call can itself unwind, including a double unwind.
+pub data Once : ℕ → Method → Glue → Type 0 where
+  both : (owner ptr normal exceptional a b : ℕ) → (method : Method) →
+    Once owner method (projectField owner ptr ptr normal exceptional
+      (invoke normal ordinary owner a a method returned resumed)
+      (invoke exceptional cleaning owner b b method resumed terminated))

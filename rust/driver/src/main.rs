@@ -3,6 +3,7 @@
 mod boundaries;
 mod scalar_calls;
 mod box_checks;
+mod box_cleanup;
 mod external;
 mod atomic;
 mod coverage;
@@ -6644,7 +6645,7 @@ fn extract_mir_safety<'tcx>(
 
     let edges::Inventory {
         sites, calls: delegated_providers, drops: local_drop_callees,
-        open: open_dispatch, unknown_drop: has_external_drop,
+        open: open_dispatch, unknown_drop: has_external_drop, box_cleanup: _,
     } = edges::collect(tcx, typing_env, body, &checked_calls, &call_boundaries);
     let mut fields = vec![
         ("interaction_sites", Json::Arr(sites)),

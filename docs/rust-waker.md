@@ -357,3 +357,38 @@ CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driv
   cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
     --test rust_replay -- --ignored resolve_emitted_poll
 ```
+
+### Cleanup of a boxed trait object
+
+An emitted poll can reach drop glue for a `Box<dyn Trait>` through
+several enclosing shims. The compiler can know the box destructor even
+when the vtable target for the pointee's destructor remains unknown.
+The verifier checks the two continuations of that dynamic drop
+separately.
+
+The compiler resolves the box type, its ownership fields and its
+`Drop` implementation from the instantiated declarations. The verifier
+compares these identities with the projection, receiver and selected
+calls in the generated MIR. Every statement, block and interaction in
+the box shim must belong to the supported control flow.
+
+| Dynamic drop | If the box destructor returns | If the box destructor unwinds |
+| --- | --- | --- |
+| Returns | Return to the caller | Resume unwinding |
+| Unwinds | Resume the original unwind | Terminate |
+
+Both kernels check that either exit invokes the selected box destructor
+exactly once on a copy of the original owner reference. The result is
+local to one invocation of the shim. It does not establish that the
+dynamic drop ever exits, that the reference is valid or that the
+destructor frees memory. The dynamic target stays in `interactions` as
+`unknown-drop`. The safety, memory and progress gates retain their
+separate obligations.
+
+Inspect `rust_builds[].poll_dispatch[].box_cleanup` for the shim digest,
+compiler trace and `obligations.box_cleanup_…` theorem or diagnostic.
+Custom allocators, unrecognized layouts and additional effects receive
+no theorem. The cross-crate test above exercises a boxed trait object
+and a different instantiation with no box. It also inserts a second
+destructor call on the unwind path and checks that replay rejects the
+modified report even after its checksum is recomputed.
