@@ -134,6 +134,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
                 .map(|spec| build_async_progress_report(ProofStatus::Unproved, spec, false))
                 .transpose()?;
             let verdict = TargetVerdict {
+                unwind_path: None,
                 target_id: target.id.clone(),
                 qualified_name: target.qualified_name.clone(),
                 source_file: target.source_file.clone(),
@@ -168,6 +169,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
                 .map(|spec| build_async_progress_report(ProofStatus::Unproved, spec, false))
                 .transpose()?;
             let verdict = TargetVerdict {
+                unwind_path: None,
                 target_id: target.id.clone(),
                 qualified_name: target.qualified_name.clone(),
                 source_file: target.source_file.clone(),
@@ -333,6 +335,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         };
 
         let verdict = TargetVerdict {
+            unwind_path: None,
             target_id: target.id.clone(),
             qualified_name: target.qualified_name.clone(),
             source_file: target.source_file.clone(),

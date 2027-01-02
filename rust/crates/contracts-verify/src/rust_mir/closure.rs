@@ -12,7 +12,9 @@ pub use preconditions::THEOREM as PRECONDITIONS;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{ActiveBoundary, TargetVerdict, VerificationDomain};
+use crate::model::{
+    ActiveBoundary, TargetVerdict, UnwindHop, UnwindPath, UnwindReason, VerificationDomain,
+};
 
 pub const DELEGATED_BOUNDARY_ID: &str = "mir-exits-delegated-callees";
 const UNWIND_BOUNDARY_ID: &str = "mir-exits-unwind-cleanup-only";
@@ -145,21 +147,80 @@ fn is_unwind_verdict(v: &TargetVerdict) -> bool {
         .any(|b| b.boundary_id == UNWIND_BOUNDARY_ID)
 }
 
+// Keep the same boundary ID (and gate) on a dependency reached by the
+// per-crate pass. The workspace pass can then follow the actual edges
+// through that dependency instead of mistaking it for a local obligation.
+const TRANSITIVE_UNWIND: &str = "transitive-unwind";
+
+#[derive(Clone, Copy)]
+enum Unwind<'a> {
+    Root(UnwindReason),
+    Via(&'a str),
+}
+
+// Multi-source breadth-first search. At each distance the compiler hashes
+// break ties. A predecessor is set only once, even in recursive components.
+fn trace_callers<'a>(
+    callers: &BTreeMap<&'a str, Vec<&'a str>>,
+    paths: &mut BTreeMap<&'a str, Unwind<'a>>,
+    mut frontier: BTreeSet<&'a str>,
+) {
+    while !frontier.is_empty() {
+        let mut next = BTreeSet::new();
+        for callee in frontier {
+            for &caller in callers.get(callee).into_iter().flatten() {
+                if let std::collections::btree_map::Entry::Vacant(slot) = paths.entry(caller) {
+                    slot.insert(Unwind::Via(callee));
+                    next.insert(caller);
+                }
+            }
+        }
+        frontier = next;
+    }
+}
+
+fn unwind_path(graph: &Graph<'_>, paths: &BTreeMap<&str, Unwind<'_>>, start: &str) -> UnwindPath {
+    let mut path = Vec::new();
+    let mut hash = start;
+    loop {
+        let node = &graph[hash];
+        path.push(UnwindHop {
+            name: node.raw.qualified_name.clone(),
+            target_id: node.target.into(),
+            definition: hash.into(),
+            provider: node.deps.provider.clone(),
+            source_file: node.raw.source.begin.file.clone(),
+            line: node.raw.source.begin.line,
+        });
+        match paths[hash] {
+            Unwind::Via(callee) => hash = callee,
+            Unwind::Root(reason) => return UnwindPath { reason, path },
+        }
+    }
+}
+
 fn propagate_unwind_exits(
     verdicts: &mut [TargetVerdict],
     graph: &Graph<'_>,
     dependency_target_ids: &BTreeSet<String>,
 ) -> usize {
-    let mut unwind_set = BTreeSet::new();
     let mut verdict_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (idx, v) in verdicts.iter().enumerate() {
         verdict_indices.entry(&v.target_id).or_default().push(idx);
     }
     let mut indices = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    let mut inherited = BTreeSet::new();
     for (&hash, node) in graph {
         if let Some(entries) = verdict_indices.get(node.target) {
-            if entries.iter().any(|&i| is_unwind_verdict(&verdicts[i])) {
-                unwind_set.insert(hash);
+            for boundary in entries.iter().flat_map(|&i| &verdicts[i].active_boundaries) {
+                if boundary.boundary_id == UNWIND_BOUNDARY_ID {
+                    if boundary.reason == TRANSITIVE_UNWIND {
+                        inherited.insert(hash);
+                    } else {
+                        paths.insert(hash, Unwind::Root(UnwindReason::CleanupOnly));
+                    }
+                }
             }
             indices.insert(hash, entries.clone());
         }
@@ -169,69 +230,90 @@ fn propagate_unwind_exits(
                 .next()
                 .is_some()
             {
-                unwind_set.insert(hash);
+                paths.insert(hash, Unwind::Root(UnwindReason::ExternalMayPanic));
             }
         });
     }
-    let mut violated_count = 0usize;
-    loop {
-        let mut newly_added = Vec::new();
-        for (&caller, node) in graph {
-            if unwind_set.contains(caller) {
-                continue;
-            }
-            if let Some((dep, _)) = node.deps.edges().find(|(dep, provider)| {
-                unwind_set.contains(dep.as_str())
-                    && matches_provider(node, &graph[dep.as_str()], provider)
-            }) {
-                newly_added.push((caller, &graph[dep.as_str()].raw.qualified_name));
-            }
-        }
-        if newly_added.is_empty() {
-            break;
-        }
-        for (caller, bad_callee) in newly_added {
-            unwind_set.insert(caller);
-            let Some(indices) = indices.get(caller) else {
-                continue;
-            };
-            for &idx in indices {
-                let v = &mut verdicts[idx];
-                if !matches!(
-                    v.proof_status,
-                    ProofStatus::Proved | ProofStatus::Conditional
-                ) || is_unwind_verdict(v)
-                {
-                    continue;
-                }
-                if dependency_target_ids.contains(&v.target_id) {
-                    v.proof_status = ProofStatus::Conditional;
-                    v.active_boundaries.push(crate::model::ActiveBoundary {
-                        boundary_id: UNWIND_BOUNDARY_ID.to_string(),
-                        category: "third_party".to_string(),
-                        reason: "unwind-safety-not-panic-freedom".to_string(),
-                        assumption_text: format!(
-                            "--verify-dep function transitively calls potentially unwinding callee `{bad_callee}`; panic-freedom remains unproved"
-                        ),
-                    });
-                } else {
-                    invalidate(v);
-                    let msg = format!(
-                        "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`"
-                    );
-                    match v.diagnostic {
-                        Some(ref mut d) if !d.is_empty() => {
-                            d.push_str("; ");
-                            d.push_str(&msg);
-                        }
-                        _ => v.diagnostic = Some(msg),
-                    }
-                    violated_count += 1;
-                }
+    if paths.is_empty() && inherited.is_empty() {
+        return 0;
+    }
+    let mut callers = BTreeMap::<&str, Vec<&str>>::new();
+    for (&caller, node) in graph {
+        for (dep, provider) in node.deps.edges() {
+            if graph
+                .get(dep.as_str())
+                .is_some_and(|n| matches_provider(node, n, provider))
+            {
+                callers.entry(dep.as_str()).or_default().push(caller);
             }
         }
     }
+    let roots = paths.keys().copied().collect();
+    trace_callers(&callers, &mut paths, roots);
+    // A filtered inventory can omit the local root. Its existing boundary
+    // still blocks callers, but no path through a missing provider is known.
+    let mut missing = BTreeSet::new();
+    for &hash in &inherited {
+        if let std::collections::btree_map::Entry::Vacant(slot) = paths.entry(hash) {
+            slot.insert(Unwind::Root(UnwindReason::UnresolvedTransitive));
+            missing.insert(hash);
+        }
+    }
+    trace_callers(&callers, &mut paths, missing);
 
+    let mut violated_count = 0usize;
+    for (&caller, &link) in &paths {
+        let Unwind::Via(dep) = link else { continue };
+        if inherited.contains(caller) {
+            continue;
+        }
+        let Some(indices) = indices.get(caller) else {
+            continue;
+        };
+        let bad_callee = &graph[dep].raw.qualified_name;
+        for &idx in indices {
+            let v = &mut verdicts[idx];
+            if !matches!(
+                v.proof_status,
+                ProofStatus::Proved | ProofStatus::Conditional
+            ) || is_unwind_verdict(v)
+            {
+                continue;
+            }
+            if dependency_target_ids.contains(&v.target_id) {
+                v.proof_status = ProofStatus::Conditional;
+                v.active_boundaries.push(crate::model::ActiveBoundary {
+                    boundary_id: UNWIND_BOUNDARY_ID.to_string(),
+                    category: "third_party".to_string(),
+                    reason: TRANSITIVE_UNWIND.into(),
+                    assumption_text: format!(
+                        "--verify-dep function transitively calls potentially unwinding callee `{bad_callee}`; panic-freedom remains unproved"
+                    ),
+                });
+            } else {
+                invalidate(v);
+                let trace = unwind_path(graph, &paths, caller);
+                let names = trace
+                    .path
+                    .iter()
+                    .map(|hop| hop.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                let msg = format!(
+                    "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`; panic freedom unproved along {names}"
+                );
+                v.unwind_path = Some(trace);
+                match v.diagnostic {
+                    Some(ref mut d) if !d.is_empty() => {
+                        d.push_str("; ");
+                        d.push_str(&msg);
+                    }
+                    _ => v.diagnostic = Some(msg),
+                }
+                violated_count += 1;
+            }
+        }
+    }
     violated_count
 }
 
@@ -1287,11 +1369,15 @@ mod tests {
             unlowered_clause_count: 0,
             counterexamples: Vec::new(),
             diagnostic: Some("ok".into()),
+            unwind_path: None,
         }
     }
 
-    fn extracted_edge(caller: &str, dependency: Option<&str>) -> RawRustFunction {
-        let ids = dependency
+    fn extracted_edge<'a>(
+        caller: &str,
+        dependencies: impl IntoIterator<Item = &'a str>,
+    ) -> RawRustFunction {
+        let ids = dependencies
             .into_iter()
             .map(|name| format!("h_{name}"))
             .collect::<Vec<_>>();
@@ -1301,9 +1387,9 @@ mod tests {
                 "is_acyclic": true,
                 "provider_hash": "provider",
                 "call_providers": ids.iter().map(|id| (id, "provider")).collect::<BTreeMap<_, _>>(),
-                "interaction_sites": ids.iter().map(|id| json!({
+                "interaction_sites": ids.iter().enumerate().map(|(index, id)| json!({
                     "caller": format!("h_{caller}"),
-                    "block": 1, "cleanup": true, "normal": 2, "unwind": "abort",
+                    "block": index + 1, "cleanup": true, "normal": 2, "unwind": "abort",
                     "kind": "call", "callee": id, "provider": "provider",
                 })).collect::<Vec<_>>(),
                 "call_sites": [],
@@ -1384,6 +1470,10 @@ mod tests {
             1
         );
         assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
+        assert_eq!(
+            verdicts[1].unwind_path.as_ref().unwrap().reason,
+            UnwindReason::ExternalMayPanic
+        );
         assert!(verdicts[1]
             .diagnostic
             .as_deref()
@@ -1461,6 +1551,76 @@ mod tests {
         assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
         assert!(is_unwind_verdict(&verdicts[5]));
         assert_eq!(verdicts[4].proof_status, ProofStatus::Violated);
+        let single_pass = verdicts[4].unwind_path.clone().unwrap();
+        assert_eq!(single_pass.reason, UnwindReason::CleanupOnly);
+        let path = &single_pass.path;
+        assert_eq!(path.len(), 3);
+        assert_eq!(path[0].target_id, "rustc:app::dep_caller");
+        assert_eq!(path[1].definition, "h_dep::wrapper");
+        assert_eq!(path[2].provider, "provider");
+        assert_eq!(path[2].name, "dep::panics");
+        assert_eq!(path[2].source_file, "src/lib.rs");
+        assert_eq!(path[2].line, 1);
+
+        // Reuse the already closed dependency as in the workspace pass.
+        // Neither its display text nor the order of the reports is evidence.
+        for boundary in &mut verdicts[5].active_boundaries {
+            boundary.assumption_text = "unrelated".into();
+        }
+        verdicts[4] = mk_verdict("app::dep_caller", ProofStatus::Proved, None);
+        let both = graph(&[&rep_dep, &rep_ws]).unwrap();
+        assert_eq!(propagate_unwind_exits(&mut verdicts, &both, &deps), 1);
+        assert_eq!(verdicts[4].unwind_path.as_ref(), Some(&single_pass));
+        assert_eq!(propagate_unwind_exits(&mut verdicts, &both, &deps), 0);
+
+        // A different provider invalidates that edge. A boundary from
+        // the first pass still blocks promotion but cannot identify a root.
+        let mut changed = rep_dep;
+        changed.extraction.functions[1].mir_safety["provider_hash"] = json!("different");
+        let mismatched = graph(&[&changed, &rep_ws]).unwrap();
+        verdicts[4] = mk_verdict("app::dep_caller", ProofStatus::Proved, None);
+        assert_eq!(propagate_unwind_exits(&mut verdicts, &mismatched, &deps), 1);
+        let partial = verdicts[4].unwind_path.as_ref().unwrap();
+        assert_eq!(partial.reason, UnwindReason::UnresolvedTransitive);
+        assert_eq!(partial.path.len(), 2);
+        verdicts[4] = mk_verdict("app::dep_caller", ProofStatus::Proved, None);
+        verdicts[5] = mk_verdict("dep::wrapper", ProofStatus::Proved, None);
+        assert_eq!(propagate_unwind_exits(&mut verdicts, &mismatched, &deps), 0);
+        assert_eq!(verdicts[4].proof_status, ProofStatus::Proved);
+    }
+
+    #[test]
+    fn unwind_paths_end_at_the_nearest_root_even_in_a_cycle() {
+        let report = mk_report(
+            "app",
+            vec![
+                extracted_edge("b", ["z", "a", "x", "far"]),
+                extracted_edge("a", Some("b")),
+                extracted_edge("far", Some("c")),
+                extracted_edge("c", None),
+                extracted_edge("x", None),
+                extracted_edge("z", None),
+            ],
+        );
+        let mut rows: Vec<_> =
+            ["a", "b", "far"]
+                .into_iter()
+                .map(|name| mk_verdict(name, ProofStatus::Proved, None))
+                .chain(["z", "c", "x"].into_iter().map(|name| {
+                    mk_verdict(name, ProofStatus::Conditional, Some(UNWIND_BOUNDARY_ID))
+                }))
+                .collect();
+        assert_eq!(
+            propagate_unwind_exits(&mut rows, &graph(&[&report]).unwrap(), &BTreeSet::new()),
+            3
+        );
+        let trace = rows[0].unwind_path.as_ref().unwrap();
+        let ids: Vec<_> = trace
+            .path
+            .iter()
+            .map(|node| node.definition.as_str())
+            .collect();
+        assert_eq!(ids, ["h_a", "h_b", "h_x"]);
     }
 
     #[test]

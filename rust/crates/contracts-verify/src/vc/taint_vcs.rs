@@ -262,6 +262,7 @@ impl TaintVcReport {
         };
 
         TargetVerdict {
+            unwind_path: None,
             target_id: self.function_id.clone(),
             qualified_name: self.symbol.clone(),
             source_file: self.source_file.clone(),

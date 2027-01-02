@@ -587,6 +587,36 @@ pub struct VerificationTarget {
     pub async_progress: Option<AsyncProgressSpec>,
 }
 
+/// Why panic freedom is unproved at the end of a compiler-resolved path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnwindReason {
+    CleanupOnly,
+    ExternalMayPanic,
+    UnresolvedTransitive,
+}
+
+/// A definition selected by the call graph, with its compiler provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnwindHop {
+    pub name: String,
+    pub target_id: String,
+    pub definition: String,
+    pub provider: String,
+    pub source_file: String,
+    pub line: u32,
+}
+
+/// Diagnostic path from a violated obligation to a possible unwind.
+/// The path does not establish reachability or a concrete panic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnwindPath {
+    pub reason: UnwindReason,
+    pub path: Vec<UnwindHop>,
+}
+
 /// Verified outcome for a single `VerificationTarget`.
 ///
 /// Strictly separates `annotation_status` (`AnnotationStatus`) from `proof_status`
@@ -617,6 +647,8 @@ pub struct TargetVerdict {
     pub unlowered_clause_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counterexamples: Vec<ConcreteCounterexample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unwind_path: Option<UnwindPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
@@ -646,6 +678,7 @@ struct TargetVerdictWire {
     unlowered_clause_count: usize,
     #[serde(default)]
     counterexamples: Vec<ConcreteCounterexample>,
+    unwind_path: Option<UnwindPath>,
     #[serde(default)]
     diagnostic: Option<String>,
 }
@@ -673,6 +706,7 @@ impl<'de> Deserialize<'de> for TargetVerdict {
             theorem_strength: raw.theorem_strength,
             unlowered_clause_count: raw.unlowered_clause_count,
             counterexamples: raw.counterexamples,
+            unwind_path: raw.unwind_path,
             diagnostic: raw.diagnostic,
         };
         crate::classify::validate_target_verdict(&verdict).map_err(serde::de::Error::custom)?;
