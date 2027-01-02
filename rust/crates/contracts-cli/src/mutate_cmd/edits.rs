@@ -36,6 +36,7 @@ struct Edit {
     after: String,
     expect: Expected,
     diagnostic_contains: Option<String>,
+    recursive_callee: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -85,6 +86,7 @@ impl Edit {
                 .as_ref()
                 .is_some_and(|s| s.trim().is_empty())
             || (self.expect == Expected::Precondition && self.diagnostic_contains.is_none())
+            || (self.expect == Expected::Progress) != self.recursive_callee.is_some()
         {
             return Err(format!(
                 "{} needs one unambiguous, nonempty source change and a specific expected result",
@@ -118,14 +120,95 @@ impl Edit {
             || row.source_file != self.file
             || row.qualified_name != self.definition
             || row.progress.discharged_by_safety
-            || report.unlowered_clause_count != 0
-            || report.tool_error_count != 0
-            || report.unsupported_count != 0
-            || report.unproved_count != 0
         {
             return Err(bad());
         }
+        if report.unlowered_clause_count != 0
+            || report.tool_error_count != 0
+            || report.unproved_count != 0
+        {
+            return Err(format!(
+                "{}: incomplete package proof ({} unlowered clauses, {} tool errors, {} unproved)",
+                self.id,
+                report.unlowered_clause_count,
+                report.tool_error_count,
+                report.unproved_count
+            ));
+        }
         Ok(index)
+    }
+
+    // A missing proof by itself is never a progress counterexample. Require
+    // the compiler to identify the same direct callee in both builds, and
+    // a new direct recursive call in the edited body. Retain its independent
+    // source verdict even when recursion is outside the functional fragment.
+    fn recursion(
+        &self,
+        report: &VerificationReceipt,
+        changed: bool,
+    ) -> Result<Option<serde_json::Value>, String> {
+        use contracts_verify::rust_mir::delegations::{Delegations, Kind};
+        let incomplete = || {
+            format!("{}: {} unsupported definitions, expected complete evidence outside the declared recursive edit",self.id,report.unsupported_count)
+        };
+        let Some(id) = &self.recursive_callee else {
+            return if report.unsupported_count == 0 {
+                Ok(None)
+            } else {
+                Err(incomplete())
+            };
+        };
+        let missing = || {
+            format!(
+                "{}: missing compiler evidence for direct call to {id} (edited={changed})",
+                self.id
+            )
+        };
+        let build = &report.rust_builds[0];
+        let find = |id: &str| {
+            let idx = build.target_ids.iter().position(|s| s == id)?;
+            build.delegations.get(idx)
+        };
+        let caller = find(&self.target_id).ok_or_else(missing)?;
+        let callee = find(id).ok_or_else(missing)?;
+        let row = report
+            .verdicts
+            .iter()
+            .find(|r| &r.target_id == id)
+            .ok_or_else(missing)?;
+        let direct = |d: &Delegations| {
+            d.provider == callee.provider
+                && d.calls.get(&callee.definition) == Some(&callee.provider)
+                && d.sites.iter().any(|s| {
+                    s.kind == Kind::Call
+                        && !s.cleanup
+                        && s.caller == d.definition
+                        && s.callee.as_ref() == Some(&callee.definition)
+                        && s.provider.as_ref() == Some(&callee.provider)
+                        && s.normal.is_some()
+                })
+        };
+        if caller.definition == callee.definition
+            || row.source_file != self.file
+            || row.progress.discharged_by_safety
+            || !direct(caller)
+            || direct(callee) != changed
+            || (!changed
+                && (row.proof_status != ProofStatus::Proved
+                    || row.progress.outcome != ProofStatus::Proved))
+            || (changed && row.progress.outcome != ProofStatus::Unproved)
+        {
+            return Err(missing());
+        }
+        let recursive = changed && row.proof_status == ProofStatus::Unsupported;
+        if report.unsupported_count != usize::from(recursive) || report.violated_count != 0 {
+            return Err(incomplete());
+        }
+        Ok(Some(json!({
+            "id": id, "definition": row.qualified_name, "caller_hash": caller.definition,
+            "callee_hash": callee.definition, "provider": callee.provider, "recursive": changed,
+            "source": row.proof_status, "progress": row.progress, "diagnostic": row.diagnostic
+        })))
     }
 
     fn baseline(&self, row: &TargetVerdict) -> bool {
@@ -289,10 +372,12 @@ pub(super) fn run(
             Ok((report, index))
         };
         let (baseline, original_index) = verify(&original)?;
+        let original_callee = edit.recursion(&baseline, false)?;
         atomic_write_text(&file, &changed).map_err(|e| e.to_string())?;
         let (variant, changed_index) = verify(&changed)?;
         atomic_write_text(&file, &original).map_err(|e| e.to_string())?;
         let (restored, _) = verify(&original)?;
+        let modified_callee = edit.recursion(&variant, true)?;
         let initial = &baseline.rust_builds[0];
         let modified = &variant.rust_builds[0];
         if baseline != restored
@@ -317,6 +402,7 @@ pub(super) fn run(
             ));
         }
         controls.push(json!({
+            "original_callee":original_callee, "modified_callee":modified_callee,
             "id":edit.id, "file":edit.file,"target":edit.target_id,"definition":edit.definition,
             "baseline":original_row.proof_status, "theorems":original_row.theorem_names,
             "compiler_sha256":initial.compiler_sha256, "modified_compiler_sha256":modified.compiler_sha256,

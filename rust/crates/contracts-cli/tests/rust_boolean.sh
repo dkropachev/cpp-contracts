@@ -123,10 +123,14 @@ target_id="$(jq -er '.verdicts[]|select(.qualified_name=="policy::forward").targ
 before="fn next(x: u8) -> u8 { x }"
 after="fn next(x: u8) -> u8 { if x == 0 { x } else { next(x) } }"
 expect="progress"
+recursive_callee="$(jq -er '.verdicts[]|select(.qualified_name=="policy::next").target_id' build/controls/caller.json)"
 PLAN
 "${edits[@]}" > build/controls/caller-edit.json
 jq -e '.passed and (.controls[0]|.baseline=="proved" and .progress.outcome=="unproved"
-  and (.progress.discharged_by_safety|not))' build/controls/caller-edit.json
+  and (.progress.discharged_by_safety|not) and (.original_callee.recursive|not)
+  and .modified_callee.recursive)' build/controls/caller-edit.json
+sed -i 's/next(x) } }/x } }/' build/controls/edits.toml
+reject 'missing compiler evidence for direct call' "${edits[@]}"
 git restore src/lib.rs
 # End isolated edits
 reject 'expected --matrix packages' "${scorecard[@]}"

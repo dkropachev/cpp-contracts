@@ -463,8 +463,13 @@ Use a TOML file with `schema_version = 1`, a Cargo `package`, a verifier
 * `precondition` requires a call-site proof and a violation of the specified
   precondition. The caller can still depend on an external premise. Its
   conditional status stays visible.
-* `progress` requires a proved normal return and loss of that proof when the
-  implementation changes. A safety verdict cannot supply a progress proof.
+* `progress` checks a recursive edit. Specify the callee's compiler target
+  ID in `recursive_callee`. The caller and callee must both have proved
+  normal returns before the edit. Both must lose that proof. The compiler
+  must show the original direct call and a new direct self-call in the
+  edited callee. Its functional verdict can become unsupported and stays
+  visible in the report. No other unsupported result is permitted.
+  A safety verdict cannot supply a progress proof.
 
 Keep the complete reports when running in CI. Each edit must change the
 compiler digest, match the selected definition before and after the edit,
