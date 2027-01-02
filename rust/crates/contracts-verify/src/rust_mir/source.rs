@@ -758,6 +758,10 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     }
     super::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report], &dep_ids)?;
 
+    if is_dep_crate {
+        super::poll_state::compose(report, &mut verdicts, engine)?;
+    }
+
     // WS-6: When `check_error_sources` is enabled, fail closed on defaulted local
     // `impl std::error::Error for T {}` items that omit `fn source` despite holding Error fields.
     if engine.check_error_sources() && !is_dep_crate && target_filter.is_none() {
