@@ -1203,6 +1203,7 @@ pub fn execute_driver_plan(
     let mut cmd = Command::new(&plan.program);
     cmd.env_remove("CPP_CONTRACTS_RUST_COVERAGE")
         .env_remove("CPP_CONTRACTS_RUST_VERIFY_INSTANCES")
+        .env_remove("CPP_CONTRACTS_RUST_POLL_PROVIDERS")
         .env_remove("CPP_CONTRACTS_RUST_SPECIALIZATIONS")
         .env_remove("CPP_CONTRACTS_RUST_MEMORY")
         .env_remove("CPP_CONTRACTS_RUST_PRIMARY_UNITS")

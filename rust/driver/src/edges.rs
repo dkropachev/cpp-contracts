@@ -60,6 +60,33 @@ pub(super) fn collect<'tcx>(
     checked: &HashSet<BasicBlock>,
     boundaries: &HashMap<BasicBlock, String>,
 ) -> Inventory {
+    collect_impl(tcx, env, body, checked, boundaries, None)
+}
+
+pub(super) fn specialized<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    emitted: &HashSet<Instance<'tcx>>,
+) -> Inventory {
+    collect_impl(
+        tcx,
+        env,
+        body,
+        &HashSet::new(),
+        &HashMap::new(),
+        Some(emitted),
+    )
+}
+
+fn collect_impl<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    checked: &HashSet<BasicBlock>,
+    boundaries: &HashMap<BasicBlock, String>,
+    emitted: Option<&HashSet<Instance<'tcx>>>,
+) -> Inventory {
     let mut result = Inventory::default();
     let mut pending = Vec::new();
     let mut shims = HashMap::new();
@@ -70,7 +97,19 @@ pub(super) fn collect<'tcx>(
         } else {
             TypingEnv::fully_monomorphized()
         };
-        for (bb, data) in mir::traversal::preorder(body) {
+        // Specialization compares identical block inventories, including
+        // dead blocks and no-op drops. Ordinary delegation uses reachable
+        // blocks and omits unnecessary drops as before.
+        let ordinary = emitted.is_none().then(|| mir::traversal::preorder(body));
+        let all = emitted
+            .is_some()
+            .then(|| body.basic_blocks.iter_enumerated());
+        for (bb, data) in ordinary
+            .into_iter()
+            .flatten()
+            .chain(all.into_iter().flatten())
+        {
+            let mut noop = None;
             let (instance, normal, unwind, drop) = match &data.terminator().kind {
                 TerminatorKind::Call {
                     func,
@@ -85,6 +124,9 @@ pub(super) fn collect<'tcx>(
                         let ty = i.args.type_at(0);
                         if ty.needs_drop(tcx, env) {
                             (glue(tcx, ty), *target, Some(*unwind), true)
+                        } else if emitted.is_some() {
+                            noop = Some(ty);
+                            (None, *target, Some(*unwind), true)
                         } else {
                             (instance, *target, Some(*unwind), false)
                         }
@@ -100,9 +142,14 @@ pub(super) fn collect<'tcx>(
                 } => {
                     let ty = place.ty(body, tcx).ty;
                     if !ty.needs_drop(tcx, env) {
-                        continue;
+                        if emitted.is_none() {
+                            continue;
+                        }
+                        noop = Some(ty);
+                        (None, Some(*target), Some(*unwind), true)
+                    } else {
+                        (glue(tcx, ty), Some(*target), Some(*unwind), true)
                     }
-                    (glue(tcx, ty), Some(*target), Some(*unwind), true)
                 }
                 TerminatorKind::Assert {
                     target,
@@ -153,13 +200,26 @@ pub(super) fn collect<'tcx>(
                     row.push(("boundary", Json::Str(id.clone())));
                 }
             }
-            let mut kind = if drop { "unknown-drop" } else { "open" };
+            let mut kind = if let Some(ty) = noop {
+                row.push((
+                    "drop_type",
+                    specialization::fingerprint(tcx, tcx.erase_and_anonymize_regions(ty)),
+                ));
+                "noop-drop"
+            } else if drop {
+                "unknown-drop"
+            } else {
+                "open"
+            };
             if let Some(inst) = instance {
                 let def = inst.def_id();
                 let hash = coverage::id(tcx, def);
                 let provider = origins::safety_provider(tcx, def);
                 row.push(("callee", Json::Str(hash.clone())));
                 row.push(("provider", Json::Str(provider.clone())));
+                if let Some(emitted) = emitted {
+                    row.extend(poll_instances::details(tcx, inst, emitted));
+                }
                 match inst.def {
                     _ if unwind.is_none() => {}
                     InstanceKind::Shim(

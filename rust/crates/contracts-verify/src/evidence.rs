@@ -75,6 +75,10 @@ pub struct RustBuild {
     pub specializations: Option<crate::rust_mir::specialization::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::rust_mir::memory::Report>,
+    /// Dispatch within a verified direct await, scoped to an emitted coroutine.
+    /// A selected target still needs a separate callee and destructor proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poll_dispatch: Vec<crate::rust_mir::poll_dispatch::Report>,
     /// Metadata from the same rustc definitions, in target_ids order.
     pub annotations: Vec<Option<contracts_frontend_rust::ContractMetadata>>,
     /// Invocation spans for direct contract attributes. Inherited contracts

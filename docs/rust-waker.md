@@ -308,3 +308,52 @@ CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driv
   cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
     --test rust_replay -- --ignored check_direct_await
 ```
+
+### Resolving calls and drops for an emitted poll
+
+A generic poll can invoke a trait method through a type parameter. Its
+source MIR can also contain a drop whose implementation depends on that
+parameter. The concrete implementation can differ for each instantiation
+of the same coroutine.
+
+For a dependency group built with code generation, the verifier starts
+with the emitted symbols for a coroutine that has a checked direct await.
+It follows the selected wrapper and field polls through the compiler's
+actual substitutions. All three instances must be present in the
+consumer's code generation inventory. The caller, dependency, method and
+provider identities must agree with the await proof.
+
+The verifier compares the defining crate's generic sites with the loaded
+optimized MIR before applying the type arguments. A match requires a
+compiler source file identity, byte range, generic type, operation and
+cleanup role. A single expression can produce several blocks. The check
+keeps every possible pairing, requires equal multiplicity and rejects
+conflicting selections. Block numbers can be compared directly only
+between the same optimized body before and after substitution.
+
+The report records each attempted mapping under
+`rust_builds[].poll_dispatch`. The `sites` list includes the original
+block and the candidate concrete edges. The `interactions` list retains
+the surrounding calls, compiler shims and destructor edges. A selected
+method or glue instance can reside in another compilation unit. Its
+`emitted` flag says whether the current consumer emitted it.
+
+Both kernels check `obligations.poll_dispatch_…` for complete direct
+mappings. Each selected method must implement the source trait item.
+Each drop must match the instantiated place type, including a type for
+which the compiler determined that no drop was needed. Both checks
+preserve the distinction between normal and cleanup paths.
+
+The theorem identifies the operations to verify. It establishes no
+callee postcondition or guarantee that destruction succeeds. Unresolved
+operations inside a shim remain visible, as do the original generic
+boundaries and the caller's independent obligations. A result for one
+emitted substitution gives no credit to other instantiations.
+
+Run the cross-crate regression in the pinned toolchain image.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_replay -- --ignored resolve_emitted_poll
+```

@@ -916,6 +916,7 @@ pub(crate) fn rust_build_evidence(
     Ok(contracts_verify::evidence::RustBuild {
         specializations,
         memory,
+        poll_dispatch: Vec::new(),
         feature_selection,
         dependencies: Vec::new(),
         resolved_providers: raw.resolved_providers.clone(),
@@ -1208,6 +1209,7 @@ pub(crate) fn verify_rust_manifest(
         })?;
         let mut cell_verdicts = Vec::new();
         let mut cell_extractions = Vec::new();
+        let first_build = rust_builds.len();
         let mut separate_verdicts = Vec::new();
         let mut cell_dep_ids = BTreeSet::new();
         // Merge profile-configured `cfgs`/`rustflags` from `contracts.toml` with CLI `--cfg` (#530 G-4).
@@ -1319,10 +1321,19 @@ pub(crate) fn verify_rust_manifest(
                     plan.env.insert("CPP_CONTRACTS_RUST_SPECIALIZATIONS".into(), "1".into());
                 }
                 apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
-                if !compiled_only.is_empty() {
-                    // The parent inventory is required even after Cargo has
-                    // compiled all requested dependencies for an earlier target.
+                if !args.verify_dep.is_empty() {
+                    // Cargo may have built a verified dependency for an earlier
+                    // target. Keep selecting its provider for every consumer
+                    // without scheduling the dependency extraction again.
                     plan.env.entry("CPP_CONTRACTS_RUST_VERIFY_DEPS".into()).or_default();
+                    if dcfg.mode == DriverMode::Build {
+                        let providers = args.verify_dep.iter()
+                            .filter(|name| !compiled_only.contains(name))
+                            .map(String::as_str).collect::<Vec<_>>();
+                        if !providers.is_empty() {
+                            plan.env.insert("CPP_CONTRACTS_RUST_POLL_PROVIDERS".into(), providers.join(","));
+                        }
+                    }
                 }
                 if args.cargo_check && args.verify_dep.is_empty() && grouped_reports.is_empty()
                     && matches!(target_kind, RustTargetKind::Example(_) | RustTargetKind::Bench(_))
@@ -1472,9 +1483,20 @@ pub(crate) fn verify_rust_manifest(
             }
         }
         if cell_extractions.len() > 1 && args.target.is_none() {
-            contracts_verify::rust_mir::source::check_workspace_edges(
+            let dispatch = contracts_verify::rust_mir::source::check_workspace_edges(
                 &cell_extractions, &mut cell_verdicts, &cell_dep_ids, engine,
             ).map_err(|e| e.to_string())?;
+            for record in dispatch {
+                let mut owners = rust_builds[first_build..].iter_mut()
+                    .filter(|build| build.target_ids.contains(&record.caller));
+                let Some(owner) = owners.next() else {
+                    return Err(format!("missing build for await in {}", record.caller));
+                };
+                if owners.next().is_some() {
+                    return Err(format!("ambiguous build for await in {}", record.caller));
+                }
+                owner.poll_dispatch.push(record);
+            }
         }
         for (offset, verdicts) in separate_verdicts.into_iter().rev() {
             cell_verdicts.splice(offset..offset, verdicts);

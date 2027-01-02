@@ -74,6 +74,9 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
             "submitted": a.compiler_sha256, "live": b.compiler_sha256
         }));
     }
+    if a.poll_dispatch != b.poll_dispatch {
+        differences.push(json!({"build": build, "reason": "changed concrete poll dispatch"}));
+    }
     if a.memory != b.memory {
         differences.push(json!({"build": build, "reason": "missing or changed Rust memory evidence"}));
     }
