@@ -13,6 +13,7 @@
 
 mod poll;
 pub(super) mod ranked;
+pub mod registration;
 pub mod response;
 pub(super) mod termination;
 pub use termination::THEOREM as CFG_RETURNS;

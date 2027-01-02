@@ -85,6 +85,10 @@ pub struct RustBuild {
     /// and derives do not introduce additional source declarations.
     pub direct_contracts: std::collections::BTreeMap<String, contracts_ir::shared_ir::SourceSpan>,
     pub delegations: Vec<crate::rust_mir::delegations::Delegations>,
+    /// Local ordering proofs, separate from the progress inventory.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub registrations:
+        std::collections::BTreeMap<String, crate::rust_mir::progress::registration::Registration>,
     /// Expected structured theorems reconstructed from the same compiler pass.
     pub structured: Vec<Option<crate::rust_mir::functional::StructuredObligation>>,
 }
@@ -278,6 +282,15 @@ impl VerificationReceipt {
     pub fn verify_integrity(&self) -> Result<(), VerifyError> {
         self.validate_header()?;
         for build in &self.rust_builds {
+            if build
+                .registrations
+                .keys()
+                .any(|id| !build.target_ids.contains(id))
+            {
+                return Err(VerifyError::IntegrityViolation(
+                    "registration outside the compiler inventory".into(),
+                ));
+            }
             if let Some(memory) = &build.memory {
                 memory.verify_integrity(build)?;
             }

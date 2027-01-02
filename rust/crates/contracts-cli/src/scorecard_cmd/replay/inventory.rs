@@ -115,6 +115,9 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
             None => "missing definition",
             Some(j) if a.annotations[j] != b.annotations[i] => "changed specification",
             Some(j) if a.structured[j] != b.structured[i] => "changed structured obligation",
+            Some(_) if a.registrations.get(id) != b.registrations.get(id) => {
+                "changed pending registration"
+            }
             Some(j) if a.delegations[j] != b.delegations[i] => "changed call or drop evidence",
             Some(_) => continue,
         };

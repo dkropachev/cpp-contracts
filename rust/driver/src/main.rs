@@ -29,6 +29,7 @@ mod guarded_call;
 mod cleanup;
 mod edges;
 mod sync;
+mod waker;
 mod take;
 mod reader;
 mod shrink;
@@ -6853,6 +6854,12 @@ fn extract_mir_safety<'tcx>(
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ];
+    if !is_coroutine_body && !has_unsafe_block && !sig_is_unsafe && is_acyclic && has_normal_return
+    {
+        if let Some(registration) = waker::capture(tcx, body, &reachable) {
+            fields.push(("waker_registration", registration));
+        }
+    }
     if is_coroutine_body && !has_unsafe_block {
         if let Some((protocol, origins)) = await_protocol::get(local_def_id) {
             fields.push(("await_protocol", protocol));

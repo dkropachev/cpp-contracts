@@ -300,6 +300,7 @@ fn verify_one_fresh<E: AnTTExecutor>(
                 verdict.conjunct_receipts.push(receipt);
             }
         }
+        super::progress::registration::attach(raw, &mut verdict, batch.engine)?;
     }
     Ok(verdict)
 }

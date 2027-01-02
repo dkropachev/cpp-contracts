@@ -1,0 +1,31 @@
+from Prim.Native.Nat use ℕ
+
+-- A projection of one normal MIR path. The first number at each step
+-- identifies the block. Operands refer to origins before moves/reborrows.
+pub data Path : Type 0 where
+  lookupAt : ℕ → ℕ → ℕ → Path → Path
+  cloneAt : ℕ → ℕ → ℕ → Path → Path
+  guardAt : ℕ → ℕ → Path → Path
+  borrowAt : ℕ → ℕ → ℕ → Path → Path
+  selectAt : ℕ → ℕ → ℕ → Path → Path
+  replaceAt : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Path → Path
+  releaseAt : ℕ → ℕ → Path → Path
+  discardAt : ℕ → ℕ → Path → Path
+  pendingAt : ℕ → Path → Path
+  returnAt : ℕ → Path
+
+-- The guard whose state was borrowed must be consumed first. Discard
+-- exactly the previous value returned by replacement in that state.
+pub data Released : ℕ → ℕ → Path → Type 0 where
+  inOrder : (guard old r d p endBlock : ℕ) →
+    Released guard old (releaseAt r guard (discardAt d old (pendingAt p (returnAt endBlock))))
+
+pub data Installed : ℕ → Path → Type 0 where
+  underGuard : (fresh a guard b state s tag put field old : ℕ) →
+    {tail : Path} → Released guard old tail →
+    Installed fresh (guardAt a guard (borrowAt b guard state (selectAt s state tag
+      (replaceAt put state tag field fresh old tail))))
+
+pub data Registered : ℕ → Path → Type 0 where
+  fromContext : (cx l source c fresh : ℕ) → {tail : Path} → Installed fresh tail →
+    Registered cx (lookupAt l cx source (cloneAt c source fresh tail))
