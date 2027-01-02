@@ -74,6 +74,14 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
             "submitted": a.compiler_sha256, "live": b.compiler_sha256
         }));
     }
+    let specialization = match (&a.specializations, &b.specializations) {
+        (Some(old), Some(live)) => old.difference(live),
+        (None, None) => None,
+        _ => Some("missing or unexpected specialization evidence".to_owned()),
+    };
+    if let Some(reason) = specialization {
+        differences.push(json!({"build": build, "reason": reason}));
+    }
     if a.instance_ids != b.instance_ids {
         let submitted = a.instance_ids.iter().flatten().collect::<BTreeSet<_>>();
         let live = b.instance_ids.iter().flatten().collect::<BTreeSet<_>>();

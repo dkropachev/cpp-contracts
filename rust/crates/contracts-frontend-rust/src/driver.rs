@@ -31,6 +31,8 @@ mod lowering;
 mod receipt;
 
 pub(crate) use receipt::metadata;
+pub use receipt::Specializations;
+pub use lowering::specialized_unit;
 pub use receipt::{
     parse_driver_output, rust_definition_id, ContractMetadata, Dependency, ExcludedDeriveSpec, Parameter,
     ProgressClauseSpec, CompilerItem, RawDriverExtraction, RawRustFunction, RustDefinition,
@@ -1201,6 +1203,7 @@ pub fn execute_driver_plan(
     let mut cmd = Command::new(&plan.program);
     cmd.env_remove("CPP_CONTRACTS_RUST_COVERAGE")
         .env_remove("CPP_CONTRACTS_RUST_VERIFY_INSTANCES")
+        .env_remove("CPP_CONTRACTS_RUST_SPECIALIZATIONS")
         .env_remove("CPP_CONTRACTS_RUST_PRIMARY_UNITS")
         .env_remove("CPP_CONTRACTS_RUST_LIBRARY_UNITS")
         .args(&plan.args);

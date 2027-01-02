@@ -65,6 +65,7 @@ pub(super) fn extract(
         .envs(&plan.env)
         .env_remove("CPP_CONTRACTS_RUST_COVERAGE")
         .env_remove("CPP_CONTRACTS_RUST_VERIFY_INSTANCES")
+        .env_remove("CPP_CONTRACTS_RUST_SPECIALIZATIONS")
         .env_remove("CPP_CONTRACTS_RUST_VERIFY_DEPS")
         .env_remove("CPP_CONTRACTS_RUST_LIBRARY_UNITS")
         .env("CPP_CONTRACTS_RUST_PRIMARY_UNITS", "1")

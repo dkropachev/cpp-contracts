@@ -295,6 +295,14 @@ pub(crate) fn completion_failures(
 pub(super) fn release_failures(card: &VerificationScorecard) -> Vec<String> {
     let mut failures = Vec::new();
     for (scope, profile) in &card.rust_profiles {
+        for build in profile.builds.values() {
+            if build.specializations.as_ref().is_none_or(|s| s.obligations == 0 || s.unresolved > 0) {
+                failures.push(format!(
+                    "{scope} {} {:?} has incomplete specialization evidence",
+                    build.package, build.target
+                ));
+            }
+        }
         failures.extend(completion_failures(
             scope,
             &profile.counts,

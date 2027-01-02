@@ -55,6 +55,18 @@ pub struct RawDriverExtraction {
     /// Symbol and DefPathHash pairs observed in this rustc session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_ids: Option<Vec<(String, String)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specializations: Option<Specializations>,
+}
+
+/// The pinned compiler's declaration and specialized pre-inline MIR inventories.
+/// Only the live verifier can turn these observations into obligations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Specializations {
+    pub external: BTreeMap<String, Value>,
+    pub definitions: BTreeMap<String, Value>,
+    pub instances: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -513,6 +525,50 @@ pub fn rust_definition_id(
     Ok(format!("rustc:{}", canonical_json_sha256(&identity)?))
 }
 
+// Only literal arithmetic and comparisons can be independent of every
+// substitution. An overflow check still requires a separate proof.
+fn constant_expression(expr: &Value) -> bool {
+    let ty = &expr["type"];
+    if !matches!(ty["kind"].as_str(), Some("integer" | "bool")) {
+        return false;
+    }
+    if expr["op"] == "literal" {
+        return true;
+    }
+    let left = &expr["left"];
+    let right = &expr["right"];
+    expr["op"] == "binary"
+        && left["type"] == right["type"]
+        && match expr["operator"].as_str() {
+            Some("==" | "!=" | "<" | "<=" | ">" | ">=") => ty["kind"] == "bool",
+            Some("+" | "-" | "*") => ty["kind"] == "integer" && ty == &left["type"],
+            _ => false,
+        }
+        && constant_expression(left)
+        && constant_expression(right)
+}
+
+fn constant_return(mut stmt: &Value, ty: &Value) -> bool {
+    while stmt["op"] == "assert" {
+        let check = &stmt["condition"];
+        if check["op"] != "fits"
+            || check["type"]["kind"] != "bool"
+            || check["machine"]["kind"] != "integer"
+            || !matches!(check["operator"].as_str(), Some("+" | "-" | "*"))
+            || !["left", "right"].iter().all(|&side| {
+                check[side]["type"] == check["machine"] && constant_expression(&check[side])
+            })
+        {
+            return false;
+        }
+        stmt = &stmt["then"];
+    }
+    stmt["op"] == "return"
+        && &stmt["type"] == ty
+        && &stmt["value"]["type"] == ty
+        && constant_expression(&stmt["value"])
+}
+
 fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> {
     let bad = || Error::Driver(format!("malformed definition {}", f.qualified_name));
     if f.crate_name != raw.crate_name
@@ -604,18 +660,14 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
         observations(item, &raw.source_files)?;
     }
     // Validate the type-independent generic fragments before translation.
-    let independent_literal = || {
-        let ret = &f.body["statements"][0];
+    let constant_result = || {
         f.dependencies.is_empty()
             && f.mutable_parameters.is_empty()
             && f.projections.is_empty()
             && f.cleanups.is_empty()
             && f.parameters.iter().all(|p| p.ty["kind"] == "reference")
-            && ret["op"] == "return"
-            && ret["type"] == f.result_type
-            && ret["value"]["op"] == "literal"
-            && ret["value"]["type"] == f.result_type
             && matches!(f.result_type["kind"].as_str(), Some("integer" | "bool"))
+            && constant_return(&f.body["statements"][0], &f.result_type)
     };
     let scalar_record = || {
         let [projection] = f.projections.as_slice() else { return false };
@@ -645,7 +697,7 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
             if f.body["op"] == "scope"
                 && f.unsupported_reason.is_none()
                 && !f.is_async
-                && (!f.is_generic || independent_literal() || scalar_record())
+                && (!f.is_generic || constant_result() || scalar_record())
                 && !f.is_unsafe
                 && f.body["id"] == "m0"
                 && f.body["type"] == f.result_type

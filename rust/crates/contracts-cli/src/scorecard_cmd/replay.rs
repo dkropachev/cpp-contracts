@@ -71,12 +71,14 @@ fn replay_dependencies(
 pub(super) fn check(
     cli: &Cli,
     verify: &mut Value,
-    dependencies: &[std::path::PathBuf],
-    target_dir: Option<&Path>,
-    cache_report: Option<&Path>,
+    args: &ScorecardArgs,
     matrix: Option<&Value>,
     failures: &mut Vec<String>,
 ) -> Result<BTreeMap<String, BudgetEvaluation>, String> {
+    let dependencies = &args.dep_verify;
+    let target_dir = args.rust_target_dir.as_deref();
+    let cache_report = args.rust_cache_report.as_deref();
+    let require_specializations = args.require_rust_specializations;
     let root = resolve_root(cli)?;
     let config = try_load_optional_config(cli, &root)?
         .filter(|cfg| cfg.project.language == ProjectLanguage::Rust && !cfg.profiles.is_empty())
@@ -125,7 +127,18 @@ pub(super) fn check(
         submitted
             .verify_integrity()
             .map_err(|e| format!("{name}: {e}"))?;
+        let check_instances = require_specializations
+            || submitted
+                .rust_builds
+                .iter()
+                .any(|build| build.specializations.is_some());
+        if check_instances && submitted.rust_builds.iter().any(|b| b.cargo_check) {
+            return Err(format!(
+                "compiled specialization inventory required for {name}"
+            ));
+        }
         let args = VerifyArgs {
+            require_specializations: check_instances,
             profile: name.clone(),
             all_targets: true,
             cargo_check: submitted.rust_builds[0].cargo_check,
@@ -149,6 +162,22 @@ pub(super) fn check(
         compare(&submitted, &live)?;
         if let Some(policy) = &config.rust_checks {
             failures.extend(rust_checks::workspace_failures(&live, policy));
+        }
+        if require_specializations {
+            for build in &live.rust_builds {
+                let checked = build
+                    .specializations
+                    .as_ref()
+                    .ok_or("missing specializations")?;
+                if !checked.complete() {
+                    failures.push(format!(
+                        "open specialization in {name} {} {:?}: {}",
+                        build.package,
+                        build.target,
+                        checked.first_open()
+                    ));
+                }
+            }
         }
         // Aggregate the canonical live rows, even when the submitted rows
         // were sealed in a different order.

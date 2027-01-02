@@ -1,5 +1,7 @@
 //! Resolve call sites on concrete rustc substitutions. The emitted set of
 //! vtables alone is never used to close a trait object's target set.
+mod contracts;
+pub(super) use contracts::inventory;
 use super::*;
 use crate::coverage::{id, name};
 use rustc_hir::def::DefKind;
@@ -384,6 +386,7 @@ fn calls<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, pending: &mut Vec<Instance<
                 ];
                 if matches!(instance.def, InstanceKind::Item(_)) {
                     target.push(("symbol", Json::Str(symbol(tcx, instance))));
+                    target.push(("substitution", specialization::fingerprint(tcx, instance.args)));
                     if resolved.is_local() {
                         pending.push(instance);
                     }
@@ -427,6 +430,10 @@ fn calls<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, pending: &mut Vec<Instance<
 }
 
 pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
+    graph(tcx, false)
+}
+
+fn graph(tcx: TyCtxt<'_>, specialize: bool) -> Json {
     // Partitioning consumes unoptimized MIR. Keep a local snapshot for each
     // available source body before asking rustc for codegen instances.
     let mut bodies = HashMap::new();
@@ -443,12 +450,18 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
         }
     }
     let mut pending = Vec::new();
+    let mut rows = BTreeMap::new();
     for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
         for &item in unit.items().keys() {
             if let MonoItem::Fn(instance) = item {
                 if matches!(instance.def, InstanceKind::Item(def) if def.is_local()) {
                     pending.push(instance);
+                    continue;
                 }
+            }
+            if specialize {
+                rows.entry(item.symbol_name(tcx).to_string())
+                    .or_insert_with(|| contracts::other(tcx, item));
             }
         }
     }
@@ -465,7 +478,6 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
             pending.push(Instance::mono(tcx, def));
         }
     }
-    let mut rows = BTreeMap::new();
     let mut visited = HashMap::new();
     let mut depth = 0;
     while !pending.is_empty() {
@@ -486,6 +498,9 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                 ("args", Json::Str(format!("{:?}", instance.args))),
                 ("bounds", clauses(tcx, def, instance.args)),
             ];
+            if specialize && matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn) {
+                fields.push(("binding", contracts::binding(tcx, instance)));
+            }
             let materialized = bodies.get(&def).filter(|_| depth < 32).and_then(|body| {
                 instance
                     .try_instantiate_mir_and_normalize_erasing_regions(
@@ -505,6 +520,11 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                 };
                 refs.visit_body(&body);
                 fields.push(("references", Json::Arr(refs.rows)));
+                if specialize {
+                    if let Some(map) = contracts::forward(tcx, &body, def) {
+                        fields.push(("forward", map));
+                    }
+                }
                 match lower(tcx, &body, def) {
                     Ok(model) => fields.push(("model", model)),
                     Err(reason) => fields.push(("unsupported", Json::Str(reason))),
@@ -515,7 +535,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                     Json::Str("MIR unavailable for specialization".into()),
                 ));
             }
-            rows.insert(key, Json::obj(fields));
+            assert!(rows.insert(key, Json::obj(fields)).is_none());
         }
         depth += 1;
     }

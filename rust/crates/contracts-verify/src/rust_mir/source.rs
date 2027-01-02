@@ -1276,6 +1276,7 @@ mod tests {
             codegen_outputs: Vec::new(),
             codegen_instances: None,
             instance_ids: None,
+            specializations: None,
             compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
@@ -1676,6 +1677,7 @@ mod tests {
                 codegen_outputs: Vec::new(),
                 codegen_instances: None,
                 instance_ids: None,
+                specializations: None,
                 compiler_items: Vec::new(),
                 missing_error_sources: Vec::new(),
             };
@@ -1854,6 +1856,7 @@ mod tests {
             codegen_outputs: Vec::new(),
             codegen_instances: None,
             instance_ids: None,
+            specializations: None,
             compiler_items: Vec::new(),
             missing_error_sources: Vec::new(),
         };
@@ -1928,6 +1931,7 @@ mod tests {
             codegen_outputs: Vec::new(),
             codegen_instances: None,
             instance_ids: None,
+            specializations: None,
             compiler_items: Vec::new(),
             missing_error_sources: vec![json!({
                 "type_path": "err_demo::WrapperError",
