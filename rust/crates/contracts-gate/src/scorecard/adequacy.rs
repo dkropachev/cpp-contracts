@@ -58,7 +58,10 @@ pub(super) fn reconcile(gate: &Value) -> Result<(Adequacy, ExpectationCoverage),
             let evidence = &row["profiles"][p];
             let pool = &evidence["mutation_proof"];
             let Some(edits) = evidence["mutations"].as_array() else {
-                if !pool.is_null() {
+                if !pool.is_null()
+                    || evidence.get("mutation_inputs").is_some()
+                    || evidence.get("mutation_sha256").is_some()
+                {
                     return Err(invalid());
                 }
                 coverage.missing_campaigns += 1;
@@ -67,11 +70,30 @@ pub(super) fn reconcile(gate: &Value) -> Result<(Adequacy, ExpectationCoverage),
             let resource = e
                 .pointer("/binding/implementation/resource_model")
                 .is_some_and(Value::is_string);
+            let transition = e
+                .pointer("/binding/kind")
+                .is_some_and(|v| v == "transition");
+            let scalar = e.pointer("/binding/kind").and_then(Value::as_str) == Some("function");
+            if scalar {
+                let property = serde_json::from_value(e.clone())?;
+                contracts_verify::expectations::mutations::validate_scalar_campaign(
+                    &property, p, evidence,
+                )
+                .map_err(|err| GateError::Integrity(format!("{id} {p}: {err}")))?;
+            } else if evidence.get("mutation_inputs").is_some()
+                || evidence.get("mutation_sha256").is_some()
+            {
+                return Err(invalid());
+            }
             if resource {
                 contracts_verify::expectations::validate_resource_campaign(edits, pool)
                     .map_err(|err| GateError::Integrity(format!("{id} {p}: {err}")))?;
             } else if !pool.is_null() {
                 return Err(invalid());
+            } else if transition {
+                let property = serde_json::from_value(e.clone())?;
+                contracts_verify::expectations::validate_finite_campaign(&property, p, evidence)
+                    .map_err(|err| GateError::Integrity(format!("{id} {p}: {err}")))?;
             }
             coverage.missing_campaigns += usize::from(edits.is_empty());
             coverage.skipped += evidence["skipped"].as_array().ok_or_else(invalid)?.len();
@@ -85,17 +107,8 @@ pub(super) fn reconcile(gate: &Value) -> Result<(Adequacy, ExpectationCoverage),
                 }
                 let outcome = edit["outcome"].as_str().ok_or_else(invalid)?;
                 match outcome {
-                    "detected"
-                        if resource
-                            || edit
-                                .pointer("/evidence/result/conditions")
-                                .and_then(Value::as_array)
-                                .is_some_and(|c| !c.is_empty()) => {}
+                    "detected" | "equivalent" if scalar || transition => (),
                     "survived" | "unsupported" | "inconclusive" | "invalid" => (),
-                    "equivalent"
-                        if edit
-                            .pointer("/evidence/result/cfg")
-                            .is_some_and(Value::is_string) => {}
                     _ => return Err(invalid()),
                 }
                 *coverage.outcomes.entry(outcome.to_owned()).or_default() += 1;
@@ -160,6 +173,91 @@ impl ExpectationCoverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_scalar_conditions_cannot_earn_credit() {
+        let mut assessment = crate::expectations::Assessment::default();
+        assessment.adequacy.candidates = 1;
+        assessment.adequacy.required_mutations = 1;
+        assessment.adequacy.detected_mutations = 1;
+        assessment.results.push(json!({
+            "expectation":{"id":"one","profiles":["dev"],"binding":{"kind":"function"}},
+            "approved":false, "profiles":{"dev":{"skipped":[],"mutations":[{
+                "id":"1".repeat(64),"outcome":"detected","evidence":{"result":{"conditions":[{}]}}
+            }]}}
+        }));
+        assert!(reconcile(&json!({"expectations":assessment})).is_err());
+    }
+
+    #[test]
+    fn replay_live_scalar_evidence_before_scoring_it() {
+        if contracts_antt::AnTTRunner::discover().is_err() {
+            assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+            return;
+        }
+        let controls = contracts_verify::vc::benchmark::mutations::run().unwrap();
+        let case = &controls["cases"][0];
+        let mut assessment = crate::expectations::Assessment::default();
+        assessment.adequacy.candidates = 1;
+        assessment.adequacy.required_mutations = 6;
+        assessment.adequacy.detected_mutations = 4;
+        assessment.gaps.push("two survivors".into());
+        assessment.results.push(json!({
+            "expectation":case["expectation"], "approved":false,
+            "profiles":{"dev":case["campaign"]}
+        }));
+        let gate = json!({"expectations":assessment});
+        let (_, coverage) = reconcile(&gate).unwrap();
+        assert_eq!(coverage.count("detected"), 4);
+        assert_eq!(coverage.count("survived"), 2);
+
+        // Keep the digest consistent to test semantic replay independently.
+        for change in ["conditions", "path", "equivalence", "edit"] {
+            let mut changed = gate.clone();
+            let row = &mut changed["expectations"]["results"][0]["profiles"]["dev"];
+            let site = &mut row["mutations"][0];
+            match change {
+                "conditions" => site["evidence"]["result"]["conditions"] = json!([{}]),
+                "path" => {
+                    let conditions = site["evidence"]["result"]["conditions"]
+                        .as_array_mut()
+                        .unwrap();
+                    let witness = conditions
+                        .iter_mut()
+                        .find(|c| c["outcome"]["status"] == "refuted")
+                        .unwrap();
+                    witness["outcome"]["cfg_path"] = json!([99]);
+                }
+                "equivalence" => site["outcome"] = json!("equivalent"),
+                _ => site["offset"] = json!(0),
+            }
+            row["mutation_sha256"] = json!(contracts_schema::canonical_json_sha256(&(
+                &row["mutation_inputs"],
+                &row["operator_version"],
+                &row["skipped"],
+                &row["mutations"],
+            ))
+            .unwrap());
+            let error = reconcile(&changed).unwrap_err().to_string();
+            assert!(
+                error.contains("scalar mutation replay differs")
+                    || error.contains("scalar edit identity"),
+                "{error}"
+            );
+        }
+
+        let mut shortened = gate;
+        let a = &mut shortened["expectations"];
+        a["results"][0]["profiles"]["dev"]["mutations"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        a["adequacy"]["required_mutations"] = json!(5);
+        assert!(reconcile(&shortened)
+            .unwrap_err()
+            .to_string()
+            .contains("mutation inventory"));
+    }
+
     #[test]
     fn resource_detection_cannot_substitute_inline_conditions_for_the_shared_proof() {
         let mut a = crate::expectations::Assessment::default();

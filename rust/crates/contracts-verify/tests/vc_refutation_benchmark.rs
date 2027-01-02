@@ -174,7 +174,7 @@ fn automatic_mutations_replay_against_live_source() {
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|case| case["campaign"]["observations"].as_array().unwrap())
+        .flat_map(|case| case["campaign"]["mutations"].as_array().unwrap())
         .collect::<Vec<_>>();
     let classes = sites
         .iter()

@@ -98,6 +98,18 @@ Use `--format table` to inspect the operators, offsets, outcomes and reasons.
 Save the default JSON and supply it via `--replay` with the same arguments to
 regenerate the inventory and all receipts from current inputs.
 
+The scorecard importer checks saved evidence before it counts a detection
+or removes an equivalent edit from the denominator. For scalar functions
+the report includes the sealed baseline and edited control flow. The importer
+rebuilds the obligations for the recorded property and compares the verdict,
+paths and witnesses. For finite receivers it checks the baseline and edited
+kernel receipts, the violating step for a detection and the separate comparison
+proof for equivalence. Resource models use a shared proof across edits.
+
+These are consistency checks on a saved report. Use `expectations mutate
+--all-profiles --replay` with the saved JSON path to repeat live compilation,
+catch changes to the checkout and rediscover the sites.
+
 Completed assessments write JSON. Invalid input and replay mismatches produce diagnostics on standard error and exit with code 2. Replay repeats the same stage with live inputs and compares the complete result.
 
 ```sh

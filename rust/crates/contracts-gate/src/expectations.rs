@@ -818,17 +818,17 @@ pub(crate) fn assess_inputs(
                 );
                 if mutate && r.gaps.is_empty() {
                     match inputs.automatic_mutations(root, e, profile, &flags) {
-                        Ok(mut campaign) => {
+                        Ok(campaign) => {
                             if r.evidence["cfg"] != campaign.baseline_cfg {
                                 return Err(format!(
                                     "{} {profile} changed mutation baseline",
                                     e.id
                                 ));
                             }
-                            let observations = std::mem::take(&mut campaign.observations);
+                            let observations = &campaign.observations;
                             outstanding |= observations.is_empty() || !campaign.skipped.is_empty();
                             unsupported |= !campaign.skipped.is_empty();
-                            for observation in &observations {
+                            for observation in observations {
                                 if observation.outcome != Outcome::Equivalent {
                                     m.required_mutations += 1;
                                     m.detected_mutations +=
@@ -837,13 +837,7 @@ pub(crate) fn assess_inputs(
                                     unsupported |= observation.outcome == Outcome::Unsupported;
                                 }
                             }
-                            r.evidence["mutations"] = json!(observations);
-                            r.evidence["operator_version"] = json!(campaign.operator_version);
-                            r.evidence["skipped"] = json!(campaign.skipped);
-                            r.evidence["mutation_inputs"] = json!({
-                                "source":campaign.source, "baseline_sha256":campaign.baseline_sha256,
-                                "profile":campaign.profile,"flags":campaign.flags,"input_sha256":campaign.input_sha256
-                            });
+                            campaign.attach_to(&mut r.evidence)?;
                         }
                         Err(ScalarError::Invalid(reason)) => {
                             return Err(format!("{} {profile} {reason}", e.id))
