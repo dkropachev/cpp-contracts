@@ -932,6 +932,17 @@ pub(crate) fn rust_build_evidence(
         no_default_features: dcfg.no_default_features,
         compiler_sha256,
         target_ids: extraction.units.iter().map(|u| u.id.clone()).collect(),
+        registrations: extraction
+            .units
+            .iter()
+            .filter_map(|u| {
+                contracts_verify::rust_mir::progress::registration::Registration::extract(
+                    &raw.functions[u.function_index],
+                    &u.id,
+                )
+                .map(|r| (u.id.clone(), r))
+            })
+            .collect(),
         structured: extraction
             .units
             .iter()

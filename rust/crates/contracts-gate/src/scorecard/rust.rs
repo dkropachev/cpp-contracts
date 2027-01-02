@@ -11,7 +11,7 @@ pub(super) use contracts_verify::rust_mir::closure::{proves_exits, supporting_le
 use contracts_verify::rust_mir::closure::{is_caller_premise, PRECONDITIONS};
 use contracts_verify::rust_mir::delegations::{Delegations, Kind};
 use contracts_verify::rust_mir::functional::StructuredObligation;
-use contracts_verify::rust_mir::progress::CFG_RETURNS;
+use contracts_verify::rust_mir::progress::{registration::Registration, CFG_RETURNS};
 use contracts_verify::{ActiveBoundary, TargetVerdict, VerificationDomain, VerificationReceipt};
 use std::fmt::Write;
 
@@ -375,6 +375,7 @@ impl RustTarget {
         delegations: Delegations,
         annotation: Option<&ContractMetadata>,
         structured: Option<&StructuredObligation>,
+        mut registration: Option<&Registration>,
     ) -> Result<Self, GateError> {
         use ProofStatus::{Conditional, Proved};
         let error = |msg: &str| invalid(format!("{}: {msg}", v.target_id));
@@ -423,6 +424,12 @@ impl RustTarget {
                 || names.iter().any(|name| !shown.insert(name))
             {
                 return Err(error("missing input or repeated kernel theorem"));
+            }
+            // Rebuild the exact auxiliary project from the compiler trace.
+            // Neither a primary proof nor any coverage credit can come from it.
+            if index > 0 && registration.is_some_and(|r| r.matches(&v.target_id, check)) {
+                registration = None;
+                continue;
             }
             if names == &[CFG_RETURNS] || names == &POLL || names == &response_names {
                 response_proof = names == &response_names;
@@ -534,6 +541,9 @@ impl RustTarget {
                     .proofs
                     .insert(check.receipt_sha256.clone(), names.clone());
             }
+        }
+        if checked && registration.is_some() {
+            return Err(error("missing pending registration proof"));
         }
         if checked
             && structured.is_some_and(|s| !s.checks_exits())
@@ -808,6 +818,7 @@ pub fn feature_coverage(receipt: &VerificationReceipt) -> Result<Vec<FeatureCove
                     build.delegations[i].clone(),
                     annotation,
                     build.structured[i].as_ref(),
+                    build.registrations.get(id),
                 )?;
                 if let Some(ub) = annotation.and_then(|a| a.unsafe_boundary.as_ref()) {
                     unsafe_assumptions.insert(id.clone(), ub.id.clone());
@@ -1074,6 +1085,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                                 &build.delegations[i],
                                 build.annotations[i].as_ref(),
                                 build.structured[i].as_ref(),
+                                build.registrations.get(id),
                             ),
                         )
                         .is_some()
@@ -1088,7 +1100,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
         let mut counts = Dimensions::default();
         let mut specifications = SpecRichnessSummary::default();
         for verdict in &receipt.verdicts {
-            let (digest, links, annotation, structured) =
+            let (digest, links, annotation, structured, registration) =
                 inventory.remove(&verdict.target_id).ok_or_else(|| {
                     invalid(format!(
                         "unmatched or duplicate target {} in {name}",
@@ -1101,6 +1113,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 links.clone(),
                 annotation,
                 structured,
+                registration,
             )?;
             target.specification.record(&mut specifications);
             counts.record(&target.dimensions);

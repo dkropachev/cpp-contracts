@@ -392,3 +392,42 @@ no theorem. The cross-crate test above exercises a boxed trait object
 and a different instantiation with no box. It also inserts a second
 destructor call on the unwind path and checks that replay rejects the
 modified report even after its checksum is recomputed.
+
+## Checking registration on normal Pending returns
+
+The Rust verifier can check a local ordering property in a synchronous
+function returning `Poll` with one mutable `Context` parameter. It follows
+the context waker through cloning, a call returning a standard mutex
+guard, mutable access to that guard's state, and a branch on its enum tag.
+The selected field must receive that clone through `Option::replace`.
+The function must explicitly drop the same guard, then the displaced
+optional waker, before constructing `Pending` and returning normally.
+
+The compiler identifies the types, methods, fields and return writes.
+The verifier reconciles the transfer records with the synchronization
+graph and call edges. It requires a unique path to each construction of
+`Pending` and follows known drop flags through shared return blocks.
+An unknown effect on such a path, an indirect write to the return place
+or a second unverified path prevents the entire registration proof.
+Both kernels check the order and shared operand identities for each
+projected trace. Look for `obligations.pending_registration_` in the
+target's conjuncts. Cache replay reconstructs the project from fresh MIR.
+The scorecard and feature checks regenerate the theorem and its input
+from the recorded origin trace. They reject a missing or mismatched
+conjunct and award no additional coverage for registration.
+
+This is a partial correctness result under standard library semantics
+and normal returns from the observed calls. It establishes neither which
+mutex a helper acquired nor what callbacks do, whether a resolver takes
+the field, or whether the task receives a wake. Unwinding, cancellation,
+execution of the path and eventual response remain separate obligations.
+The check leaves progress and safety classifications unchanged.
+
+Run the live controls with the pinned compiler wrapper and AnTT tools
+available in the proof image.
+
+```sh
+RUSTC_RECEIPT_DRIVER=/path/to/cpp-contracts-rustc-driver \
+  cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+  --test rust_registration -- --ignored --nocapture
+```
