@@ -157,3 +157,47 @@ It checks fresh and cached reports from separate Cargo builds. It also
 removes a wake, changes a release, leaks a guard, repeats a state, changes
 the declared response, inserts an opaque await, and withdraws each service.
 Each changed program must reject the original sealed response.
+
+## Checking a dependency that takes its state at poll entry
+
+A future may replace its enum state with a terminal variant while it
+processes an event. If it returns Pending without restoring a live state,
+the next ordinary poll can enter an explicit panic branch. A proof of
+cleanup during unwinding cannot rule this out.
+
+For an unannotated dependency, the compiler wrapper looks for an
+implementation of the standard Future trait that takes the enum out
+of the receiver with `Pin::get_mut` and `mem::replace`. The replacement
+must be a fieldless variant. The compiler supplies the discriminants of
+all variants, the initial switch and all normal successors. An unexpected
+use of the receiver or an ambiguous source for a replacement leaves
+the proof open.
+
+For each input variant the verifier follows the control flow to a fixed
+point over the block, stored variant and return value. It considers every
+arm of later switches. Both kernels check the resulting observations.
+
+| Input | Exit | Required stored state |
+| --- | --- | --- |
+| Live | Pending | A live variant |
+| Live | Ready | The terminal variant |
+| Terminal | Direct panic | No further poll allowed |
+
+A matching dependency verdict has an additional
+`obligations.poll_state_…` theorem bound to the compiler target, provider,
+MIR and transition graph. The ordinary unwind boundary stays in force.
+The proof covers the explicit panic branch on normal control flow. It
+does not establish the constructor's initial state, correct polling by
+callers, termination, wake delivery, cancellation, or panic freedom of
+calls and destructors. A workspace caller can still fail the unwind
+check. Replaying the dependency group recompiles the provider and
+compares the complete verdict and its proofs.
+
+Run the [poll regression](../rust/crates/contracts-cli/tests/rust_replay/poll_state.rs)
+in the pinned toolchain image.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_replay -- --ignored poll_restoration
+```

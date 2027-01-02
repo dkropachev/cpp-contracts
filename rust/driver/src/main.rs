@@ -18,6 +18,7 @@ mod counted;
 mod rank;
 mod finite;
 mod suspension;
+mod poll_state;
 mod frame;
 mod guarded_call;
 mod cleanup;
@@ -6829,6 +6830,18 @@ fn extract_mir_safety<'tcx>(
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ];
+    if let Some(poll) = poll_state::capture(tcx, body) {
+        // Check the specialized transfer graph against the independent
+        // all-successor traversal used by the ordinary safety analysis.
+        let cfg = body.basic_blocks.indices().filter(|bb| reachable.contains(bb))
+            .map(|bb| Json::Arr(std::iter::once(bb)
+                .chain(body.basic_blocks[bb].terminator().successors()
+                    .filter(|next| !body.basic_blocks[*next].is_cleanup))
+                .map(|b| Json::Uint(b.index() as u128)).collect()))
+            .collect();
+        fields.push(("poll_cfg", Json::Arr(cfg)));
+        fields.push(("poll_state", poll));
+    }
     if !is_coroutine_body && env::var_os("CPP_CONTRACTS_RUST_MEMORY").is_some() {
         fields.push(("memory_trace", memory::capture(tcx, local_def_id, body).unwrap_or(Json::Null)));
     }
