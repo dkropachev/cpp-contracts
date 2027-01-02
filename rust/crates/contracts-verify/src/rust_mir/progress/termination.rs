@@ -305,8 +305,65 @@ pub(crate) fn calls(raw: &RawRustFunction, report: &RustExtractionReport) -> Opt
     source(raw, Some(report))
 }
 
-pub(super) fn project(raw: &RawRustFunction, calls: Option<String>) -> Option<AnTTProjectInput> {
-    let text = calls.or_else(|| source(raw, None)).or_else(|| super::ranked::loops(raw))?;
+// The static graph has no rows for asserts or exhaustive unreachable
+// defaults. For a closed byte operation we can instead prove Returns over
+// the union of all its compiler paths. Merging successors may introduce
+// extra paths, so postorder still has to reject cycles and dangling edges.
+fn transaction(raw: &RawRustFunction) -> Option<String> {
+    let mir = &raw.mir_safety;
+    if !mir.get("termination_cfg")?.is_null()
+        || !super::super::source::primitive_leaf(raw)
+        || !is_valid_sha256_hex(mir["mir_sha256"].as_str()?)
+        || !mir["non_exhaustive_unreachables"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let paths = super::super::functional::return_paths(raw)?;
+    let mut edges = BTreeMap::<u32, BTreeSet<u32>>::new();
+    let mut exits = BTreeSet::new();
+    for path in paths {
+        exits.insert(*path.last()?);
+        for step in path.windows(2) {
+            edges.entry(step[0]).or_default().insert(step[1]);
+        }
+    }
+    for id in exits {
+        if edges.insert(id, BTreeSet::new()).is_some() {
+            return None;
+        }
+    }
+    let graph = Graph {
+        blocks: edges
+            .into_iter()
+            .map(|(id, next)| std::iter::once(id).chain(next).collect())
+            .collect(),
+        calls: vec![],
+        guarded_subtractions: vec![],
+    };
+    let digest = contracts_schema::canonical_json_sha256(&(
+        &raw.def_hash,
+        &mir["mir_sha256"],
+        &mir["functional_facts"]["transaction"],
+    )).ok()?;
+    let prefix = format!("f_{digest}_");
+    let mut text = String::from(RULES);
+    graph.emit(&mut text, &prefix, &BTreeMap::new())?;
+    writeln!(
+        text,
+        "pub mir_cfg_returns : Returns {prefix}bb0\nmir_cfg_returns = {prefix}ret0"
+    )
+    .unwrap();
+    Some(text)
+}
+
+pub(in crate::rust_mir) fn project(
+    raw: &RawRustFunction,
+    calls: Option<String>,
+) -> Option<AnTTProjectInput> {
+    let text = calls
+        .or_else(|| source(raw, None))
+        .or_else(|| transaction(raw))
+        .or_else(|| super::ranked::loops(raw))?;
     let mut project = AnTTProjectInput::new("obligations");
     project.add_file("src/Lib.antt", text);
     project.show_theorem(THEOREM);

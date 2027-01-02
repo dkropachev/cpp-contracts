@@ -412,6 +412,61 @@ pub(super) fn constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<
     ]))
 }
 
+/// A direct unit return cannot inspect any input or change the caller's
+/// state. Other variants may contain types outside the scalar fragment.
+pub(super) fn unit_return<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    let [block] = &body.basic_blocks.raw[..] else {
+        return None;
+    };
+    let [stmt] = &block.statements[..] else {
+        return None;
+    };
+    let StatementKind::Assign(a) = &stmt.kind else {
+        return None;
+    };
+    let (dest, Rvalue::Aggregate(kind, operands)) = a.as_ref() else {
+        return None;
+    };
+    let mir::AggregateKind::Adt(id, index, substs, None, None) = **kind else {
+        return None;
+    };
+    let TyKind::Adt(adt, args) = body.return_ty().kind() else {
+        return None;
+    };
+    if block.is_cleanup
+        || !matches!(block.terminator().kind, TerminatorKind::Return)
+        || *dest != Place::return_place()
+        || !operands.is_empty()
+        || !adt.is_enum()
+        || adt.did() != id
+        || *args != substs
+        || !adt.variant(index).fields.is_empty()
+    {
+        return None;
+    }
+    let declarations = adt
+        .variants()
+        .iter_enumerated()
+        .map(|(i, variant)| {
+            Json::obj(vec![
+                ("name", Json::Str(variant.name.to_string())),
+                ("fields", Json::Uint(variant.fields.len() as u128)),
+                (
+                    "tag",
+                    Json::Str(adt.discriminant_for_variant(tcx, i).val.to_string()),
+                ),
+            ])
+        })
+        .collect();
+    Some(Json::obj(vec![
+        ("enum", Json::Str(coverage::id(tcx, id))),
+        ("variants", Json::Arr(declarations)),
+        ("index", Json::Uint(index.index() as u128)),
+        ("block", Json::Uint(mir::START_BLOCK.index() as u128)),
+        ("statement", Json::Uint(0)),
+    ]))
+}
+
 /// Observe a direct one-field enum constructor. Follow only whole-value
 /// copies and moves, so no partial or transformed payload can qualify.
 pub(super) fn payload_constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {

@@ -3184,12 +3184,20 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
             crate::sequence::observe(tcx, body).unwrap_or(Json::Null),
         ),
         (
+            "transaction",
+            crate::transaction::observe(tcx, body).unwrap_or(Json::Null),
+        ),
+        (
             "borrowed_record",
             crate::take::borrowed_record(tcx, body).unwrap_or(Json::Null),
         ),
         (
             "shared_copy",
             crate::take::shared_copy(tcx, body).unwrap_or(Json::Null),
+        ),
+        (
+            "unit_return",
+            crate::take::unit_return(tcx, body).unwrap_or(Json::Null),
         ),
         (
             "payload_constructor",

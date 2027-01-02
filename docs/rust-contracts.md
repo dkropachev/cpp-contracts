@@ -69,6 +69,18 @@ The verifier resolves the two field names against the return type.
 It checks both positions and the values in one theorem. Reborrowing
 a subfield or subslice cannot establish this contract.
 
+### Checking enum returns
+
+Use `#[contract(ensures(result == variant(Absent)))]` for a function
+that directly returns a variant without fields. Other variants may
+carry nested data. The compiler must emit a single assignment of the
+empty aggregate to the return place followed by a return. The verifier
+resolves `Absent` against the declared output type and checks the
+variant index, discriminant and empty field list against the actual MIR.
+An unknown variant, a payload or an extra write cannot establish this
+contract. The `rust_transactions` integration test checks both a change
+to the constructor and an independent change to the postcondition.
+
 ### Preserving enum payloads
 
 Use `#[contract_derive_from(First, Second)]` on an enum to specify two
@@ -105,6 +117,8 @@ actual dereferenced type and field mapping before lowering that copy.
 - For a mutable slice, vector or slice iterator, use the
   [sequence postconditions](rust-collections.md#inline-mir-contracts-for-sequence-operations)
   with `modifies` to specify the returned value and the mutation footprint.
+- For a byte cursor, specify [partial consumption and rollback](rust-collections.md#partial-consumption-and-rollback)
+  with a result and complete final state for every input length.
 - `modifies(x)` declares the caller-visible scalar behind `x: &mut T`.
   Repeat the clause once per exclusive integer or boolean input. In a postcondition
   `x` denotes its final value, and `old(x)` denotes its entry value.

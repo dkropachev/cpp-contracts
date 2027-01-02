@@ -6,7 +6,7 @@ use contracts_frontend_rust::{RustDefinition, Translation};
 use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex, sha256_bytes};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Kind {
     SharedCopy,
@@ -16,6 +16,10 @@ pub(super) enum Kind {
     Slice,
     Vector,
     Iterator,
+    Transaction {
+        depth: usize,
+        returns_sha256: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,12 +36,13 @@ impl StructuredObligation {
         let digest = canonical_json_sha256(&(
             target,
             meta,
-            self.kind,
+            &self.kind,
             &self.observation_sha256,
             &self.premises,
         ))?;
         let prefix = match self.kind {
             Kind::Variant => "payload",
+            Kind::Transaction { .. } => "transaction",
             Kind::SharedCopy => "shared_copy",
             Kind::BorrowedRecord => "borrowed_record",
             Kind::Projection | Kind::Slice | Kind::Vector | Kind::Iterator => "sequence",
@@ -55,8 +60,26 @@ impl StructuredObligation {
     pub fn checks_exits(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Projection | Kind::Slice | Kind::Vector | Kind::Iterator
+            Kind::Projection
+                | Kind::Slice
+                | Kind::Vector
+                | Kind::Iterator
+                | Kind::Transaction { .. }
         )
+    }
+
+    /// For a transaction the compiler tree also determines the exact
+    /// independent return proof. Its theorem name is common to many targets.
+    pub fn accepts_progress(&self, check: &AnTTReceipt) -> bool {
+        match &self.kind {
+            Kind::Transaction { returns_sha256, .. } => {
+                check.dual_kernel.shown_theorems == [super::super::progress::CFG_RETURNS]
+                    && returns_sha256.as_ref().is_some_and(|digest| {
+                        check.input_digests.get("src/Lib.antt") == Some(digest)
+                    })
+            }
+            _ => true,
+        }
     }
 
     /// Called after integrity checking the receipt. Neither the domain nor
@@ -120,7 +143,8 @@ fn prepare(
     }
     let facts = &raw.mir_safety["functional_facts"];
     let clause: String = post.split_whitespace().collect();
-    let plan = sequence::plan(raw, target, meta, &facts["sequence"], &clause)
+    let plan = transaction::plan(raw, target, meta, &facts["transaction"], &clause)
+        .or_else(|| sequence::plan(raw, target, meta, &facts["sequence"], &clause))
         .or_else(|| payload::plan(raw, target, meta, &clause));
     let Some(plan) = plan else { return Ok(None) };
     let mut expected = StructuredObligation {
@@ -135,8 +159,10 @@ fn prepare(
     };
     let name = expected.name(target, meta)?;
     let equation = plan.equation;
-    let source = if expected.checks_exits() {
-        let theorem = if plan.kind == Kind::Iterator {
+    let source = if let Kind::Transaction { depth, .. } = expected.kind {
+        transaction::source(&name, &equation, depth)
+    } else if expected.checks_exits() {
+        let theorem = if expected.kind == Kind::Iterator {
             format!("pub {name} : (initial : Cells) → {equation}\n{name} empty = refl\n{name} (push x xs) = refl\n")
         } else {
             format!("pub {name} : (env : ℕ → ℕ) → (incoming : ℕ) → (suffix : Cells) → {equation}\n{name} env incoming suffix = refl\n")
@@ -149,7 +175,7 @@ fn prepare(
              from obligations.Structured use Cells, empty, push, within, read_cell, write_cell, remaining, first_cell, observed, packed, integer, next_spec\n\n{theorem}"
         )
     } else {
-        let record = if plan.kind == Kind::BorrowedRecord {
+        let record = if expected.kind == Kind::BorrowedRecord {
             "from obligations.Structured use Value, borrowed, integer\n\npub data Pair : Type 0 where\n  pair : ℕ → Value → ℕ → Value → Pair\n\n"
         } else {
             ""
