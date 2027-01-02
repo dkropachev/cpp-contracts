@@ -7247,16 +7247,14 @@ fn extract_function<'tcx>(
         && !is_generic
         && !is_async
         && !is_unsafe
-        && (sig
-            .inputs_and_output
-            .iter()
-            .all(|ty| matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)))
+        && (lowering::object_abi(tcx, &body).is_some()
             || sig
-                .inputs()
-                .first()
-                .is_some_and(|ty| {
-                    byte_cursor(*ty) || byte_slice(*ty, false) || lowering::word_pair(tcx, *ty)
-                }));
+                .inputs_and_output
+                .iter()
+                .all(|ty| matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)))
+            || sig.inputs().first().is_some_and(|ty| {
+                byte_cursor(*ty) || byte_slice(*ty, false) || lowering::word_pair(tcx, *ty)
+            }));
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();

@@ -3,6 +3,7 @@
 //! The result is an open term for dual-kernel replay, never a proof by itself.
 mod ir;
 mod mir;
+pub mod object;
 
 use super::{ObservedLlvmDefinition, RustLayoutObservation, RUST_X86_64_LINUX_DATALAYOUT};
 use crate::llvm_ir::{compute_type_layout, parse_llvm_ir, parse_llvm_type, REQUIRED_TARGET_TRIPLE};
@@ -15,6 +16,10 @@ pub const OBSERVATIONS: &str = r#"
 pub data WordObservation : Type 0 where
   returnedWord : ℕ → ℕ → ℕ → WordObservation
   resumedWord terminatedWord : ℕ → ℕ → WordObservation
+  pollWord : Bool → ℕ → WordObservation
+  transferWord : ℕ → ℕ → WordObservation
+  scanWord : ℕ → ℕ → WordObservation
+  readWord : ℕ → WordObservation → WordObservation
   storedWord : ℕ → ℕ → WordObservation → WordObservation
   overflowedWord negatedMinimum : WordObservation → WordObservation
   droppedWord : ℕ → WordObservation → WordObservation → WordObservation
@@ -66,6 +71,13 @@ fn require(test: bool, diagnostic: &str) -> Check<()> {
 }
 
 // Symbols in these expressions are fixed input slots, never user text.
+// Bitwise operators on words commute. The operands can exchange
+// places when a three-address operation becomes a two-address one.
+fn bit(op: &str, a: &str, b: &str) -> String {
+    let (a, b) = if a < b { (b, a) } else { (a, b) };
+    format!("(bit_{op} {a} {b})")
+}
+
 // Masking at addition implements the u64 machine result at both endpoints.
 fn add(a: &str, b: &str) -> String {
     format!("(bit_and ({a} + {b}) 18446744073709551615)")

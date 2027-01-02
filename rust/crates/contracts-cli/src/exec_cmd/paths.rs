@@ -3,7 +3,7 @@
 use super::RustM2ProfileEvidence;
 use contracts_exec::rust_m2::{
     llvm::{observe_partitions, PartitionSelection},
-    paths::{Input, Relation, OBSERVATIONS},
+    paths::{object::Extra, Input, Relation},
     RustLlvmPartitionFile,
 };
 use contracts_frontend_rust::RawRustFunction;
@@ -111,8 +111,8 @@ fn candidate(f: &RawRustFunction) -> Result<PartitionSelection<'_>, String> {
         || f.is_generic
         || f.is_unsafe
         || f.mir_safety["has_unsafe_block"] != false
-        || !p["interactions"].is_object()
-        || !p["optimized"].is_object()
+        || (!p["object_origin"].is_object()
+            && (!p["interactions"].is_object() || !p["optimized"].is_object()))
         || p["abi"] != "Rust"
         || !matches!(p["lto"].as_str(), Some("off" | "thin-local"))
     {
@@ -130,13 +130,20 @@ fn candidate(f: &RawRustFunction) -> Result<PartitionSelection<'_>, String> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct Observed {
+    pub rows: BTreeMap<String, Row>,
+    pub extras: BTreeMap<String, Extra>,
+}
+
 pub(super) fn observe(
     functions: &[RawRustFunction],
     pointwise: &[super::lowering::Claim],
     target: &Path,
     files: &[PathBuf],
     started: u128,
-) -> Result<BTreeMap<String, Row>, String> {
+) -> Result<Observed, String> {
+    let mut extras = BTreeMap::new();
     let mut rows = BTreeMap::new();
     let mut candidates = Vec::new();
     for f in functions {
@@ -159,7 +166,7 @@ pub(super) fn observe(
         }
     }
     let Some((first, _)) = candidates.first() else {
-        return Ok(rows);
+        return Ok(Observed { rows, extras });
     };
     let p = &first.preservation;
     let paths: Vec<PathBuf> =
@@ -192,7 +199,7 @@ pub(super) fn observe(
         let Some(defs) = observed.claim_definitions.get(&f.def_hash) else {
             continue;
         };
-        let lower = || -> Result<Row, String> {
+        let mut lower = || -> Result<Row, String> {
             let [emitted] = defs.as_slice() else {
                 return Err("missing or ambiguous emitted instance".into());
             };
@@ -204,6 +211,24 @@ pub(super) fn observe(
                 .iter()
                 .position(|unit| unit == &emitted.unit)
                 .ok_or("unknown codegen unit")?;
+            if p["object_origin"].is_object() {
+                let origin = serde_json::from_value(p["object_origin"].clone())
+                    .map_err(|e| e.to_string())?;
+                extras.insert(
+                    f.def_hash.clone(),
+                    Extra {
+                        origin,
+                        settings: p["settings"].clone(),
+                        source_sha256: sha256_bytes(
+                            f.source_text.as_ref().ok_or("missing source")?.as_bytes(),
+                        ),
+                        partition: paths[pos].to_str().ok_or("non UTF-8 LLVM path")?.to_owned(),
+                        partition_sha256: observed.partition_sha256s[&emitted.unit].clone(),
+                        emitted: emitted.clone(),
+                    },
+                );
+                return Err("no MIR relation for this ABI".into());
+            }
             let input = Input {
                 definition: f.def_hash.clone(),
                 symbol: p["symbol"].as_str().ok_or("missing symbol")?.into(),
@@ -233,7 +258,7 @@ pub(super) fn observe(
             return Err("duplicate compiler definition".into());
         }
     }
-    Ok(rows)
+    Ok(Observed { rows, extras })
 }
 
 pub(super) fn append(
@@ -275,9 +300,6 @@ pub(super) fn append(
                 || &input.relation().map_err(|e| format!("{id}: {e}"))? != relation
             {
                 return Err(format!("stale MIR or LLVM path relation for {id}"));
-            }
-            if names.is_empty() {
-                source.push_str(OBSERVATIONS);
             }
             let hash = canonical_json_sha256(&(&digest, id, row)).map_err(|e| e.to_string())?;
             let layout = relation

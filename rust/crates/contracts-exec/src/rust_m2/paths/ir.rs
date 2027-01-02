@@ -167,9 +167,9 @@ impl State {
                 Val::Word(match i.opcode.as_str() {
                     "add" => add(&a, &b),
                     "sub" if a == "0" => negate(&b),
-                    "and" => format!("(bit_and {a} {b})"),
-                    "or" => format!("(bit_or {a} {b})"),
-                    "xor" => format!("(bit_xor {a} {b})"),
+                    "and" => bit("and", &a, &b),
+                    "or" => bit("or", &a, &b),
+                    "xor" => bit("xor", &a, &b),
                     op @ ("shl" | "ashr" | "lshr") => shift(op, &a, &b)?,
                     _ => return Err(format!("unsupported LLVM binary operation {}", i.opcode)),
                 })
@@ -574,6 +574,10 @@ fn entry(input: &Input, module: &LlvmModule, f: &LlvmFunction) -> Check<State> {
                     | Op::Ret { .. }
             )
         });
+    let closed_pair = input.referent.is_some()
+        && input.interactions.owner.is_none()
+        && f.all_instructions()
+            .all(|i| !matches!(i.operands, Op::Call { .. } | Op::Invoke { .. }));
     for group in &f.attr_group_refs {
         for attr in module
             .attribute_groups
@@ -588,7 +592,7 @@ fn entry(input: &Input, module: &LlvmModule, f: &LlvmFunction) -> Check<State> {
                         | "noinline"
                         | "\"target-cpu\"=\"x86-64\""
                         | "\"probe-stack\"=\"inline-asm\""
-                ) || pure
+                ) || (closed_pair || pure)
                     && matches!(
                         attr.as_str(),
                         "mustprogress"
@@ -597,8 +601,9 @@ fn entry(input: &Input, module: &LlvmModule, f: &LlvmFunction) -> Check<State> {
                             | "nosync"
                             | "nounwind"
                             | "willreturn"
-                            | "memory(none)"
-                    ),
+                    )
+                    || closed_pair && attr == "memory(argmem: readwrite)"
+                    || pure && attr == "memory(none)",
                 &format!("unsupported function attribute {attr}"),
             )?;
         }

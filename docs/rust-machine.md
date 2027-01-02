@@ -1,21 +1,110 @@
 # Checking Rust output in Linux x86-64 object files
 
-Use the [LLVM preservation entry point](rust-llvm.md) with
-`codegen=True, llvm=True, machine=True`. The certificate includes all
-upstream obligations. Two additional goals for each standalone function
-compare its machine execution with LLVM and check its contract directly.
-An inline-only selection also requires `inline_sites`. It gets one
-LLVM-to-machine theorem per selected SSA interval.
+## Check a Cargo library
 
-Run `cargo contracts exec x86 --lang rust --profile release --json` and
-`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec` in the pinned image
-with the nightly toolchain and rustc-dev mounted as in Rust CI. CI gives
-the suite an independent 900-second deadline. Both AnTT kernels must
-accept the same certificate without axioms. A successful proof reports
-`machine: checked`. Linkage remains unproved and the report makes no
-executable or temporal validity claim.
+Run this command in the pinned toolchain image with the matching rustc
+wrapper in `CPP_CONTRACTS_DRIVER_BIN`.
 
-## Artifact and target
+```sh
+contracts --root "$repo" --output "$out" exec rust \
+  --manifest-path "$repo/Cargo.toml" --package "$package" \
+  --profiles rust-dev,rust-release --json
+```
+
+Each certified profile pairs every entry of the [LLVM inventory](rust-llvm.md)
+with a row in `llvm_to_machine`. The unit, rustc definition hash and symbol
+must match in order. Inspect `status` and `outcome` together.
+
+* `pointwise` reuses the closed single-expression proof in
+  `source_to_optimized`.
+* `paths` records the archive member and object hash, ELF section and
+  function offsets, raw bytes, decoded half-open instruction ranges, branch
+  targets, observed actions and any open dispatch slot. The `extra` field
+  carries the compiler origin, inlined definitions and LLVM partition for
+  instances outside the current MIR proof language.
+* `unsupported` preserves the instance and the reason it remains unproved.
+  A missing standalone copy of an always-inline callee stays open. Only the
+  enclosing definition can get credit for executing its inlined operations.
+
+The verifier rebuilds each checked observation from the receipt and checks
+the generated theorems in both AnTT kernels with zero holes and axioms.
+Scorecard replay rebuilds the Cargo library and compares the entire
+receipt, including the inventory, source and artifact digests. The
+`--eval-only` mode gives no machine credit. Count targets with
+`status = proved` only for this LLVM-to-object step. Source coverage,
+linkage, behavioral approval and progress have separate obligations.
+The existing `min_object_proofs` gate still requires the stronger
+pointwise chain from source.
+
+### What each path covers
+
+The path interpreter starts with the arguments of one exact LLVM function
+and the corresponding System V registers. Both sides compute ordered
+stores, final fields and returns independently. The machine side decodes
+the entire text section, follows both branches at every conditional jump
+and requires a known successor for every nonterminal instruction. It only
+uses caller-saved registers, the argument memory and aligned private
+eight-byte red-zone slots. A red-zone load requires a previous write on
+that path. Stack adjustment, an unknown flag, a clobbered callee-saved
+register, relocation, unsupported opcode or unexplored instruction blocks
+this result. Limits are 2,048 bytes, 128 instructions and 512 visits.
+
+The checker accepts the following cases when the emitted shapes match.
+
+* Closed [word operations](rust-llvm.md), including unsigned branches,
+  joins and updates through a unique borrow of a pair of words.
+* A read-only slice of 64-bit words with a running accumulator, one
+  backedge and possible early return. At the loop header LLVM carries a
+  pointer and a word through phi nodes. The machine carries the base in
+  RDI, byte length in RSI, byte index in RCX and accumulator in RAX.
+  Entry must exit on an empty slice or establish index zero. A step starts
+  with an arbitrary current word, index and accumulator. It compares the
+  read, transformed value and every exit. The only continuation advances
+  one word under the guard that the next pointer differs from the end.
+  The kernels compare both transitions and prove that the next cursor
+  stays in bounds, the remaining element count decreases and the byte
+  extent fits the signed pointer range. The compiler's slice bound is
+  fewer than 2^60 elements.
+* A tail call through a trait-object vtable with one method. Both sides
+  must transfer the same receiver and word to the same byte slot. This
+  result is conditional on valid vtable contents and the selected callee.
+  A concrete target set, callee behavior and link binding remain open.
+* A compiler-resolved `Future::poll` method with a single 64-bit state
+  word, unused context and Boolean return tag. The relation checks one
+  invocation for all entering states, including every repeated poll. It
+  gives no guarantee of a wake or eventual completion.
+
+The trusted boundary includes rustc attribution and ABI lowering, the
+shared LLVM and ELF parsers, the instruction decoder, the path interpreters
+and their translation into AnTT. Inputs must meet Rust validity, ownership
+and allocation requirements. Execution assumes ordinary CPU and stack
+service, no interposition, interference or faults, and a valid return
+address. Branching cleanup paths, general coroutine layouts, multiple
+loops, vectorized code and arbitrary indirect calls remain open.
+
+### Reproduce the mutation checks
+
+```sh
+cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+  --lib changes_to_optimized_mir_machine -- --ignored --nocapture
+```
+
+The test builds a Cargo library twice, executes application assertions
+under both profiles and checks matching independent proof receipts.
+It changes a jump condition, store displacement, loop stride, inlined
+shift, tail transfer, vtable slot and resume edge in separate copies of
+the emitted bytes. Each mutation refreshes the byte digest. A changed
+transfer that can still be decoded and executed must also fail the
+regenerated kernel equality. Other controls remove an inventory row
+and promote a conditional transfer.
+
+## Additional lower-level proof adapters
+
+The standalone and inline APIs below have separate inputs and trust
+assumptions. Their selected intervals contribute no automatic credit to
+the Cargo inventory.
+
+### Artifact and target
 
 The extractor uses the ordinary rustc library output beside the optimized
 LLVM files. It requests no changes to codegen units, optimization, LTO or
@@ -51,7 +140,7 @@ call requires a selected total scalar leaf with checked body, argument
 and result. The downstream linker must bind each reference to that
 definition without interposition or an instruction rewrite.
 
-## What the kernels check
+### What the kernels check
 
 The adapter translates the returning paths from the shared executor into
 the same finite `Program` calculus as LLVM. The guard of each path
@@ -81,7 +170,7 @@ also clobbers the red zone and caller-saved state across a call. Unknown
 calls, recursive calls, unwinding machine paths, loops, allocation
 routines, vectors, atomics and general Rust ABIs are outside this mode.
 
-## Inline sites and trusted premises
+### Inline sites and trusted premises
 
 The caller supplies one reviewed site per LLVM region. A record gives
 a symbol selector, exact SSA input, ordered half-open byte ranges relative

@@ -8,6 +8,7 @@
 
 mod lowering;
 mod mir;
+mod object;
 mod paths;
 
 use contracts_antt::AnTTRunner;
@@ -1652,6 +1653,8 @@ struct RustM2ProfileEvidence {
     source_to_optimized: Vec<lowering::Claim>,
     mir_to_llvm: std::collections::BTreeMap<String, paths::Row>,
     llvm_instances: Vec<paths::Instance>,
+    llvm_to_machine: Vec<object::Record>,
+    codegen_instances_sha256: Option<String>,
     total_mir_functions: usize,
     eligible_acyclic_leaves: usize,
     #[serde(default)]
@@ -1882,7 +1885,10 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
             || p.target_triple != "x86_64-unknown-linux-gnu"
             || receipt.antt_receipt.is_some() && p.mir_to_llvm.len() != p.total_mir_functions
             || receipt.antt_receipt.is_none()
-                && (!p.mir_to_llvm.is_empty() || !p.llvm_instances.is_empty())
+                && (!p.mir_to_llvm.is_empty()
+                    || !p.llvm_instances.is_empty()
+                    || !p.llvm_to_machine.is_empty()
+                    || p.codegen_instances_sha256.is_some())
             || p.source_to_optimized.len() > p.total_mir_functions
             || (!p.source_to_optimized.is_empty() && receipt.antt_receipt.is_none())
         {
@@ -2017,7 +2023,7 @@ fn rust_accounting_project(
     let expr = conjuncts.join(" && ");
     let mut source = format!(
         concat!(
-            "from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, bit_and, bit_xor, bit_or\n",
+            "from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, bit_and, bit_xor, bit_or\n",
             "from native.Bool use eqb, leb, ltb\n",
             "from std.Bool use Bool, true, not, beq, cond, ◌&&◌, ◌||◌\n",
             "from std.Path use refl, ◌≡◌\n\n",
@@ -2028,7 +2034,9 @@ fn rust_accounting_project(
     );
     let mut theorems = vec![RUST_ACCOUNTING_THEOREM.to_owned()];
     theorems.extend(lowering::append(&mut source, profiles)?);
+    source.push_str(contracts_exec::rust_m2::paths::OBSERVATIONS);
     theorems.extend(paths::append(&mut source, profiles)?);
+    theorems.extend(object::append(&mut source, profiles)?);
     Ok((source, theorems))
 }
 
@@ -2427,19 +2435,31 @@ fn run_rust_m2_pipeline(
             started,
             prof_label,
         )?;
-        let mir_to_llvm = if antt_toolchain.is_some() {
-            paths::observe(&raw.functions, &source_to_optimized, &target_dir, &ll_files, started)?
+        let paths::Observed {
+            rows: mir_to_llvm,
+            extras,
+        } = if antt_toolchain.is_some() {
+            paths::observe(
+                &raw.functions,
+                &source_to_optimized,
+                &target_dir,
+                &ll_files,
+                started,
+            )?
         } else {
             Default::default()
         };
-        let llvm_instances = if antt_toolchain.is_some() {
-            paths::instances(
-                raw.codegen_instances.clone().ok_or("missing compiler instance inventory")?,
-                &mir_to_llvm,
-                &source_to_optimized,
-            )?
+        let (llvm_instances, codegen_instances_sha256) = if antt_toolchain.is_some() {
+            let ids = raw
+                .codegen_instances
+                .as_ref()
+                .ok_or("missing compiler instance inventory")?;
+            let digest = canonical_json_sha256(ids).map_err(|e| e.to_string())?;
+            let instances =
+                paths::instances(ids.iter().cloned(), &mir_to_llvm, &source_to_optimized)?;
+            (instances, Some(digest))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let rlib_path_str = archive
             .strip_prefix(&target_dir)
@@ -2457,6 +2477,14 @@ fn run_rust_m2_pipeline(
         if rlib_sha.is_none() || rlib_object_members == 0 {
             return Err(format!("missing or invalid primary rlib for {package} {prof_label}"));
         }
+        let llvm_to_machine = object::observe(
+            &archive,
+            rlib_sha.as_deref().ok_or("missing rlib digest")?,
+            &llvm_instances,
+            &mir_to_llvm,
+            &extras,
+            &source_to_optimized,
+        )?;
         let machine_checksum_sha256 = sha256_bytes(checksums.as_bytes());
         let events_captured = extraction.extraction.events.is_object();
 
@@ -2511,6 +2539,8 @@ fn run_rust_m2_pipeline(
             source_to_optimized,
             mir_to_llvm,
             llvm_instances,
+            llvm_to_machine,
+            codegen_instances_sha256,
             total_mir_functions,
             eligible_acyclic_leaves,
             eligible_acyclic_unwind_leaves,
@@ -2667,6 +2697,8 @@ bad: .byte 6
             source_to_optimized: Vec::new(),
             mir_to_llvm: Default::default(),
             llvm_instances: Vec::new(),
+            llvm_to_machine: Vec::new(),
+            codegen_instances_sha256: None,
             total_mir_functions: 100,
             eligible_acyclic_leaves: 80,
             eligible_acyclic_unwind_leaves: 0,
