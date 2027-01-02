@@ -408,3 +408,196 @@ fn verify_initial_poll_state_on_every_return() {
     );
     assert_eq!(names(&restored), ["queue::make", "queue::start"]);
 }
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn check_direct_await_against_a_verified_constructor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let program = MACHINE.to_owned()
+        + FACTORIES
+        + r#"
+impl Drop for Envelope { fn drop(&mut self) {} }
+"#;
+    let source = prepare(root, &program);
+    let lib = root.join("src/lib.rs");
+    let code = fs::read_to_string(&lib).unwrap()
+        + r#"
+#[contract(ensures(true))]
+pub async fn consume(flag: bool) -> u32 { queue::start(flag).await }
+"#;
+    fs::write(&lib, &code).unwrap();
+    let run = || {
+        let result = invoke(
+            root,
+            &[
+                "verify",
+                "--manifest-path",
+                "Cargo.toml",
+                "--target-dir",
+                "target",
+                "--cache-dir",
+                "proofs",
+                "--dependency-group",
+                "slot",
+                "--json",
+            ],
+        );
+        assert!(
+            matches!(result.status.code(), Some(0 | 1)),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: VerificationReceipt = serde_json::from_slice(&result.stdout).unwrap();
+        report.verify_integrity().unwrap();
+        report
+    };
+    let credit = |r: &VerificationReceipt| {
+        r.verdicts
+            .iter()
+            .flat_map(|v| {
+                v.conjunct_receipts.iter().filter_map(|p| {
+                    let proof = p
+                        .dual_kernel
+                        .shown_theorems
+                        .iter()
+                        .find(|s| s.starts_with("obligations.await_poll_"))?;
+                    assert_eq!(v.qualified_name, "queue::start");
+                    assert!(v.theorem_names.contains(proof));
+                    assert!(
+                        p.dual_kernel.terminal_passed
+                            && !p.allow_axioms_used
+                            && !p.allow_holes_used
+                    );
+                    assert_eq!(p.dual_kernel.axioms_none_count, 1);
+                    Some(proof.clone())
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut report = run();
+    let proofs = credit(&report);
+    assert_eq!(
+        proofs.len(),
+        1,
+        "{:?}",
+        report
+            .verdicts
+            .iter()
+            .map(|v| (&v.qualified_name, &v.diagnostic))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(proofs, credit(&run()));
+    let caller = report
+        .verdicts
+        .iter()
+        .find(|v| v.qualified_name == "envelope::consume")
+        .unwrap();
+    assert_eq!(
+        caller.proof_status,
+        ProofStatus::Violated,
+        "{:?}",
+        caller.diagnostic
+    );
+    assert_eq!(caller.progress.outcome, ProofStatus::Unproved);
+    assert!(caller
+        .diagnostic
+        .as_deref()
+        .unwrap()
+        .contains("unwind violation"));
+    // A real failed report must replay as a violation. Removing only the
+    // supplementary proof must cause an integrity error instead.
+    verify_report(root, "instrumented", "dev.json", false);
+    verify_report(root, "shipping", "release.json", false);
+    let check_replay = |report: &VerificationReceipt, status| {
+        fs::write(root.join("dep.json"), serde_json::to_vec(report).unwrap()).unwrap();
+        let out = invoke(
+            root,
+            &[
+                "scorecard",
+                "--rust-target-dir",
+                "target",
+                "--verify",
+                "dev.json",
+                "--verify",
+                "release.json",
+                "--dep-verify",
+                "dep.json",
+            ],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{err}");
+        if status == 2 {
+            assert!(err.contains("rust_dependencies.slot"), "{err}");
+        }
+    };
+    check_replay(&report, 1);
+    let constructor = report
+        .verdicts
+        .iter_mut()
+        .find(|v| v.qualified_name == "queue::start")
+        .unwrap();
+    constructor
+        .theorem_names
+        .retain(|name| !proofs.contains(name));
+    constructor
+        .conjunct_receipts
+        .retain(|r| r.dual_kernel.shown_theorems != proofs);
+    report.receipt_sha256 = report.compute_sha256().unwrap();
+    report.verify_integrity().unwrap();
+    check_replay(&report, 2);
+
+    let two = code.replace(
+        "queue::start(flag).await",
+        "let _ = queue::start(flag).await; queue::start(!flag).await",
+    );
+    fs::write(&lib, two).unwrap();
+    let multiple = credit(&run());
+    assert_eq!(multiple.len(), 2);
+    assert_ne!(multiple[0], multiple[1]);
+    for change in [
+        "let _ = queue::start(flag).await; let mut x = queue::start(flag); x.1 = Queue::Done; x.await",
+        "let mut x = queue::start(flag); x.1 = Queue::Done; x.await",
+        "let x = queue::start(flag); std::hint::black_box(x).await",
+        "queue::unknown(Queue::Done).await",
+    ] {
+        fs::write(&lib, code.replace("queue::start(flag).await", change)).unwrap();
+        assert!(credit(&run()).is_empty(), "{change}");
+    }
+    fs::write(&lib, &code).unwrap();
+    for (from, to) in [
+        ("Queue::Empty)", "Queue::Done)"),
+        ("*slot = Self::Item(17);", ""),
+        ("impl Drop for Envelope { fn drop(&mut self) {} }", ""),
+    ] {
+        assert!(program.contains(from));
+        fs::write(&source, program.replace(from, to)).unwrap();
+        assert!(credit(&run()).is_empty(), "{from}");
+    }
+    // A mapped poll uses the tag-preservation premise on the resume step.
+    let mapped = program
+        .replacen(
+            "type Output = u32;",
+            "type Output = Result<u32, (u8,u8)>;",
+            1,
+        )
+        .replace("Poll<u32>", "Poll<Self::Output>")
+        .replace("Poll::Ready(n)", "Poll::Ready(Ok(n))")
+        .replace("type Output = u32;", "type Output = Result<u32, u8>;")
+        .replace(
+            "Pin::new(&mut self.1).poll(cx)",
+            "Pin::new(&mut self.1).poll(cx).map_err(|(e, _)| e)",
+        );
+    fs::write(&source, mapped).unwrap();
+    fs::write(&lib, code.replace("-> u32", "-> Result<u32, u8>")).unwrap();
+    let adapted = run();
+    assert_eq!(credit(&adapted).len(), 1);
+    assert!(adapted
+        .verdicts
+        .iter()
+        .any(|v| v.qualified_name == "queue::start"
+            && v.diagnostic.as_deref().unwrap().contains("Poll::map_err")));
+    fs::write(&lib, code).unwrap();
+    fs::write(&source, program).unwrap();
+    assert_eq!(proofs, credit(&run()));
+}

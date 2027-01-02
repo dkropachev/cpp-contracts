@@ -201,14 +201,25 @@ fn project(
     Some(result)
 }
 
+pub(super) struct Witness {
+    pub(super) target: String,
+    pub(super) provider: String,
+    pub(super) wrapper: String,
+    pub(super) poll: String,
+    pub(super) mapped: bool,
+    pub(super) forwarding: String,
+    pub(super) project: AnTTProjectInput,
+    depth: usize,
+}
+
 pub(super) fn attach<E: AnTTExecutor>(
     report: &RustExtractionReport,
     verdicts: &mut [TargetVerdict],
-    engine: &VerificationEngine<E>,
+    engine: Option<&VerificationEngine<E>>,
     polls: &BTreeMap<&str, Protocol<'_>>,
-) -> Result<(), VerifyError> {
+) -> Result<BTreeMap<String, Witness>, VerifyError> {
     if polls.is_empty() {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let mut pending = BTreeMap::new();
     for unit in &report.units {
@@ -248,7 +259,7 @@ pub(super) fn attach<E: AnTTExecutor>(
     }
     // Only a checked callee may justify another call. A cycle or missing
     // definition stays unresolved regardless of extraction order.
-    let mut checked = BTreeMap::<&str, (String, AnTTProjectInput, usize)>::new();
+    let mut checked = BTreeMap::<String, Witness>::new();
     while !pending.is_empty() {
         let before = pending.len();
         let mut deferred = BTreeMap::new();
@@ -256,15 +267,15 @@ pub(super) fn attach<E: AnTTExecutor>(
             let protocol = &polls[f.poll.as_str()];
             let poll_id = protocol.id;
             let (input, depth) = if let Some(call) = &f.forward {
-                let Some((poll, project, depth)) = checked.get(call.callee.as_str()) else {
+                let Some(helper) = checked.get(call.callee.as_str()) else {
                     deferred.insert(hash, (raw, id, f, exits));
                     continue;
                 };
                 // Bound the cumulative size of the embedded helper proofs.
-                if *poll != f.poll || *depth >= 32 {
+                if helper.poll != f.poll || helper.depth >= 32 {
                     continue;
                 }
-                (project, depth + 1)
+                (&helper.project, helper.depth + 1)
             } else {
                 (&protocol.project, 0)
             };
@@ -287,17 +298,33 @@ pub(super) fn attach<E: AnTTExecutor>(
             ))?;
             let p = project(input, &exits, &digest)
                 .ok_or_else(|| VerifyError::RustMir("invalid constructor project".into()))?;
-            let receipt = engine.executor().execute(&p)?;
-            check_project(&receipt, &p)?;
-            v.theorem_names.extend_from_slice(&p.shown_theorems);
-            v.conjunct_receipts.push(receipt);
-            v.diagnostic.get_or_insert_with(String::new).push_str(&format!(". MIR constructor: field {} is live on every normal return for poll {poll_id}. Caller polling discipline remains open", f.field));
-            checked.insert(hash, (f.poll, p, depth));
+            if let Some(engine) = engine {
+                let receipt = engine.executor().execute(&p)?;
+                check_project(&receipt, &p)?;
+                v.theorem_names.extend_from_slice(&p.shown_theorems);
+                v.conjunct_receipts.push(receipt);
+                v.diagnostic.get_or_insert_with(String::new).push_str(&format!(". MIR constructor: field {} is live on every normal return for poll {poll_id}. Caller polling discipline remains open", f.field));
+            } else if !recorded(v, &p)? {
+                continue;
+            }
+            checked.insert(
+                hash.to_owned(),
+                Witness {
+                    target: id.clone(),
+                    provider: f.poll_provider,
+                    wrapper: f.wrapper,
+                    poll: f.poll,
+                    mapped: protocol.path.map_err_block.is_some(),
+                    forwarding: protocol.project.shown_theorems[0].clone(),
+                    project: p,
+                    depth,
+                },
+            );
         }
         if deferred.len() == before {
             break;
         }
         pending = deferred;
     }
-    Ok(())
+    Ok(checked)
 }

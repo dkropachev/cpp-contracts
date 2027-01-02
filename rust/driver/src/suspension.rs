@@ -39,6 +39,9 @@ pub(super) fn install<const COVERAGE: bool>(config: &mut interface::Config) {
             }
             if (!COVERAGE || cleanup::enabled()) && tcx.is_coroutine(local.to_def_id()) {
                 let body = mir.borrow();
+                if !COVERAGE {
+                    with_no_trimmed_paths!(await_protocol::snapshot(tcx, local, &body));
+                }
                 let mut graphs = vec![
                     ("poll_blocks", with_no_trimmed_paths!(flow_with_frame(tcx, &body, true))),
                     ("layout", with_no_trimmed_paths!(frame::layout(tcx, &body)).unwrap_or(Json::Null)),

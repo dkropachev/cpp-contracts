@@ -998,7 +998,8 @@ pub fn check_workspace_edges<E: AnTTExecutor>(
     let refs: Vec<&_> = extractions.iter().collect();
     super::closure::verify_call_site_preconditions(verdicts, &refs, engine)?;
     super::closure::verify_iterator_error_progress(verdicts, &refs);
-    super::closure::apply_workspace_call_graph_closure(verdicts, &refs, dependencies)
+    super::closure::apply_workspace_call_graph_closure(verdicts, &refs, dependencies)?;
+    super::poll_state::check_awaits(extractions, verdicts, dependencies, engine)
 }
 
 #[cfg(test)]

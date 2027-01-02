@@ -265,3 +265,46 @@ CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driv
   cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
     --test rust_replay -- --ignored verify_initial_poll_state
 ```
+
+### Checking a direct await
+
+In a dependency group the verifier can follow a constructor call into a
+workspace coroutine. It checks a local invariant at the point where the
+caller pins the saved field for polling.
+
+| Path to the pin | Required evidence |
+| --- | --- |
+| Initial call | The verified constructor returns a live field. The standard identity conversion moves that value into the frame. |
+| Resume | The preceding poll returned Pending. The coroutine saved the matching suspension tag and the dispatcher returns to the same field. |
+| Ready | The caller enters drop for this field. This path cannot resume the same value. |
+
+The compiler captures the frame layout and the control flow before
+optimization. It traces the saved local across all variants, including
+other projections that could refer to the same storage. It checks the
+poll context and follows the result discriminant through both branches.
+The verifier checks the normal successors, predecessor sets and resolved
+calls. It compares the constructor and poll identities and their counts
+with the optimized call inventory. The two MIR stages have independent
+block numbers.
+
+The workspace pass rebuilds the state, forwarding and construction
+projects and checks each receipt. For every matching site both kernels
+check the initial and resume cases against those proofs. The mapped case
+retains the tag preservation premise. The constructor's verdict records
+the additional `obligations.await_poll_…` theorem and identifies the
+caller, coroutine, suspension and saved field. A failed caller keeps its
+original verdict.
+
+The current check requires a direct constructor, an unaliased field and
+an explicit drop on Ready. It proves when a poll is permitted on normal
+control flow. It cannot establish that the executor wakes the task or
+polls it again, that cancellation releases resources, or that a delegated
+call or destructor returns without unwinding.
+
+Run the live test in the pinned toolchain image.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_replay -- --ignored check_direct_await
+```
