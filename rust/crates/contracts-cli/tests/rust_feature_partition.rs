@@ -732,3 +732,133 @@ pub fn echo(x:bool)->bool {x}
     assert_eq!(missing.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("compiler never loaded source roots"));
 }
+
+#[test]
+#[ignore = "requires pinned Cargo, compiler driver and both AnTT kernels"]
+fn undeclared_calls_follow_actual_providers_and_keep_virtual_dispatch_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_workspace(root);
+    fs::write(
+        root.join("leaf/src/lib.rs"),
+        r#"
+pub trait Probe { fn ready(&self) -> bool; }
+pub fn request() -> bool { cfg!(feature = "active") }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("bridge/src/lib.rs"),
+        r#"
+pub use leaf::*;
+pub struct Fixed;
+impl Probe for Fixed { fn ready(&self) -> bool { true } }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+cpp_contracts_macros::extern_contract! {
+    #[boundary(id = "ffi/openssl-tls", safety = "Only the facade is declared")]
+    extern crate bridge;
+}
+#[cpp_contracts_macros::contract(ensures(true))]
+pub fn check(probe: &dyn bridge::Probe) -> bool {
+    let again = || bridge::request();
+    bridge::request() && bridge::Probe::ready(&bridge::Fixed) && probe.ready() && again()
+}
+"#,
+    )
+    .unwrap();
+    let args = ["--request-index", "2"];
+    let report = run(root, &args, 1);
+    assert_eq!(report["directly_proved"], 0);
+    assert_eq!(report["uncovered"], 4);
+    let key = report["requests"][0]["class"].as_str().unwrap();
+    let witness = &report["classes"][key]["witness"];
+    let verdict = &witness["receipt"]["verdicts"][0];
+    assert_eq!(verdict["qualified_name"], "selector::check");
+    assert_eq!(verdict["proof_status"], "violated");
+    let compiled = &witness["compiled"];
+    let (unit, info) = compiled["roots"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    let calls = info["undeclared_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    let mut direct = Vec::new();
+    let mut virtual_site = None;
+    let mut concrete = None;
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(call["target_id"], verdict["target_id"]);
+        let site = &call["site"];
+        assert!(site["block"].is_u64());
+        let declared = &site["declared"];
+        assert_eq!(declared["crate"], "leaf");
+        let index = declared["artifact"].as_u64().unwrap() as usize;
+        let artifact = &compiled["artifacts"][index];
+        assert_eq!(artifact["record"]["crate_name"], "leaf");
+        assert_eq!(artifact["record"]["features"], json!(["active"]));
+        assert!(declared["files"].as_array().unwrap().iter().any(|file| {
+            let path = file.as_str().unwrap();
+            !Path::new(path).is_absolute()
+                && artifact["files"][path]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64)
+        }));
+        match site["dispatch"].as_str().unwrap() {
+            "direct" if declared == &site["resolved"] => direct.push(site),
+            "direct" => {
+                let implementation = &site["resolved"];
+                assert_ne!(declared["provider"], implementation["provider"]);
+                let index = implementation["artifact"].as_u64().unwrap() as usize;
+                assert_eq!(
+                    compiled["artifacts"][index]["record"]["crate_name"],
+                    "bridge"
+                );
+                assert!(concrete.replace(site).is_none());
+            }
+            "virtual" => {
+                assert!(site["resolved"].is_null());
+                assert!(virtual_site.replace(i).is_none());
+            }
+            _ => panic!("unexpected dispatch {site}"),
+        }
+    }
+    let index = virtual_site.unwrap();
+    let concrete = concrete.unwrap();
+    assert_eq!(concrete["declared"], calls[index]["site"]["declared"]);
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct[0]["declared"], direct[1]["declared"]);
+    assert_ne!(direct[0]["caller"], direct[1]["caller"]);
+    assert_ne!(
+        direct[0]["declared"]["definition"],
+        calls[index]["site"]["declared"]["definition"]
+    );
+
+    let file = root.join("sites.json");
+    let replay = ["--request-index", "2", "--expected", "sites.json"];
+    fs::write(&file, serde_json::to_vec(&report).unwrap()).unwrap();
+    let warm = run(root, &replay, 1);
+    assert_eq!(warm, report);
+    let mut forged = report.clone();
+    let site = &mut forged["classes"][key]["witness"]["compiled"]["roots"][unit]
+        ["undeclared_calls"][index]["site"];
+    site["dispatch"] = json!("direct");
+    site["resolved"] = concrete["resolved"].clone();
+    fs::write(&file, serde_json::to_vec(&forged).unwrap()).unwrap();
+    let error = run(root, &replay, 2);
+    assert!(error.as_str().unwrap().contains("feature request 2 "));
+    assert!(error.as_str().unwrap().contains("selector::check"));
+    retain("extern-sites.json", || {
+        json!({
+            "command": CERTIFY, "selection": args, "replay": replay, "exit_code": 1,
+            "partition": report,
+            "replayed_sha256": contracts_schema::canonical_json_sha256(&warm).unwrap(),
+            "forged_dispatch": {"exit_code": 2, "diagnostic": error},
+        })
+    });
+}

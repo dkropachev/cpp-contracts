@@ -5959,6 +5959,8 @@ fn extract_mir_safety<'tcx>(
     let mut verified_uninhabited_unwraps: BTreeSet<String> = BTreeSet::new();
     let mut matched_extern_boundaries: BTreeMap<String, String> = BTreeMap::new();
     let mut undeclared_extern_callees: BTreeSet<String> = BTreeSet::new();
+    let feature_target = env::var_os("CPP_CONTRACTS_RUST_FEATURE_TARGET").map(PathBuf::from);
+    let mut undeclared_sites = Vec::new();
     let mut may_panic_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
     let mut checked_calls = HashSet::new();
@@ -6091,14 +6093,13 @@ fn extract_mir_safety<'tcx>(
                     let display_path = tcx.def_path_str(*callee_id);
                     // Direct, resolved items only. A proof of normal return
                     // for the exact callee is required before using target.
-                    let resolved_item = match ty::Instance::try_resolve(
-                        tcx, typing_env, *callee_id, callee_args_ref,
-                    ) {
-                        Ok(Some(inst)) if matches!(inst.def, ty::InstanceKind::Item(_)) => {
-                            Some(inst.def_id())
-                        }
-                        _ => None,
-                    };
+                    let instance =
+                        ty::Instance::try_resolve(tcx, typing_env, *callee_id, callee_args_ref)
+                            .ok()
+                            .flatten();
+                    let resolved_item = instance
+                        .filter(|inst| matches!(inst.def, ty::InstanceKind::Item(_)))
+                        .map(|inst| inst.def_id());
                     let direct = target.and_then(|next| {
                         let item = resolved_item?;
                         // Region substitution cannot change the callee's control
@@ -6460,6 +6461,19 @@ fn extract_mir_safety<'tcx>(
                                                     may_panic_extern_callees.insert(qname);
                                                 }
                                             } else if !extern_contracts.is_empty() {
+                                                if let Some(target) = &feature_target {
+                                                    undeclared_sites.push(
+                                                        external::undeclared_site(
+                                                            tcx,
+                                                            target,
+                                                            local_def_id,
+                                                            bb,
+                                                            &qname,
+                                                            *callee_id,
+                                                            instance,
+                                                        ),
+                                                    );
+                                                }
                                                 undeclared_extern_callees.insert(qname);
                                             }
                                         }
@@ -6736,9 +6750,8 @@ fn extract_mir_safety<'tcx>(
             "verified_uninhabited_unwraps",
             Json::Arr(verified_uninhabited_unwraps.into_iter().map(Json::Str).collect()),
         ),
-        (
-            "extern_boundaries",
-            Json::obj(vec![
+        ("extern_boundaries", {
+            let mut entries = vec![
                 ("enforced", Json::Bool(!extern_contracts.is_empty())),
                 (
                     "matched",
@@ -6762,8 +6775,12 @@ fn extract_mir_safety<'tcx>(
                     "may_panic_calls",
                     Json::Arr(may_panic_extern_callees.into_iter().map(Json::Str).collect()),
                 ),
-            ]),
-        ),
+            ];
+            if feature_target.is_some() {
+                entries.push(("undeclared_sites", Json::Arr(undeclared_sites)));
+            }
+            Json::obj(entries)
+        }),
         (
             "normal_drops",
             Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
