@@ -269,6 +269,7 @@ jobs:
                   test -s /workspace/build/ci/proof/rust-inventory/limits.json
                   test -s /workspace/build/ci/proof/rust-inventory/partition.json
                   test -s /workspace/build/ci/proof/rust-inventory/sparse.json
+                  test -s /workspace/build/ci/proof/rust-inventory/extern-sites.json
                   ;;
                 rust-protocols)
                   RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \

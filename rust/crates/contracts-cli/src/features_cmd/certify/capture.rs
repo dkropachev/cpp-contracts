@@ -10,6 +10,8 @@ use contracts_frontend_rust::{
 use contracts_schema::sha256_file;
 use contracts_verify::evidence::{FeatureSelection, RustBuild};
 
+mod providers;
+
 pub(super) struct Capture {
     pub(super) units: Vec<RustExtractionReport>,
     pub(super) builds: Vec<RustBuild>,
@@ -221,7 +223,11 @@ fn scope(
     })
 }
 
-fn compiler_witness(key: &str, unit: &RustExtractionReport) -> Result<(bool, Value), String> {
+fn compiler_witness(
+    key: &str,
+    unit: &RustExtractionReport,
+    artifacts: &[Value],
+) -> Result<(bool, Value), String> {
     let raw = &unit.extraction;
     let inventory = raw
         .definition_ids
@@ -249,7 +255,9 @@ fn compiler_witness(key: &str, unit: &RustExtractionReport) -> Result<(bool, Val
         .iter()
         .filter(|(_, id)| !functions.contains_key(id))
         .count();
-    let complete = unsupported.is_empty()
+    let undeclared_calls = providers::calls(unit, artifacts)?;
+    let complete = undeclared_calls.is_empty()
+        && unsupported.is_empty()
         && unmatched_instances == 0
         && raw.proc_macros.is_empty()
         && raw.missing_error_sources.is_empty();
@@ -260,6 +268,7 @@ fn compiler_witness(key: &str, unit: &RustExtractionReport) -> Result<(bool, Val
         .remove("nonce");
     let witness = json!({
         "unit":key, "compiler_sha256":digest(&compiler)?,
+        "undeclared_calls":undeclared_calls,
         "unsupported_definitions":unsupported,"unmatched_instances":unmatched_instances,
         "error_source_omissions":raw.missing_error_sources, "proc_macros":raw.proc_macros,
         "features":raw.features, "cfg":raw.cfg, "instance_ids":raw.instance_ids,
@@ -309,6 +318,7 @@ impl Context<'_> {
             .current_dir(root)
             .envs(&self.env)
             .env("RUSTC_WRAPPER", &driver.path)
+            .env("CPP_CONTRACTS_RUST_FEATURE_TARGET", &target)
             .env("CPP_CONTRACTS_RUST_PRIMARY_UNITS", "1")
             .env_remove("CPP_CONTRACTS_RUST_LIBRARY_UNITS")
             .env(
@@ -369,7 +379,7 @@ impl Context<'_> {
             };
             expected.remove(i);
             let selected = &graph.units[*i];
-            let (complete, witness) = compiler_witness(&key, &unit)?;
+            let (complete, witness) = compiler_witness(&key, &unit, &artifacts)?;
             inventory_complete &= complete;
             evidence.insert(*i, witness);
             let target_name = &selected.target.name;

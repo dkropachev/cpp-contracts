@@ -96,12 +96,29 @@ The per-class scorecard tracks adequacy and executable preservation
 separately. Neither artifact identity nor configuration coverage grants
 those claims or supplies independent human approval.
 
-The `rust-replay` CI artifact contains two compiler-backed checks in
+To investigate an undeclared external call, find the verdict's
+`target_id` in a compiled root's `undeclared_calls`. Each `site` identifies
+the MIR body (`caller`) and block, including nested closures and coroutines.
+The diagnostic `name` can refer to a re-export. Use the compiler's
+`declared` definition and provider hashes for the actual declaration.
+Only direct calls have a `resolved` implementation. Virtual dispatch,
+shims and open calls keep it null.
+
+Each identity lists provider files relative to the fresh target directory.
+Its zero-based `artifact` index refers to `compiled.artifacts` only when
+those paths match one Cargo record with the same crate name. Read that
+record for the selected package, features and file digests. Missing or
+ambiguous matches leave the index null. No match proves the callee's
+behavior. Undeclared calls keep the request uncovered.
+
+The `rust-replay` CI artifact contains three compiler-backed checks in
 `rust-inventory`. In `partition.json`, four requests form two classes.
 The recorded replays reject a nested code change, a transitive feature
 change and a missing class. In `sparse.json`, three requests exercise
 both ends of a 47-bit space. The replay rejects a member renumbered
-to its position in the output. Each file retains the compiled witnesses,
+to its position in the output. In `extern-sites.json`, replay rejects a
+substitution of a direct implementation for a virtual method behind a
+re-export. Each file retains the compiled witnesses,
 replay digest, arguments and rejection diagnostics for its test workspace.
 
 In Rust, `FeatureSpace::request_at(index)` selects the same

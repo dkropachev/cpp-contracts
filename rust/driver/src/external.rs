@@ -6,6 +6,7 @@ use crate::coverage::{id, name};
 use rustc_hir::def::DefKind;
 use rustc_middle::mono::MonoItem;
 use rustc_span::def_id::{CrateNum, DefId};
+use std::path::Path;
 
 fn provider(tcx: TyCtxt<'_>, krate: CrateNum) -> String {
     format!("{:016x}", tcx.stable_crate_id(krate).as_u64())
@@ -32,6 +33,71 @@ pub(super) fn providers(tcx: TyCtxt<'_>) -> Json {
             })
             .collect(),
     )
+}
+
+fn site_identity(tcx: TyCtxt<'_>, target: &Path, def: DefId) -> Json {
+    let mut files = Vec::new();
+    // Local overrides have no imported artifact. Never substitute a similarly
+    // named file when rustc loaded an external provider outside this build.
+    if !def.is_local() && target.is_absolute() {
+        let root = target.canonicalize().ok();
+        for path in tcx.used_crate_source(def.krate).paths() {
+            let (Some(root), Ok(actual)) = (&root, path.canonicalize()) else {
+                continue;
+            };
+            let Some(file) = path.strip_prefix(target).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            if actual == root.join(file) {
+                files.push(file.to_owned());
+            }
+        }
+        files.sort();
+        files.dedup();
+    }
+    Json::obj(vec![
+        ("definition", Json::Str(id(tcx, def))),
+        ("provider", Json::Str(origins::safety_provider(tcx, def))),
+        ("crate", Json::Str(tcx.crate_name(def.krate).to_string())),
+        (
+            "files",
+            Json::Arr(files.into_iter().map(Json::Str).collect()),
+        ),
+    ])
+}
+
+/// A virtual call identifies the trait method, not an implementation.
+pub(super) fn undeclared_site(
+    tcx: TyCtxt<'_>,
+    target: &Path,
+    owner: LocalDefId,
+    block: BasicBlock,
+    diagnostic: &str,
+    callee: DefId,
+    instance: Option<ty::Instance<'_>>,
+) -> Json {
+    let declared = site_identity(tcx, target, callee);
+    let (dispatch, resolved) = match instance.map(|i| i.def) {
+        Some(ty::InstanceKind::Item(def)) => {
+            let implementation = if def == callee {
+                declared.clone()
+            } else {
+                site_identity(tcx, target, def)
+            };
+            ("direct", implementation)
+        }
+        Some(ty::InstanceKind::Virtual(..)) => ("virtual", Json::Null),
+        Some(ty::InstanceKind::Shim(_)) => ("shim", Json::Null),
+        _ => ("open", Json::Null),
+    };
+    Json::obj(vec![
+        ("caller", Json::Str(id(tcx, owner.to_def_id()))),
+        ("block", cleanup::block(block)),
+        ("name", Json::Str(diagnostic.into())),
+        ("dispatch", Json::Str(dispatch.into())),
+        ("declared", declared),
+        ("resolved", resolved),
+    ])
 }
 
 fn identity<'tcx>(tcx: TyCtxt<'tcx>, def: DefId, args: ty::GenericArgsRef<'tcx>) -> Json {
