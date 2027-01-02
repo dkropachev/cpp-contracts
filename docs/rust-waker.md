@@ -235,3 +235,33 @@ CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driv
   cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
     --test rust_replay -- --ignored compose_the_verified_field_poll
 ```
+
+### Constructing a future in a live state
+
+For a wrapper with one enum field, the compiler resolves the returned
+type's implementation of `Future::poll`. It traces fresh enum aggregates
+through moves into the returned field. It also recognizes a function
+that forwards a helper's entire result unchanged. An input supplied by
+the caller, an ambiguous write or a borrow of the result prevents this
+inference.
+
+The verifier checks the field and both type identities against the
+forwarding proof. It follows the normal successors with the temporary,
+variant and return slot as part of the state. Two arms that reach a shared
+return can carry different variants. Every returning path must start the
+future in a live variant. A helper must have a checked proof for the same
+poll implementation in the same provider. Cycles without evidence and
+chains beyond 32 forwarding calls receive no additional theorem.
+
+Both kernels check `obligations.poll_entry_…` for each accepted constructor.
+The claim concerns the value on normal return. A caller still has to
+preserve that state until the first poll and respect the returned tag on
+subsequent polls. Existing unwind and progress requirements still apply.
+
+Run the constructor and replay tests in the pinned toolchain image.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p contracts-cli \
+    --test rust_replay -- --ignored verify_initial_poll_state
+```

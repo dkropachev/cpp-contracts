@@ -20,6 +20,7 @@ mod finite;
 mod suspension;
 mod poll_state;
 mod poll_forward;
+mod poll_factory;
 mod frame;
 mod guarded_call;
 mod cleanup;
@@ -51,6 +52,7 @@ extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_trait_selection;
 
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::intravisit::{self, Visitor};
@@ -6831,8 +6833,16 @@ fn extract_mir_safety<'tcx>(
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ];
-    let poll = poll_state::capture(tcx, body).map(|p| ("poll_state", p))
-        .or_else(|| poll_forward::capture(tcx, body).map(|p| ("poll_forward", p)));
+    let poll = if let Some((state, machine)) = poll_state::capture(tcx, body) {
+        fields.push(("poll_enum", Json::Str(coverage::id(tcx, state))));
+        Some(("poll_state", machine))
+    } else if let Some(forward) = poll_forward::capture(tcx, body) {
+        Some(("poll_forward", forward))
+    } else if is_acyclic && !is_coroutine_body && !has_unsafe_block {
+        poll_factory::capture(tcx, body, &reachable).map(|p| ("poll_factory", p))
+    } else {
+        None
+    };
     if let Some(poll) = poll {
         // Check the specialized transfer graph against the independent
         // all-successor traversal used by the ordinary safety analysis.

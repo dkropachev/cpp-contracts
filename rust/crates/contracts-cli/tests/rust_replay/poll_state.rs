@@ -300,3 +300,111 @@ impl Future for Adapt {
         assert!(!changed.verdicts.iter().filter(forwarded).any(|v|v.target_id==id));
     }
 }
+
+const FACTORIES: &str = r#"
+pub struct Envelope(pub u8, pub Queue);
+
+impl Future for Envelope {
+    type Output = u32;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.1).poll(cx)
+    }
+}
+
+pub fn make(flag: bool) -> Envelope {
+    if flag { Envelope(1, Queue::Item(7)) } else { Envelope(2, Queue::Empty) }
+}
+pub fn start(flag: bool) -> Envelope { make(flag) }
+pub fn unknown(input: Queue) -> Envelope { Envelope(3, input) }
+
+// Compiling this return type does not require solving a Future obligation.
+// Speculative codegen resolution overflows the recursive trait bound.
+pub trait Recursive {}
+impl<T: Recursive> Recursive for T {}
+pub struct Unrelated<T>(Option<T>);
+impl<T: Recursive> Future for Unrelated<T> {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> { Poll::Ready(()) }
+}
+pub fn unrelated() -> Unrelated<u32> { Unrelated(None) }
+"#;
+
+#[test]
+#[ignore = "requires CPP_CONTRACTS_DRIVER_BIN and both AnTT kernels"]
+fn verify_initial_poll_state_on_every_return() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let program = MACHINE.to_owned() + FACTORIES;
+    let source = prepare(root, &program);
+    verify_report(root, "instrumented", "dev.json", false);
+    verify_report(root, "shipping", "release.json", false);
+    let mut original = verify_report(root, "", "dep.json", true);
+    let entry = |s: &String| s.starts_with("obligations.poll_entry_");
+    let names = |report: &VerificationReceipt| {
+        let mut names = Vec::new();
+        for v in &report.verdicts {
+            if !v.theorem_names.iter().any(entry) {
+                continue;
+            }
+            assert!(v.conjunct_receipts.iter().any(|r| {
+                r.dual_kernel.shown_theorems.iter().any(entry)
+                    && r.dual_kernel.terminal_passed
+                    && !r.allow_axioms_used
+                    && !r.allow_holes_used
+                    && r.dual_kernel.axioms_none_count == 1
+            }));
+            names.push(v.qualified_name.clone());
+        }
+        names.sort();
+        names
+    };
+    assert_eq!(names(&original), ["queue::make", "queue::start"]);
+    replay_report(root).unwrap();
+    let helper = original
+        .verdicts
+        .iter_mut()
+        .find(|v| v.qualified_name == "queue::make")
+        .unwrap();
+    helper.theorem_names.retain(|s| !entry(s));
+    helper
+        .conjunct_receipts
+        .retain(|r| !r.dual_kernel.shown_theorems.iter().any(entry));
+    original.receipt_sha256 = original.compute_sha256().unwrap();
+    original.verify_integrity().unwrap();
+    fs::write(
+        root.join("dep.json"),
+        serde_json::to_vec(&original).unwrap(),
+    )
+    .unwrap();
+    assert!(replay_report(root)
+        .unwrap_err()
+        .contains("rust_dependencies.slot"));
+
+    for (from, to, expected) in [
+        ("Queue::Empty)", "Queue::Done)", vec![]),
+        ("Queue::Item(7)", "Queue::Done", vec![]),
+        ("*slot = Self::Item(17);", "", vec![]),
+        (
+            "{ make(flag) }",
+            "{ let mut f = make(flag); f.1 = Queue::Done; f }",
+            vec!["queue::make"],
+        ),
+        (
+            "{ make(flag) }",
+            "{ unknown(Queue::Done) }",
+            vec!["queue::make"],
+        ),
+    ] {
+        assert!(program.contains(from));
+        fs::write(&source, program.replace(from, to)).unwrap();
+        let changed = verify_report(root, "", "edited.json", true);
+        assert_eq!(names(&changed), expected, "{to}");
+    }
+    fs::write(&source, program).unwrap();
+    let restored = verify_report(root, "", "restored.json", true);
+    assert_eq!(
+        names(&restored),
+        names(&verify_report(root, "", "warm.json", true))
+    );
+    assert_eq!(names(&restored), ["queue::make", "queue::start"]);
+}

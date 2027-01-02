@@ -1,13 +1,25 @@
 //! A wrapper can forward permission to poll its inner field again only
 //! after Pending. Use the actual callee's state theorem and every observed
 //! exit. This does not discharge the wrapper's unwind or progress obligations.
+mod factory;
+
 use super::*;
 use contracts_frontend_rust::RustExtractionReport;
 use contracts_schema::ProofStatus;
 
+struct Protocol<'a> {
+    id: &'a str,
+    provider: &'a str,
+    machine: Machine,
+    project: AnTTProjectInput,
+    path: Forward,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Forward {
+    wrapper: String,
+    state: String,
     field: usize,
     poll_block: usize,
     callee: String,
@@ -130,6 +142,7 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
     verdicts: &mut [TargetVerdict],
     engine: &VerificationEngine<E>,
 ) -> Result<(), VerifyError> {
+    let mut polls = BTreeMap::new();
     let functions = &report.extraction.functions;
     for unit in &report.units {
         let raw = &functions[unit.function_index];
@@ -137,9 +150,11 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
         let Some(facts) = mir.get("poll_forward") else {
             continue;
         };
+        let Some(provider) = mir["provider_hash"].as_str().filter(|p| !p.is_empty()) else {
+            continue;
+        };
         if raw.is_unsafe
             || mir["has_unsafe_syntax"] != false
-            || mir["provider_hash"].as_str().is_none_or(str::is_empty)
             || !mir["mir_sha256"].as_str().is_some_and(is_valid_sha256_hex)
         {
             continue;
@@ -163,6 +178,9 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
         };
         let child = &functions[inner.function_index];
         if inner.id == unit.id
+            || path.wrapper.is_empty()
+            || path.state.is_empty()
+            || child.mir_safety["poll_enum"] != path.state
             || path.provider.is_empty()
             || child.mir_safety["provider_hash"] != path.provider
         {
@@ -214,7 +232,9 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
         .ok_or_else(|| VerifyError::RustMir("invalid forwarded poll observations".into()))?;
         let receipt = engine.executor().execute(&project)?;
         check_project(&receipt, &project)?;
-        outer.theorem_names.extend(project.shown_theorems);
+        outer
+            .theorem_names
+            .extend_from_slice(&project.shown_theorems);
         outer.conjunct_receipts.push(receipt);
         let premise = if path.map_err_block.is_some() {
             " assuming Poll::map_err preserves the poll tag on normal return"
@@ -223,6 +243,18 @@ pub(in crate::rust_mir) fn compose<E: AnTTExecutor>(
         };
         outer.diagnostic.get_or_insert_with(String::new).push_str(&format!(
             ". MIR poll forwarding: field {} via {} remains live on Pending and terminal on Ready{premise}. Initial state, caller discipline, delegated calls and destruction remain open", path.field, inner.id));
+        let poll = Protocol {
+            id: &unit.id,
+            provider,
+            machine,
+            project,
+            path,
+        };
+        if polls.insert(raw.def_hash.as_str(), poll).is_some() {
+            return Err(VerifyError::IntegrityViolation(
+                "ambiguous poll implementation".into(),
+            ));
+        }
     }
-    Ok(())
+    factory::attach(report, verdicts, engine, &polls)
 }

@@ -95,7 +95,7 @@ fn safe_item(tcx: TyCtxt<'_>, instance: Instance<'_>) -> bool {
 // Eliminate an otherwise edge only when every tag occurs explicitly.
 // Read a fresh discriminant immediately before this switch. In particular
 // an arbitrary integer with the same type is not an enum discriminant.
-fn exhausted<'tcx>(
+pub(super) fn exhausted<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     bb: BasicBlock,
