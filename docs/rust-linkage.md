@@ -1,83 +1,131 @@
-# A Rust contract in a loaded Linux executable
+# Checking a linked Cargo binary
 
-`verify_preservation` accepts `exchange` with three byte strings.
-`request` is the only outgoing record, `prefix` precedes an arbitrary
-big-endian u64 on success, and `error` is the entire failure record.
-Cancellation is EOF after dispatch. All three input lengths must differ.
-Choose a single total u64 to u64 leaf and supply a Cargo target directory.
+A proof for an object function can miss a changed linker selection or
+runtime provider. To check a Linux x86-64 Cargo binary, list its workspace
+package and binary target under the library that it consumes.
 
-```sh
-cargo contracts exec x86 --lang rust --profile release --json
-cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
+```toml
+[rust_artifacts.words]
+linked_bins = ["tools/inspect"]
 ```
 
-Run the workspace tests in the proof image with `nightly-2026-08-20`,
-`rustc-dev`, and `llvm-tools-preview` mounted as in Rust CI. The tests include
-a wrong cancellation status that must fail elaboration, and mutations of the
-ABI, a relocation, a linked displacement, the stack, a provider, and the
-runtime binding. Some leave smoke runs green.
+Use `words/words` for a binary named `words` in the same package. Run the
+following commands with the pinned compiler wrapper and proof image.
+The example assumes one library artifact policy and a fresh workspace
+verification report for each of the two configured profiles. Supply the
+same Cargo target directory used to collect the workspace reports.
 
-## What the static result covers
+```sh
+contracts --root "$repo" exec rust --manifest-path "$repo/Cargo.toml" \
+  --package words --profiles rust-dev,rust-release --json >matrix.json
+contracts --root "$repo" scorecard --verify "$dev_report" --verify "$release_report" \
+  --rust-target-dir "$cargo_target" --matrix matrix.json --format json
+```
 
-All [Rust object checks](rust-machine.md) still apply. The verifier retains
-the selected Cargo archive member. It extracts its one text section with
-the pinned llvm-objcopy and makes a private symbol global in the isolated
-link input. The body must equal the exact checked bytes and have zero
-relocations. This operation has no effect on the original library. The
-other input is a freestanding Rust global assembly entry assembled with
-the same toolchain. The only additional definition is the request data.
-The verifier invokes rust-lld directly and retains the two objects,
-original member, entry source and executable in `image/` beside the AnTT
-project, spec, kernel transcripts and report. The link commands and tool
-digests are in `spec.json`. Cold reproduction reruns the public API with
-the same selection and the saved spec as `expected`.
+Each declared binary requires both kernels. Use a trusted workspace and
+the pinned toolchain. Cargo can execute build scripts. The verifier runs
+the system glibc loader in trace mode on the newly linked binary. The
+loader can run resolvers, although it stops before application startup.
 
-The shared ELF reader and System V ABI lowering check the target envelope
-and the rdi argument, rax result and red zone. The Rattle static PIE layout
-and calling convention do not apply here. This mode checks a fixed-address
-ET_EXEC with a read-only header and request, an executable segment containing
-exactly the entry, trap padding and provider, a non-executable stack, and
-no TLS, interpreter, allocator, shared objects or dynamic relocations.
-It checks all global definitions, the unique provider, both input and
-output relocations, signed patch ranges and exact startup instructions.
-The LEA and CALL operands are recomputed from the symbol positions. Every
-byte of the loaded leaf must equal the independently reified function.
+## Build and replay
 
-Both kernels check `preservation.sourceToLoaded` in the same certificate
-as the source, MIR, LLVM and machine obligations. For every u64 it checks
-both PC-relative equations and call alignment. The source context selects
-one of three peer outcomes. The loaded entry branches on the read count.
-Both programs run in the preservation calculus. Their observation sequences
-must agree on request, read count, call and return, optional output and
-exit status. The request is encoded as a natural with an extra leading
-one byte to preserve leading zeros. On success the returned word must
-satisfy the original postcondition. The proof uses the exact source and
-machine programs independently. A missing return, wrong status or changed
-result fails this relation. Fresh extraction and inspection after the
-two kernel runs bind the evidence to the retained files.
+For each profile, the verifier builds the library with [compiler
+extraction](rust-lowering.md). In that same private Cargo directory it
+builds each binary with the requested features and configuration. It
+retains temporary objects for inspection and asks rust-lld for its input
+list, section map, removed sections and relocation records.
 
-The result is `linkage=checked`, `executable=conditional` for this entry.
-Trusted components include the Rust object assumptions, ELF and opcode
-parsers, translation to the calculus, record encoding, Linux x86-64 loader
-with 4096-byte pages and an aligned private stack, and faithful execution
-of read, write and exit. The script supplies one complete response or EOF.
-Writes succeed completely and all calls receive finite service. No signal
-or concurrent observer intervenes. A same-length malformed reply violates
-the peer premise. The kernels do not implement ELF loading or syscalls.
+The linker must consume the exact checked archive. For a binary in the
+same package rustc must also import that archive directly. A dependency
+that Cargo rebuilds with a different feature graph or profile cannot
+borrow the proof of the library measured in isolation. A changed or
+absent archive fails the check.
 
-## A dynamic Rust application
+The report lists each binary in `profiles[].linked_images`. It records
+the compiler and executable digests, ELF entry, actual Rust entry from
+rustc, its object digest and linked code, compiler-reported inlining
+origins in that entry, every binary codegen item, linker map and removal
+digests, and a load manifest. The scorecard reconstructs the configured
+set from source, compares the complete reports and checks the fresh
+kernel certificates. A receipt with fewer binaries fails even if its
+remaining proofs check. Fresh builds use private directories and disable
+rustc incremental compilation.
 
-`rust_frontend.runtime_link.capture` builds a separate Session client
-against Cargo's actual dev artifacts. It retains the rustc command, the
-LLD reproduction archive with ordered inputs and scripts, link map,
-executable, glibc library list, eager binding transcript and observations.
-For each selected event function it matches the member bytes and exact
-symbol placement, checks the unchanged instructions, and checks every
-PC32, PLT32 and GOTPCREL field against the output symbols, local section
-positions, PLT stubs or relative GOT entries. It matches loaded libraries
-to link inputs and requires the libc startup and allocation providers and
-libgcc unwinder. Its result is always `executable=unproved`. Link metadata,
-the dynamic loader trace and successful queries supply an inventory.
-Their agreement cannot establish code reachability, full dependency or
-ABI preservation, unwinding, memory allocation semantics, fairness,
-transport or the behavior of unexamined paths.
+## What each row establishes
+
+The library inventory keeps a row for every codegen unit, definition
+and symbol, including shims and multiple copies. A row can have three
+outcomes.
+
+- `open` leaves an obligation outstanding. Examples include unsupported
+  [machine operations](rust-machine.md), unresolved dispatch, an
+  unselected archive member and an absent symbol without removal evidence.
+- `discarded` identifies the exact archive, member and section that
+  rust-lld reported as removed. The section must have no retained
+  placement or symbol, recorded text reference or direct entry reference.
+  This records linker removal only. An inlined copy can still be live.
+- `conditional` requires an independent object proof. The whole function
+  must occupy its own unpatched section at the address and extent
+  reported by both the symbol table and the input-section map. Its text
+  must equal the bytes in a unique file-backed, read-only executable
+  segment. Both kernels check the mapping equation, bounds and exact
+  bytes in `linked_*`. For [pointwise source proofs](rust-lowering.md),
+  the verifier also decodes the image bytes and checks the result
+  against the original source in `source_image_*`.
+
+An incoming call requires a matching compiler dependency, caller object
+relocation, linked relocation, opcode and signed displacement. A direct
+call uses the target address. A GOT call requires an aligned slot in the
+RELRO region with a relative relocation to the exact function. The
+kernels check the address equations. When `from_entry` is present,
+the verifier decodes a straight-line path from the Rust entry to the
+call and the kernels check its instruction lengths against the call
+position. This assumes that earlier instructions complete and calls
+return normally. Otherwise the claim starts at the call instruction.
+Branching paths, unsupported calls and general reachability remain open.
+
+## Loader assumptions
+
+The pinned glibc interpreter maps the image with an empty inherited
+environment and eager binding enabled. For each file-backed provider
+the verifier records the canonical path and content digest. Direct
+providers and the interpreter must occur in the link inputs. The loaded
+SONAME, machine and exported symbols must agree with the versioned
+bindings that glibc reports for the binary. Unresolved strong GOT and
+PLT imports fail the check. Other unresolved global and weak symbols
+remain visible, including symbols with no active dynamic relocation
+after relaxation. The verifier reads the selected files again after
+both kernels finish.
+
+This result assumes faithful compiler, linker, ELF and instruction
+observations, ordinary System V entry conditions and immutable mappings.
+Deployment must use the same provider files, versions and relocation
+behavior without interposition or later rebinding. The verifier reads
+file-backed bytes. It does not attest a running deployment's memory or
+prove the loader, providers, startup, allocation, unwinding, scheduling,
+termination or kernel behavior. Independent review of these premises
+remains a separate requirement. The whole executable stays `unproved`
+and the executable denominator is unchanged.
+
+## Controls
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cli \
+  --lib changes_to_optimized_mir_link -- --ignored --nocapture
+```
+
+The test builds a real Cargo binary twice with both profiles. It covers
+an inlined helper, a discarded function, a linked operation and dynamic
+bindings. Independent controls change a call displacement together with
+the recorded patch, substitute another ELF file at a private provider
+path, omit the required entry and rebuild a changed binary. Replaying the scorecard rejects an
+altered manifest even after both kernels check a new certificate for it.
+
+## Other library APIs
+
+`contracts_exec::rust_m2::verify_static_link_image` checks a separate
+fixed-address entry with one request, a success or error reply and
+cancellation by EOF. It inspects supplied startup and provider bytes.
+The dynamic inventory and enum predicate APIs have their own inputs
+and [matrix checks](rust-executable-matrix.md). These APIs do not
+supply the fresh binary evidence required by `exec rust`.

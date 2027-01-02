@@ -154,6 +154,9 @@ pub struct RustPredicateTable {
 pub struct RustArtifactConfig {
     #[serde(default)]
     pub min_object_proofs: BTreeMap<String, usize>,
+    /// Workspace package/bin pairs to link against each fresh library.
+    #[serde(default)]
+    pub linked_bins: Vec<String>,
 }
 
 fn valid_cargo_name(s: &str) -> bool {
@@ -733,13 +736,19 @@ impl ContractsConfig {
         for (package, artifact) in &self.rust_artifacts {
             if self.project.language != ProjectLanguage::Rust
                 || !valid_cargo_name(package)
+                || artifact.linked_bins.iter().any(|b| {
+                    !b.split_once('/')
+                        .is_some_and(|(pkg, bin)| valid_cargo_name(pkg) && valid_cargo_name(bin))
+                })
+                || artifact.linked_bins.iter().collect::<BTreeSet<_>>().len()
+                    != artifact.linked_bins.len()
                 || artifact
                     .min_object_proofs
                     .keys()
                     .any(|p| !self.profiles.contains_key(p))
             {
                 return Err(SchemaError::ConfigValidation(format!(
-                    "rust_artifacts.{package}: expected a Rust package and declared profiles"
+                    "rust_artifacts.{package}: expected a Rust package, declared profiles and distinct package/bin pairs"
                 )));
             }
         }

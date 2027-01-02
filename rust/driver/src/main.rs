@@ -7783,6 +7783,8 @@ impl ExtractCallbacks {
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
             let mut selected = Vec::new();
+            let entry = env::var_os("CPP_CONTRACTS_RUST_LINK").and_then(|_| tcx.entry_fn(()));
+            let mut entry_index = None;
             for local_def_id in tcx.hir_body_owners() {
                 if let Some(mut fn_json) = extract_function(
                     tcx,
@@ -7792,6 +7794,9 @@ impl ExtractCallbacks {
                     &extern_contracts,
                     &nested,
                 ) {
+                    if entry.is_some_and(|(id, _)| id == local_def_id.to_def_id()) {
+                        entry_index = Some((local_def_id, functions.len()));
+                    }
                     if let Json::Obj(fields) = &mut fn_json {
                         if matches!(fields.get("preservation"), Some(Json::Obj(_))) {
                             selected.push((local_def_id, functions.len()));
@@ -7807,6 +7812,26 @@ impl ExtractCallbacks {
                 inventory = Some(mir_inventory::collect(tcx));
             } else if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
                 lowering::capture(tcx, selected, &mut functions);
+            }
+            // The binary entry comes from rustc, even if no scalar rule
+            // applies to its signature. Read optimized scopes only after
+            // every post-drop MIR body has been captured.
+            if let Some((id, index)) = entry_index {
+                if let Json::Obj(fields) = &mut functions[index] {
+                    let slot = fields.entry("preservation".into()).or_insert(Json::Null);
+                    if !matches!(slot, Json::Obj(_)) {
+                        *slot = Json::Obj(Default::default());
+                    }
+                    if let Json::Obj(pair) = slot {
+                        let origins = tcx.optimized_mir(id).source_scopes.iter()
+                            .filter_map(|scope| {
+                                let (callee, _) = scope.inlined?;
+                                Some(Json::Str(coverage::id(tcx, callee.def_id())))
+                            })
+                            .collect();
+                        pair.insert("linked_entry".into(), Json::Arr(origins));
+                    }
+                }
             }
             ("functions", Json::Arr(functions))
         };

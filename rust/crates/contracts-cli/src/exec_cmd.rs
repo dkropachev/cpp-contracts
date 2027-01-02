@@ -6,6 +6,7 @@
 //!   - `contracts exec verify`
 //!   - `contracts exec matrix`
 
+mod images;
 mod lowering;
 mod mir;
 mod object;
@@ -1677,6 +1678,7 @@ struct RustM2ProfileEvidence {
     events_captured: bool,
     candidate_ceiling: usize,
     executable_unproved_341: usize,
+    linked_images: images::Images,
 }
 
 impl RustM2ProfileEvidence {
@@ -1787,6 +1789,11 @@ pub(crate) fn check_rust_matrix(
                     p.profile
                 ));
             }
+            if p.linked_images.len() != policy.linked_bins.len()
+                || !policy.linked_bins.iter().all(|name| p.linked_images.contains_key(name))
+            {
+                return Err(format!("wrong linked entry set for {package} in {}", p.profile));
+            }
             if let Some(min) = policy.min_object_proofs.get(&p.profile) {
                 let proved = p
                     .source_to_optimized
@@ -1833,6 +1840,15 @@ fn replay_rust_artifact(
         return Err("Rust artifact ABI or profile set changed".into());
     }
     for (submitted, live) in receipt.profiles.into_iter().zip(fresh.profiles) {
+        for (name, image) in &submitted.linked_images {
+            let rebuilt = live.linked_images.get(name).ok_or("missing linked binary")?;
+            if image.load != rebuilt.load {
+                return Err(format!("changed runtime provider for {name} in {}", live.profile));
+            }
+            if image.executable_sha256 != rebuilt.executable_sha256 {
+                return Err(format!("changed linked image for {name} in {}", live.profile));
+            }
+        }
         if contracts_schema::canonical_json_sha256(&submitted).map_err(|e| e.to_string())?
             != contracts_schema::canonical_json_sha256(&live).map_err(|e| e.to_string())?
         {
@@ -1888,6 +1904,7 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
                 && (!p.mir_to_llvm.is_empty()
                     || !p.llvm_instances.is_empty()
                     || !p.llvm_to_machine.is_empty()
+                    || !p.linked_images.is_empty()
                     || p.codegen_instances_sha256.is_some())
             || p.source_to_optimized.len() > p.total_mir_functions
             || (!p.source_to_optimized.is_empty() && receipt.antt_receipt.is_none())
@@ -2033,6 +2050,7 @@ fn rust_accounting_project(
         expr = expr
     );
     let mut theorems = vec![RUST_ACCOUNTING_THEOREM.to_owned()];
+    theorems.extend(images::append(&mut source, profiles)?);
     theorems.extend(lowering::append(&mut source, profiles)?);
     source.push_str(contracts_exec::rust_m2::paths::OBSERVATIONS);
     theorems.extend(paths::append(&mut source, profiles)?);
@@ -2525,12 +2543,12 @@ fn run_rust_m2_pipeline(
         total_candidate_ceiling += candidate_ceiling;
         total_unproved_341 += executable_unproved_341;
 
-        prof_evidence.push(RustM2ProfileEvidence {
+        let mut evidence = RustM2ProfileEvidence {
             profile: prof_label.clone(),
             cargo_profile: cargo_profile.to_string(),
-            cfgs: dcfg.extra_cfgs,
-            rustflags: dcfg.rustflags,
-            features: dcfg.features,
+            cfgs: dcfg.extra_cfgs.clone(),
+            rustflags: dcfg.rustflags.clone(),
+            features: dcfg.features.clone(),
             target_triple: raw.target_triple.clone(),
             compiler_sha256,
             extraction_sha256,
@@ -2560,7 +2578,21 @@ fn run_rust_m2_pipeline(
             events_captured,
             candidate_ceiling,
             executable_unproved_341,
-        });
+            linked_images: Default::default(),
+        };
+        if let Some(policy) = config.and_then(|c| c.rust_artifacts.get(package)) {
+            for bin in &policy.linked_bins {
+                if antt_toolchain.is_none() {
+                    return Err("linked Rust images require both kernels".into());
+                }
+                let image = images::build(&evidence, &dcfg, &plan, &archive, bin)
+                    .map_err(|e| format!("Rust image {bin} in {prof_label}: {e}"))?;
+                if evidence.linked_images.insert(bin.clone(), image).is_some() {
+                    return Err(format!("duplicate linked Rust image {bin}"));
+                }
+            }
+        }
+        prof_evidence.push(evidence);
     }
 
     // A permutation of the profile arguments must yield the same AnTT input.
@@ -2570,6 +2602,9 @@ fn run_rust_m2_pipeline(
         None => None,
     };
 
+    for profile in &prof_evidence {
+        images::recheck(profile, work_dir.path())?;
+    }
     let mut receipt = RustM2ExecutableReceipt {
         schema_version: 1,
         kind: "rust-m2-artifact-accounting-receipt".to_string(),
@@ -2718,6 +2753,7 @@ bad: .byte 6
             events_captured: true,
             candidate_ceiling: 80,
             executable_unproved_341: 100,
+            linked_images: Default::default(),
         };
         let mut r = RustM2ExecutableReceipt {
             schema_version: 1,
