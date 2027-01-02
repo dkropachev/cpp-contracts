@@ -89,6 +89,11 @@ pub struct RustBuild {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub registrations:
         std::collections::BTreeMap<String, crate::rust_mir::progress::registration::Registration>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub resolutions: std::collections::BTreeMap<
+        String,
+        crate::rust_mir::progress::registration::resolution::Resolution,
+    >,
     /// Expected structured theorems reconstructed from the same compiler pass.
     pub structured: Vec<Option<crate::rust_mir::functional::StructuredObligation>>,
 }
@@ -285,10 +290,11 @@ impl VerificationReceipt {
             if build
                 .registrations
                 .keys()
+                .chain(build.resolutions.keys())
                 .any(|id| !build.target_ids.contains(id))
             {
                 return Err(VerifyError::IntegrityViolation(
-                    "registration outside the compiler inventory".into(),
+                    "waker evidence outside the compiler inventory".into(),
                 ));
             }
             if let Some(memory) = &build.memory {

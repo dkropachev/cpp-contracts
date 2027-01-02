@@ -1,3 +1,5 @@
+#[path = "rust_registration/resolution.rs"]
+mod resolution;
 use contracts_antt::{AnTTRunner, AnTTToolchain};
 use contracts_frontend_rust::{
     build_driver_plan, execute_driver_plan, generate_random_nonce, DriverConfig, DriverMode,
@@ -62,14 +64,13 @@ cpp-contracts-macros = {{ path = {macros:?} }}
     )
     .unwrap();
     let file = root.join("src/lib.rs");
-    fs::write(&file, SOURCE).unwrap();
+    fs::write(&file, resolution::source()).unwrap();
     assert!(Command::new("cargo")
         .current_dir(root)
         .args(["generate-lockfile", "--offline"])
         .status()
         .unwrap()
         .success());
-    check_reports(root, &bin);
     let engine = VerificationEngine::new(AnTTRunner::new(AnTTToolchain::discover().unwrap()));
     let cache = RustMirProofCache::open(
         root.join("cache"),
@@ -78,6 +79,9 @@ cpp-contracts-macros = {{ path = {macros:?} }}
     )
     .unwrap();
 
+    resolution::check(root, &pinned, &engine, &cache);
+    fs::write(&file, resolution::source()).unwrap();
+    check_reports(root, &bin);
     let mut initial = None;
     for (i, (from, to)) in [
         ("", ""),
@@ -313,12 +317,31 @@ target_kinds=["lib"]
         let build = &report.rust_builds[0];
         assert_eq!(build.registrations.len(), 1);
         let target = build.registrations.keys().next().unwrap();
+        assert_eq!(build.resolutions.len(), 2);
+        let slot = serde_json::to_value(&build.registrations[target]).unwrap()["slots"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(slot["field"], 1);
+        assert_eq!(slot["tag"], 2);
+        for resolution in build.resolutions.values() {
+            let trace = serde_json::to_value(resolution).unwrap();
+            assert!(trace["cases"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|c| c["slot"] == slot));
+        }
+        let producer = build.resolutions.keys().next().unwrap();
         if features {
             let cells = feature_coverage(&report).unwrap();
             assert!(!cells.is_empty());
             for cell in cells {
-                assert_eq!(cell.target_count, 2);
-                assert_eq!(cell.counts.functional.outstanding, 2);
+                assert_eq!(cell.target_count, build.target_ids.len());
+                assert_eq!(cell.counts.functional.outstanding, cell.target_count);
                 assert!(cell.counts.progress.outstanding >= 1);
             }
         } else {
@@ -329,6 +352,17 @@ target_kinds=["lib"]
                 String::from_utf8_lossy(&out.stderr)
             );
             let card = score(&report).unwrap();
+            for id in build.resolutions.keys() {
+                let row = &card.rust_profiles["rust-dev"].targets[id].dimensions;
+                assert!(row.progress.proofs.is_empty());
+                assert!(row.functional.proofs.is_empty());
+                assert!(!row
+                    .safety
+                    .proofs
+                    .values()
+                    .flatten()
+                    .any(|n| n.contains("waker_resolution")));
+            }
             let row = &card.rust_profiles["rust-dev"].targets[target].dimensions;
             assert_eq!(row.progress.status, ProofStatus::Unproved);
             assert!(row.progress.proofs.is_empty());
@@ -339,9 +373,34 @@ target_kinds=["lib"]
                 "obligations.sync_cfg_safety_ok" | "obligations.exits_panic_free_ok"
             )));
         }
-        for damage in ["unbound", "omitted", "changed"] {
+        for damage in [
+            "unbound",
+            "omitted",
+            "changed",
+            "lost",
+            "removed",
+            "substituted",
+        ] {
             let mut bad = report.clone();
             match damage {
+                "lost" => bad.rust_builds[0].resolutions.clear(),
+                "substituted" => {
+                    let other = build.resolutions.values().next_back().unwrap();
+                    bad.rust_builds[0]
+                        .resolutions
+                        .insert(producer.clone(), other.clone());
+                }
+                "removed" => {
+                    let v = bad
+                        .verdicts
+                        .iter_mut()
+                        .find(|v| &v.target_id == producer)
+                        .unwrap();
+                    let proof = v.conjunct_receipts.pop().unwrap();
+                    assert!(build.resolutions[producer].matches(producer, &proof));
+                    v.theorem_names
+                        .retain(|n| !proof.dual_kernel.shown_theorems.contains(n));
+                }
                 "unbound" => bad.rust_builds[0].registrations.clear(),
                 "omitted" => {
                     let v = bad
@@ -368,14 +427,16 @@ target_kinds=["lib"]
                 assert!(feature_coverage(&bad).is_err(), "{damage}");
             } else {
                 assert!(score(&bad).is_err(), "{damage}");
-                if damage == "changed" {
+                if matches!(damage, "changed" | "substituted") {
+                    let (reason, id) = if damage == "changed" {
+                        ("changed pending registration", target)
+                    } else {
+                        ("changed waker resolution", producer)
+                    };
                     let out = replay(&bad);
                     let err = String::from_utf8_lossy(&out.stderr);
                     assert_eq!(out.status.code(), Some(2), "{err}");
-                    assert!(
-                        err.contains("changed pending registration") && err.contains(target),
-                        "{err}"
-                    );
+                    assert!(err.contains(reason) && err.contains(id), "{err}");
                 }
             }
         }

@@ -1,6 +1,8 @@
-//! Typed transfers for replaying waker registration on normal Poll returns.
+//! Typed transfers for replaying waker registration and resolution.
 //! The guard-producing call identifies the returned guard, not the mutex
 //! locked inside its implementation. Unknown effects stay in the trace.
+pub(super) mod resolution;
+
 use super::*;
 use mir::visit::{PlaceContext, Visitor};
 use mir::ProjectionElem::{Deref, Downcast, Field};
@@ -55,10 +57,16 @@ impl<'tcx> Visitor<'tcx> for UsesReturn {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Protocol {
+    Registration(Local),
+    Resolution,
+}
+
 struct Trace<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
-    context: Local,
+    protocol: Protocol,
     cx: DefId,
     waker: DefId,
     option: DefId,
@@ -66,7 +74,32 @@ struct Trace<'a, 'tcx> {
     mutex: DefId,
 }
 
-impl<'tcx> Trace<'_, 'tcx> {
+impl<'a, 'tcx> Trace<'a, 'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, body: &'a Body<'tcx>, protocol: Protocol) -> Option<Self> {
+        let cx = tcx.lang_items().context()?;
+        let item = |name| tcx.get_diagnostic_item(Symbol::intern(name));
+        let waker = item("Waker")?;
+        let mutex = item("Mutex")?;
+        let guard = item("MutexGuard")?;
+        if waker.krate != cx.krate
+            || guard.krate != mutex.krate
+            || !edges::sysroot(tcx, guard)
+            || !edges::sysroot(tcx, cx)
+        {
+            return None;
+        }
+        Some(Self {
+            tcx,
+            body,
+            protocol,
+            cx,
+            waker,
+            option: tcx.lang_items().option_type()?,
+            guard,
+            mutex,
+        })
+    }
+
     fn optional_waker(&self, ty: Ty<'tcx>) -> bool {
         inner(ty, self.option).is_some_and(|t| is(t, self.waker))
     }
@@ -96,14 +129,16 @@ impl<'tcx> Trace<'_, 'tcx> {
             return None;
         }
         match args {
-            [_] if method == resolved
+            [_] if matches!(self.protocol, Protocol::Registration(_))
+                && method == resolved
                 && inherent(tcx, method, self.cx, "waker")
                 && is(reference(recv, false)?, self.cx)
                 && is(reference(output, false)?, self.waker) =>
             {
                 Some("context")
             }
-            [_] if Some(method) == lang.clone_fn()
+            [_] if matches!(self.protocol, Protocol::Registration(_))
+                && Some(method) == lang.clone_fn()
                 && implements(self.waker)
                 && is(reference(recv, false)?, self.waker)
                 && is(output, self.waker) =>
@@ -123,7 +158,8 @@ impl<'tcx> Trace<'_, 'tcx> {
                 Some("deref")
             }
             [_, value]
-                if method == resolved
+                if matches!(self.protocol, Protocol::Registration(_))
+                    && method == resolved
                     && inherent(tcx, method, self.option, "replace")
                     && self.optional_waker(reference(recv, true)?)
                     && matches!(value, Operand::Move(_))
@@ -141,6 +177,9 @@ impl<'tcx> Trace<'_, 'tcx> {
                     && tcx.is_diagnostic_item(sym::mem_drop, method) =>
             {
                 Some("drop")
+            }
+            [arg] if matches!(self.protocol, Protocol::Resolution) => {
+                self.resolver_role(method, resolved, arg, output)
             }
             _ => None,
         }
@@ -213,8 +252,8 @@ impl<'tcx> Trace<'_, 'tcx> {
             }
             Rvalue::Use(Operand::Move(p), _) => Some(transfer("move", p.as_local()?)),
             Rvalue::Use(Operand::Copy(p), _)
-                if p.local.index() <= self.body.arg_count
-                    && p.local != self.context
+                if (1..=self.body.arg_count).contains(&p.local.index())
+                    && !matches!(self.protocol, Protocol::Registration(cx) if p.local == cx)
                     && is(reference(ty(dst), false)?, self.mutex)
                     && p.projection.iter().all(|e| matches!(e, Deref | Field(..))) =>
             {
@@ -304,12 +343,14 @@ impl<'tcx> Trace<'_, 'tcx> {
     fn block(&self, bb: BasicBlock) -> Option<Json> {
         let data = &self.body.basic_blocks[bb];
         let term = data.terminator();
-        let mut ret = UsesReturn::default();
-        ret.visit_terminator(term, self.body.terminator_loc(bb));
-        if (ret.0 && !matches!(term.kind, TerminatorKind::Return))
-            || matches!(term.kind, TerminatorKind::TailCall { .. })
-        {
-            return None;
+        if matches!(self.protocol, Protocol::Registration(_)) {
+            let mut ret = UsesReturn::default();
+            ret.visit_terminator(term, self.body.terminator_loc(bb));
+            if (ret.0 && !matches!(term.kind, TerminatorKind::Return))
+                || matches!(term.kind, TerminatorKind::TailCall { .. })
+            {
+                return None;
+            }
         }
         let test = match &term.kind {
             TerminatorKind::SwitchInt { discr, .. } => discr.place().and_then(|p| p.as_local()),
@@ -318,21 +359,34 @@ impl<'tcx> Trace<'_, 'tcx> {
         let mut ops = Vec::new();
         for (statement_index, stmt) in data.statements.iter().enumerate() {
             if !matches!(stmt.kind, StatementKind::Nop) {
-                ops.push(self.statement(
-                    stmt,
-                    mir::Location {
-                        block: bb,
-                        statement_index,
-                    },
-                )?);
+                ops.push(match self.protocol {
+                    Protocol::Registration(_) => self.statement(
+                        stmt,
+                        mir::Location {
+                            block: bb,
+                            statement_index,
+                        },
+                    )?,
+                    Protocol::Resolution => self
+                        .resolver_statement(&stmt.kind)
+                        .unwrap_or_else(|| op("other", [])),
+                });
             }
         }
-        Some(Json::obj(vec![
+        let mut fields = vec![
             ("block", cleanup::block(bb)),
             ("ops", Json::Arr(ops)),
             ("call", self.call(&term.kind).unwrap_or(Json::Null)),
             ("test", test.map_or(Json::Null, local)),
-        ]))
+            ("slot", self.guard_slot(&term.kind).unwrap_or(Json::Null)),
+        ];
+        if matches!(self.protocol, Protocol::Resolution) {
+            fields.push((
+                "dispose",
+                self.dispose(&term.kind).map_or(Json::Null, local),
+            ));
+        }
+        Some(Json::obj(fields))
     }
 }
 
@@ -350,28 +404,10 @@ pub(super) fn capture<'tcx>(
         .args_iter()
         .filter(|&l| reference(body.local_decls[l].ty, true).is_some_and(|ty| is(ty, cx)));
     let context = inputs.next()?;
-    let item = |name| tcx.get_diagnostic_item(Symbol::intern(name));
-    let waker = item("Waker")?;
-    let mutex = item("Mutex")?;
-    let guard = item("MutexGuard")?;
-    if inputs.next().is_some()
-        || waker.krate != cx.krate
-        || guard.krate != mutex.krate
-        || !edges::sysroot(tcx, guard)
-        || !edges::sysroot(tcx, cx)
-    {
+    if inputs.next().is_some() {
         return None;
     }
-    let trace = Trace {
-        tcx,
-        body,
-        context,
-        cx,
-        waker,
-        option: lang.option_type()?,
-        guard,
-        mutex,
-    };
+    let trace = Trace::new(tcx, body, Protocol::Registration(context))?;
     let blocks = body
         .basic_blocks
         .indices()

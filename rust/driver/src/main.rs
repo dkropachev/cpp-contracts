@@ -6854,10 +6854,14 @@ fn extract_mir_safety<'tcx>(
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ];
-    if !is_coroutine_body && !has_unsafe_block && !sig_is_unsafe && is_acyclic && has_normal_return
-    {
-        if let Some(registration) = waker::capture(tcx, body, &reachable) {
-            fields.push(("waker_registration", registration));
+    if !is_coroutine_body && !has_unsafe_block && !sig_is_unsafe {
+        if is_acyclic && has_normal_return {
+            if let Some(registration) = waker::capture(tcx, body, &reachable) {
+                fields.push(("waker_registration", registration));
+            }
+        }
+        if let Some(resolution) = waker::resolution::capture(tcx, body, &reachable) {
+            fields.push(("waker_resolution", resolution));
         }
     }
     if is_coroutine_body && !has_unsafe_block {
