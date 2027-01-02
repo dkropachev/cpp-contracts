@@ -43,7 +43,9 @@ pub struct Build {
     pub instances_sha256: Option<String>,
     /// Includes private pre-inline call targets and external boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub specializations: Option<SpecializationSummary>,
+    pub specializations: Option<InventorySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<InventorySummary>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub target_count: usize,
@@ -52,7 +54,7 @@ pub struct Build {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SpecializationSummary {
+pub struct InventorySummary {
     pub obligations: usize,
     pub unresolved: usize,
     pub sha256: String,
@@ -876,7 +878,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 || build.delegations.len() != build.target_ids.len()
                 || build.target_triple.trim().is_empty()
                 || build.cargo_check != build.instance_ids.is_none()
-                || (build.cargo_check && build.specializations.is_some())
+                || (build.cargo_check && (build.specializations.is_some() || build.memory.is_some()))
                 || build.profile != *name
                 || build.cargo_profile.trim().is_empty()
                 || build.package.trim().is_empty()
@@ -902,8 +904,16 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 cargo_profile: build.cargo_profile.clone(),
                 target_triple: build.target_triple.clone(),
                 instance_count: build.instance_ids.as_ref().map(Vec::len),
+                memory: match &build.memory {
+                    Some(report) => Some(InventorySummary {
+                        obligations: report.obligations.len() + report.unbound_instances.len() + report.external_definitions.len(),
+                        unresolved: report.unresolved(),
+                        sha256: canonical_json_sha256(report)?,
+                    }),
+                    None => None,
+                },
                 specializations: match &build.specializations {
-                    Some(report) => Some(SpecializationSummary {
+                    Some(report) => Some(InventorySummary {
                         obligations: report.obligations.len() + report.compiler.external.len(),
                         unresolved: report.unresolved(),
                         sha256: canonical_json_sha256(report)?,
@@ -1099,6 +1109,16 @@ pub(super) fn compare(
             .map(|b| (&b.package, &b.target))
             .collect::<BTreeSet<_>>();
         for build in prior.builds.values() {
+            if let Some(before) = &build.memory {
+                let after = now.builds.values()
+                    .find(|b| b.package == build.package && b.target == build.target)
+                    .and_then(|b| b.memory.as_ref());
+                if after.is_none_or(|current| current.unresolved > before.unresolved) {
+                    regressions.push(format!(
+                        "{name} {} {} lost memory coverage", build.package, build.target.join(" ")
+                    ));
+                }
+            }
             if let Some(before) = &build.specializations {
                 let after = now
                     .builds

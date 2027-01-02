@@ -74,6 +74,9 @@ fn compare_build(a: &RustBuild, b: &RustBuild, differences: &mut Vec<Value>) {
             "submitted": a.compiler_sha256, "live": b.compiler_sha256
         }));
     }
+    if a.memory != b.memory {
+        differences.push(json!({"build": build, "reason": "missing or changed Rust memory evidence"}));
+    }
     let specialization = match (&a.specializations, &b.specializations) {
         (Some(old), Some(live)) => old.difference(live),
         (None, None) => None,

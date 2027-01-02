@@ -15,6 +15,7 @@ pub mod closure;
 pub mod concurrency;
 pub mod delegations;
 pub mod functional;
+pub mod memory;
 pub mod ownership;
 pub mod progress;
 pub mod scalar;

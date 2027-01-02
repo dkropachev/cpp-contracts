@@ -1,0 +1,86 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌, refl
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌
+
+-- A scalar reference starts initialized, aligned and exclusive. An access
+-- through a derived pointer has the very same allocation and offset zero.
+-- The available size and alignment come from the target ABI.
+pub data Access : Type 0 where
+  writeAt : ℕ → ℕ → ℕ → Access
+  derive : ℕ → ℕ → Access → Access
+  invoke : ℕ → Access → Access
+  readBack : Access → ℕ → Access
+
+-- width, alignment and current exclusive holder. Only this holder may
+-- transfer or access. Derivation suspends the parent until the subtree
+-- ends. A returned child pointer cannot occur in this language.
+pub data Exclusive : ℕ → ℕ → ℕ → Access → Type 0 where
+  put : (w a p : ℕ) → 0 < w → 0 < a → Exclusive w a p (writeAt p w a)
+  lend : (p q : ℕ) → {w a : ℕ} → {t : Access} → Exclusive w a q t → Exclusive w a p (derive p q t)
+  call : (p : ℕ) → {w a : ℕ} → {t : Access} → Exclusive w a 1 t → Exclusive w a p (invoke p t)
+  observe : (p : ℕ) → {w a : ℕ} → {t : Access} → Exclusive w a p t → Exclusive w a p (readBack t p)
+
+-- No deallocation or offset arithmetic during the closed access sequence.
+pub within : (n base capacity : ℕ) → base + n ≤ capacity →
+  (i : ℕ) → i < n → base + i < capacity
+within n base capacity fits i bound = omega
+
+-- Moving an owner consumes the old position. No exit without a drop
+-- and no continuation after a drop are admitted. The drop body is itself
+-- a checked, non-throwing exclusive access with no further drop glue.
+pub data Cleanup : Type 0 where
+  transfer : ℕ → ℕ → Cleanup → Cleanup
+  split : ℕ → ℕ → ℕ → ℕ → Access → Cleanup
+  retire : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Cleanup
+
+pub data Once : ℕ → ℕ → ℕ → Cleanup → Type 0 where
+  moved : (p q : ℕ) → {w a : ℕ} → {t : Cleanup} → Once w a q t → Once w a p (transfer p q t)
+  both : (p normal exceptional : ℕ) → {w a : ℕ} → {t : Access} → Exclusive w a 1 t →
+    Once w a p (split normal p exceptional p t)
+
+-- Conditional on successful allocation. Handle moves preserve the
+-- allocation identity and pin state until both terminal drop sites.
+pub data Stable : ℕ → ℕ → Bool → Cleanup → Type 0 where
+  carry : (p q : ℕ) → {addr : ℕ} → {pinned : Bool} → {t : Cleanup} →
+    Stable addr q pinned t → Stable addr p pinned (transfer p q t)
+  dispose : (p normal exceptional addr : ℕ) → (pinned : Bool) →
+    Stable addr p pinned (retire normal p addr exceptional p addr pinned)
+
+pub data Order : Type 0 where
+  relaxed : Order
+  release : Order
+  acquire : Order
+  seq : Order
+
+abbrev pub publishes : Order → Bool
+publishes relaxed = false
+publishes release = true
+publishes acquire = false
+publishes seq = true
+
+abbrev pub observes : Order → Bool
+observes relaxed = false
+observes release = false
+observes acquire = true
+observes seq = true
+
+abbrev pub isWeak : Order → Bool
+isWeak relaxed = true
+isWeak release = false
+isWeak acquire = false
+isWeak seq = false
+
+-- Legal payload orders plus a release/acquire edge on the flag.
+abbrev pub linked : Order → Order → Order → Order → Bool
+linked payloadWrite readyWrite readyRead payloadRead =
+  (publishes payloadWrite || isWeak payloadWrite) && publishes readyWrite &&
+    observes readyRead && (observes payloadRead || isWeak payloadRead)
+
+-- With the same object, a matching reads-from edge gives synchronizes-with.
+-- Sequenced-before on either side yields the payload happens-before edge.
+-- This edge is a prerequisite for a value claim under single publication.
+pub data Edge : Bool → Bool → ℕ → ℕ → Type 0 where
+  writes : (ok seen : Bool) → Edge ok seen 0 1
+  reads : (ok seen : Bool) → Edge ok seen 2 3
+  sync : (seen : Bool) → seen ≡ true → Edge true seen 1 2
+  chain : (a b c : ℕ) → {ok seen : Bool} → Edge ok seen a b → Edge ok seen b c → Edge ok seen a c

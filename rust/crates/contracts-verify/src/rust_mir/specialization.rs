@@ -104,7 +104,9 @@ impl Report {
     }
 }
 
-fn valid_binding(
+// Shared with memory verification. A source-level binding does not
+// establish a functional contract or confer specialization proof credit.
+pub(super) fn compiled_body(
     symbol: &str,
     raw: &RawRustFunction,
     declaration: &Value,
@@ -128,12 +130,6 @@ fn valid_binding(
         })
     {
         return Err("missing HIR owner, source or expansion");
-    }
-    if raw.contract_docs.is_empty()
-        || declaration["contract"]
-            != serde_json::to_value(&raw.contract_docs).map_err(|_| "contract")?
-    {
-        return Err("missing or conflicting definition and trait contract");
     }
     let map = binding["map"].as_array().ok_or("missing substitution")?;
     let kinds = formal["kinds"]
@@ -164,6 +160,22 @@ fn valid_binding(
         || sig["declaration"] != sig["mir"]
     {
         return Err("unbound substitution or mismatched specialized signature");
+    }
+    Ok(())
+}
+
+fn valid_binding(
+    symbol: &str,
+    raw: &RawRustFunction,
+    declaration: &Value,
+    row: &Value,
+) -> Result<(), &'static str> {
+    compiled_body(symbol, raw, declaration, row)?;
+    if raw.contract_docs.is_empty()
+        || declaration["contract"]
+            != serde_json::to_value(&raw.contract_docs).map_err(|_| "contract")?
+    {
+        return Err("missing or conflicting definition and trait contract");
     }
     if !row["references"].as_array().is_some_and(Vec::is_empty) {
         return Err("missing MIR or unresolved function reference");

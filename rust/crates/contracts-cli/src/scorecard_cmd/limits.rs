@@ -296,6 +296,12 @@ pub(super) fn release_failures(card: &VerificationScorecard) -> Vec<String> {
     let mut failures = Vec::new();
     for (scope, profile) in &card.rust_profiles {
         for build in profile.builds.values() {
+            if build.memory.as_ref().is_none_or(|s| s.obligations == 0 || s.unresolved > 0) {
+                failures.push(format!(
+                    "{scope} {} {:?} has incomplete memory evidence",
+                    build.package, build.target
+                ));
+            }
             if build.specializations.as_ref().is_none_or(|s| s.obligations == 0 || s.unresolved > 0) {
                 failures.push(format!(
                     "{scope} {} {:?} has incomplete specialization evidence",

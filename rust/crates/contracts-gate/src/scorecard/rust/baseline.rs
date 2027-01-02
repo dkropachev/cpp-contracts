@@ -65,6 +65,12 @@ pub fn validate_baseline(card: &mut VerificationScorecard) -> Result<(), GateErr
             if !is_valid_sha256_hex(digest)
                 || build.target_count == 0
                 || build.instance_count.is_some() != build.instances_sha256.is_some()
+                || build.memory.as_ref().is_some_and(|s| {
+                    build.instance_count.is_none()
+                        || build.target_count > s.obligations
+                        || s.unresolved > s.obligations
+                        || !is_valid_sha256_hex(&s.sha256)
+                })
                 || build.specializations.as_ref().is_some_and(|s| {
                     build.instance_count.is_none_or(|n| n > s.obligations)
                         || s.unresolved > s.obligations

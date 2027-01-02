@@ -812,6 +812,10 @@ pub struct VerifyArgs {
     #[arg(long, requires = "manifest_path", conflicts_with_all = ["spec", "target", "cargo_check", "library_inventory", "verify_dep", "dependency_group"])]
     pub require_specializations: bool,
 
+    /// Check memory, lifetime, destruction and synchronization on every compiled Rust body.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["spec", "target", "cargo_check", "library_inventory", "verify_dep", "dependency_group"])]
+    pub require_memory: bool,
+
     /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,
@@ -1196,6 +1200,10 @@ pub struct ScorecardArgs {
     /// Recompile and require all specialized contracts across Rust profiles.
     #[arg(long, requires = "rust_target_dir")]
     pub require_rust_specializations: bool,
+
+    /// Require complete unconditional Rust memory proofs in each live build.
+    #[arg(long, requires = "rust_target_dir")]
+    pub require_rust_memory: bool,
 
     /// Measure fresh and warm proof caches during Rust replay, writing per-profile comparisons to JSON.
     #[arg(long, requires = "rust_target_dir", conflicts_with = "budget")]
