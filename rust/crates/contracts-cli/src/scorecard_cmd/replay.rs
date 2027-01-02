@@ -79,6 +79,7 @@ pub(super) fn check(
     let target_dir = args.rust_target_dir.as_deref();
     let cache_report = args.rust_cache_report.as_deref();
     let require_specializations = args.require_rust_specializations;
+    let require_memory = args.require_rust_memory;
     let root = resolve_root(cli)?;
     let config = try_load_optional_config(cli, &root)?
         .filter(|cfg| cfg.project.language == ProjectLanguage::Rust && !cfg.profiles.is_empty())
@@ -127,6 +128,10 @@ pub(super) fn check(
         submitted
             .verify_integrity()
             .map_err(|e| format!("{name}: {e}"))?;
+        let check_memory = require_memory || submitted.rust_builds.iter().any(|b| b.memory.is_some());
+        if check_memory && submitted.rust_builds.iter().any(|b| b.cargo_check || !b.dependencies.is_empty()) {
+            return Err(format!("compiled memory inventory required for {name}"));
+        }
         let check_instances = require_specializations
             || submitted
                 .rust_builds
@@ -139,6 +144,7 @@ pub(super) fn check(
         }
         let args = VerifyArgs {
             require_specializations: check_instances,
+            require_memory: check_memory,
             profile: name.clone(),
             all_targets: true,
             cargo_check: submitted.rust_builds[0].cargo_check,
@@ -162,6 +168,19 @@ pub(super) fn check(
         compare(&submitted, &live)?;
         if let Some(policy) = &config.rust_checks {
             failures.extend(rust_checks::workspace_failures(&live, policy));
+        }
+        if require_memory {
+            for build in &live.rust_builds {
+                let report = build.memory.as_ref().ok_or("missing Rust memory evidence")?;
+                if !report.complete() {
+                    failures.push(format!(
+                        "open memory obligation in {name} {} {:?}: {}",
+                        build.package,
+                        build.target,
+                        report.first_open()
+                    ));
+                }
+            }
         }
         if require_specializations {
             for build in &live.rust_builds {

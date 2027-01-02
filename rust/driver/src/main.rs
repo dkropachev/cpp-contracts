@@ -32,6 +32,7 @@ mod mir_inventory;
 mod events;
 mod ownership;
 mod loans;
+mod memory;
 mod origins;
 mod pinning;
 mod proc_macro_audit;
@@ -6638,7 +6639,7 @@ fn extract_mir_safety<'tcx>(
         sites, calls: delegated_providers, drops: local_drop_callees,
         open: open_dispatch, unknown_drop: has_external_drop,
     } = edges::collect(tcx, typing_env, body, &checked_calls, &call_boundaries);
-    Json::obj(vec![
+    let mut fields = vec![
         ("interaction_sites", Json::Arr(sites)),
         ("has_unsafe_syntax", Json::Bool(has_unsafe_block)),
         (
@@ -6820,7 +6821,11 @@ fn extract_mir_safety<'tcx>(
         ("other_terminators", Json::Arr(other_terminators)),
         ("closures", Json::Arr(closure_entries)),
         ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
-    ])
+    ];
+    if !is_coroutine_body && env::var_os("CPP_CONTRACTS_RUST_MEMORY").is_some() {
+        fields.push(("memory_trace", memory::capture(tcx, local_def_id, body).unwrap_or(Json::Null)));
+    }
+    Json::obj(fields)
 }
 
 /// A proc macro produces the metadata attribute. Preserve the site of that
@@ -7919,6 +7924,49 @@ fn find_arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+// A build script may invoke the wrapper to check a compiler feature.
+// Its scratch metadata has no Cargo unit identity, even if the script
+// uses the actual dependency's crate name. Requiring a receipt here can
+// change the build script's cfg decision and thus the code under test.
+fn is_build_script_probe(args: &[String], out_dir: &std::path::Path) -> bool {
+    let Some(output) = find_arg_value(args, "--out-dir") else {
+        return false;
+    };
+    let Some(emit) = find_arg_value(args, "--emit") else {
+        return false;
+    };
+    let output = std::path::Path::new(output);
+    out_dir.is_absolute()
+        && output.starts_with(out_dir)
+        && !output.components().any(|c| c == std::path::Component::ParentDir)
+        && !args.iter().any(|arg| arg.contains("metadata="))
+        && emit.split(',').any(|e| e == "metadata")
+        && emit.split(',').all(|e| matches!(e, "dep-info" | "metadata"))
+}
+
+#[test]
+fn cargo_units_and_other_outputs_are_not_scratch_probes() {
+    let root = std::env::temp_dir();
+    let args = vec![
+        "--emit=metadata".to_string(),
+        "--out-dir".to_string(),
+        root.join("check").display().to_string(),
+    ];
+    assert!(is_build_script_probe(&args, &root));
+    assert!(!is_build_script_probe(&args, &root.join("unrelated")));
+    for extra in ["metadata=bade", "-Cmetadata=bade", "--codegen=metadata=bade"] {
+        let mut cargo = args.clone();
+        cargo.push(extra.to_string());
+        assert!(!is_build_script_probe(&cargo, &root));
+    }
+    let mut outside = args.clone();
+    outside[2] = root.join("../sibling").display().to_string();
+    assert!(!is_build_script_probe(&outside, &root));
+    let mut linked = args;
+    linked[0] = "--emit=metadata,link".to_string();
+    assert!(!is_build_script_probe(&linked, &root));
+}
+
 fn is_probe_invocation(args: &[String]) -> bool {
     args.iter().any(|a| a == "-vV" || a == "--version" || a.starts_with("--print"))
 }
@@ -7965,6 +8013,8 @@ fn main() {
 
     if out_env.is_none()
         || is_probe_invocation(rustc_args)
+        || env::var_os("OUT_DIR")
+            .is_some_and(|dir| is_build_script_probe(rustc_args, std::path::Path::new(&dir)))
         || (!is_primary && !coverage && !joint && !is_verified_dep)
     {
         pass_through(actual_rustc, rustc_args);

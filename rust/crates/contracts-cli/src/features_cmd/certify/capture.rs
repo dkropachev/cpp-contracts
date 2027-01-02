@@ -320,6 +320,7 @@ impl Context<'_> {
             .env("CPP_CONTRACTS_RUST_TARGET_CRATE", names.join(","))
             .env("CPP_CONTRACTS_RUST_EXTRACT_OUT", &receipts)
             .env("CPP_CONTRACTS_RUST_EXTRACT_NONCE", &nonce)
+            .env_remove("CPP_CONTRACTS_RUST_MEMORY")
             .env_remove("CPP_CONTRACTS_RUST_COVERAGE")
             .env_remove("CPP_CONTRACTS_RUST_VERIFY_DEPS")
             .env_remove("CPP_CONTRACTS_RUST_SPECIALIZATIONS")

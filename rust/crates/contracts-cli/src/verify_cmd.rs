@@ -319,6 +319,9 @@ pub fn build_delegated_verify_args(
     if args.require_specializations {
         sub.push("--require-specializations".to_string());
     }
+    if args.require_memory {
+        sub.push("--require-memory".to_string());
+    }
     if args.require_closed_calls {
         sub.push("--require-closed-calls".to_string());
     }
@@ -892,18 +895,27 @@ pub(crate) fn rust_build_evidence(
     pkg: &str,
     profile: &str,
     feature_selection: Option<contracts_verify::evidence::FeatureSelection>,
-    specialization_engine: Option<&VerificationEngine<AnTTRunner>>,
+    checks: Option<(&VerifyArgs, &VerificationEngine<AnTTRunner>)>,
 ) -> Result<contracts_verify::evidence::RustBuild, String> {
     let raw = &extraction.extraction;
     let compiler_sha256 = compiler_digest(extraction, pinned, dcfg)?;
-    let specializations = specialization_engine
-        .map(|engine| {
+    let memory = checks
+        .filter(|(args, _)| args.require_memory)
+        .map(|(_, engine)| {
+            contracts_verify::rust_mir::memory::verify(extraction, engine, &compiler_sha256)
+                .map_err(|e| format!("failed to verify {pkg} memory: {e}"))
+        })
+        .transpose()?;
+    let specializations = checks
+        .filter(|(args, _)| args.require_specializations)
+        .map(|(_, engine)| {
             contracts_verify::rust_mir::specialization::verify(extraction, engine, &compiler_sha256)
                 .map_err(|e| format!("failed to verify {pkg} specializations: {e}"))
         })
         .transpose()?;
     Ok(contracts_verify::evidence::RustBuild {
         specializations,
+        memory,
         feature_selection,
         dependencies: Vec::new(),
         resolved_providers: raw.resolved_providers.clone(),
@@ -1300,7 +1312,10 @@ pub(crate) fn verify_rust_manifest(
                 if dcfg.mode == DriverMode::Build {
                     plan.env.insert("CPP_CONTRACTS_RUST_VERIFY_INSTANCES".into(), "1".into());
                 }
-                if args.require_specializations {
+                if args.require_memory {
+                    plan.env.insert("CPP_CONTRACTS_RUST_MEMORY".into(), "1".into());
+                }
+                if args.require_specializations || args.require_memory {
                     plan.env.insert("CPP_CONTRACTS_RUST_SPECIALIZATIONS".into(), "1".into());
                 }
                 apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
@@ -1363,7 +1378,7 @@ pub(crate) fn verify_rust_manifest(
                     };
                     let build = rust_build_evidence(
                         &extraction, pinned, &dcfg, pkg, prof_label, selection,
-                        args.require_specializations.then_some(engine),
+                        Some((args, engine)),
                     )?;
                     Ok((build, cell_profile_tag, pkg_verdicts, extraction, dcfg))
                 };
@@ -1874,6 +1889,18 @@ pub fn run<W1: Write, W2: Write>(
                 b.boundary_id == contracts_verify::rust_mir::closure::DELEGATED_BOUNDARY_ID
             })
         }));
+    let mut memory_open = args.require_memory && receipt.rust_builds.is_empty();
+    if args.require_memory {
+        for build in &receipt.rust_builds {
+            if !build.memory.as_ref().is_some_and(|report| report.complete()) {
+                memory_open = true;
+                let reason = build.memory.as_ref().map_or_else(
+                    || "missing memory inventory".to_owned(), |report| report.first_open(),
+                );
+                let _ = writeln!(err, "open memory obligation in {} {:?}: {reason}", build.package, build.target);
+            }
+        }
+    }
     let mut instances_open = args.require_specializations && receipt.rust_builds.is_empty();
     if args.require_specializations {
         for build in &receipt.rust_builds {
@@ -1893,7 +1920,7 @@ pub fn run<W1: Write, W2: Write>(
     }
     let mut exit_code = match receipt.overall_status {
         ProofStatus::ToolError => ExitCode::ToolOrIntegrityError,
-        _ if budget_failed || progress_failed || calls_open || instances_open => ExitCode::GateFailed,
+        _ if budget_failed || progress_failed || calls_open || instances_open || memory_open => ExitCode::GateFailed,
         ProofStatus::Proved
         | ProofStatus::Conditional
         | ProofStatus::NonCallable
