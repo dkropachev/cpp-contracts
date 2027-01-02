@@ -1,6 +1,8 @@
 //! Exhaustive receiver traces, with separate verification conditions for
 //! each source step, contract, invariant, domain and behavioral observation.
 mod equivalence;
+mod receipt;
+pub use receipt::validate_finite_campaign;
 pub(super) mod resource;
 use super::*;
 use contracts_frontend_cpp::transitions::{Edge, Flow, Predicate};
@@ -667,17 +669,7 @@ impl Record {
         .map_err(|err| err.to_string())?;
         // Check the negation at the concrete violating state as a positive
         // kernel theorem. The original refutation is retained for replay.
-        let mut certified = check.conditions.clone();
-        let mut violations = 0;
-        for condition in &mut certified {
-            if condition.vc.kind == VcKind::Postcondition && condition.outcome.is_refuted() {
-                condition.vc.goal = VcExpr::not(condition.vc.goal.clone());
-                condition.vc.description.push_str(" violated");
-                condition.vc.clause_text = format!("{:?}", condition.vc.goal);
-                condition.outcome = solve_vc(&condition.vc, &Default::default());
-                violations += 1;
-            }
-        }
+        let (certified, violations) = certify_observations(&check.conditions)?;
         if certified.iter().any(|c| !c.outcome.is_proved())
             || (violations > 0) != check.violation.is_some()
             || !check.steps.iter().any(|step| step["trigger"] == true)
@@ -703,4 +695,24 @@ impl Record {
             "violation":check.violation,"comparison":comparison,"kernel_conditions":certified,"kernel":receipt}),
         ))
     }
+}
+
+fn certify_observations(conditions: &[VcResult]) -> Result<(Vec<VcResult>, usize), ScalarError> {
+    let mut certified = conditions.to_vec();
+    let mut violations = 0;
+    for condition in &mut certified {
+        if let (VcKind::Postcondition, VcOutcome::Refuted(witness)) =
+            (&condition.vc.kind, &condition.outcome)
+        {
+            if !verify_counterexample_against_vc(&condition.vc, witness) {
+                return Err("invalid receiver counterexample".to_owned().into());
+            }
+            condition.vc.goal = VcExpr::not(condition.vc.goal.clone());
+            condition.vc.description.push_str(" violated");
+            condition.vc.clause_text = format!("{:?}", condition.vc.goal);
+            condition.outcome = solve_vc(&condition.vc, &Default::default());
+            violations += 1;
+        }
+    }
+    Ok((certified, violations))
 }

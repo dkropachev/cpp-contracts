@@ -298,6 +298,22 @@ fn equivalence_checks_every_reachable_output_even_outside_the_trigger() {
         .unwrap();
     assert!(checked.passed);
     let edits = checked.receipt["mutations"].as_array().unwrap();
+    use contracts_verify::expectations::validate_finite_campaign;
+    validate_finite_campaign(&e, "dev", &checked.receipt).unwrap();
+    assert!(validate_finite_campaign(&e, "other", &checked.receipt).is_err());
+    for (outcome, path) in [
+        ("detected", "/conditions"),
+        ("detected", "/kernel_conditions"),
+        ("detected", "/violation"),
+        ("equivalent", "/comparison/kernel/receipt_sha256"),
+        ("survived", "/comparison/difference"),
+    ] {
+        let mut bad = checked.receipt.clone();
+        let site = bad["mutations"].as_array_mut().unwrap().iter_mut()
+            .find(|m| m["outcome"] == outcome).unwrap();
+        *site["evidence"]["result"].pointer_mut(path).unwrap() = serde_json::Value::Null;
+        assert!(validate_finite_campaign(&e, "dev", &bad).is_err(), "{path}");
+    }
     assert_eq!(edits.len(), 7);
     assert_eq!(checked.required, 6);
     assert_eq!(checked.detected, 3);

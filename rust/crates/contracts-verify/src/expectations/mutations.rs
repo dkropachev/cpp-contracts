@@ -4,6 +4,8 @@ use super::*;
 use serde::Serialize;
 
 mod constructors;
+mod receipt;
+pub use receipt::validate_scalar_campaign;
 
 pub const OPERATOR_VERSION: u32 = 3;
 const EXECUTION_LIMIT: usize = 64;
@@ -345,6 +347,7 @@ pub struct Campaign {
     pub source: String,
     pub baseline_sha256: String,
     pub baseline_cfg: String,
+    pub baseline_program: CfgFunction,
     pub profile: String,
     pub flags: Vec<String>,
     pub expectation: String,
@@ -398,6 +401,7 @@ impl CompilationInputs {
             flags: flags.to_vec(),
             expectation: e.id.clone(),
             baseline_sha256: unit.source_digest,
+            baseline_program: baseline.clone(),
             baseline_cfg: baseline
                 .fingerprint
                 .clone()
@@ -426,11 +430,11 @@ impl CompilationInputs {
             } else {
                 extract(self, root, &[e], profile, flags, Some(&changed)).and_then(|mutant| {
                     let cfg = mutant.lower(e, profile)?;
-                    let (outcome, reason, evidence) = evaluate(&baseline, cfg, e)?;
+                    let (outcome, reason, evidence) = evaluate(&baseline, cfg.clone(), e)?;
                     Ok((
                         outcome,
                         reason,
-                        json!({"inputs":mutant.input_digest,"result":evidence}),
+                        json!({"inputs":mutant.input_digest,"program":cfg,"result":evidence}),
                     ))
                 })
             };

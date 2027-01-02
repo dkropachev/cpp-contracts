@@ -122,7 +122,10 @@ impl Case {
         if fs::read_to_string(root.join("select.cc")).map_err(|e| e.to_string())? != source {
             return Err("source mutation escaped its overlay".into());
         }
-        let mut report = json!({"name":self,"source":source,"expectation":e,"campaign":campaign});
+        let mut receipt = json!({"cfg":campaign.baseline_cfg});
+        campaign.attach_to(&mut receipt)?;
+        crate::expectations::mutations::validate_scalar_campaign(&e, "dev", &receipt)?;
+        let mut report = json!({"name":self,"source":source,"expectation":e,"campaign":receipt});
         if self == Self::Dependency {
             inputs.verify_live()?;
             write("policy.h", "#define RETAIN 0\n")?;
