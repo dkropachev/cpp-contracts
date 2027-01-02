@@ -1,7 +1,7 @@
 //! A Rust verification report covers source obligations only. In particular,
 //! its inline contracts cannot certify their own adequacy and artifact counts
 //! cannot attest to preservation of a target in the executable.
-mod baseline;
+pub(super) mod baseline;
 pub use baseline::{compact_baseline, validate_baseline};
 
 use super::*;
@@ -49,6 +49,7 @@ pub struct Build {
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub target_count: usize,
+    pub source: SourceSummary,
     pub counts: Dimensions<Counts>,
 }
 
@@ -67,6 +68,13 @@ pub struct RustTarget {
     pub delegations: Delegations,
     pub qualified_name: String,
     pub source_file: String,
+    /// The verifier can describe several checks in one message. Keep that
+    /// context separate from the reasons and assumptions of each obligation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+    /// The primary verification domain determines the depth category.
+    /// Conjuncts may additionally prove exits or frame safety.
+    pub domain: VerificationDomain,
     pub specification: Specification,
     pub dimensions: Dimensions<Obligation>,
 }
@@ -78,6 +86,9 @@ pub struct RustTarget {
 pub struct Obligation {
     pub applicable: bool,
     pub status: ProofStatus,
+    /// Why this particular dimension remains outstanding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub assumptions: Vec<Assumption>,
     /// Only the kernel receipts and theorems used by this obligation.
     pub proofs: BTreeMap<String, Vec<String>>,
@@ -97,6 +108,19 @@ impl Obligation {
             ProofStatus::Violated | ProofStatus::Unsupported | ProofStatus::ToolError
         )
     }
+
+    fn explain(&mut self, dimension: &str, missing: &str) {
+        self.reason = match self.status {
+            ProofStatus::Unproved => Some(missing.to_owned()),
+            ProofStatus::Violated => Some(format!("{dimension} check failed")),
+            ProofStatus::Unsupported => Some(format!(
+                "Unsupported {} obligation",
+                dimension.to_ascii_lowercase()
+            )),
+            ProofStatus::ToolError => Some(format!("{dimension} checker error")),
+            _ => None,
+        };
+    }
 }
 
 impl Default for Obligation {
@@ -104,6 +128,7 @@ impl Default for Obligation {
         Self {
             applicable: true,
             status: ProofStatus::Unproved,
+            reason: None,
             assumptions: Vec::new(),
             proofs: BTreeMap::new(),
         }
@@ -165,6 +190,53 @@ impl Counts {
             ProofStatus::Conditional => self.conditional += 1,
             _ => self.outstanding += 1,
         }
+    }
+}
+
+/// A combined source verdict can supply two dimensions, but contributes
+/// only once to breadth, trust and the L1/L3 breakdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSummary {
+    pub proved_pure_targets: usize,
+    pub conditional_tcb_targets: usize,
+    pub l1_exits: usize,
+    pub l1_ownership: usize,
+    pub l1_source_safety: usize,
+    pub tier2_protocols: usize,
+}
+
+impl SourceSummary {
+    fn record(&mut self, target: &RustTarget) {
+        let d = &target.dimensions;
+        if d.progress.status == ProofStatus::Conditional
+            && d.progress.assumptions.iter().any(|a| {
+                matches!(a, Assumption::Scheduling(p) if !is_default_async_progress_premise(p))
+            })
+        {
+            self.tier2_protocols += 1;
+        }
+        let status = if d.functional.status.is_discharged() {
+            d.functional.status
+        } else if d.safety.status.is_discharged() {
+            // Conjuncts are stored by receipt hash. Their order does not
+            // determine the primary proof. A supporting lemma without
+            // functional credit can still have an independent exit check.
+            match target.domain {
+                VerificationDomain::AsyncFrameLifetime | VerificationDomain::Lifetime => {
+                    self.l1_ownership += 1;
+                }
+                VerificationDomain::Memory | VerificationDomain::Interference => {
+                    self.l1_source_safety += 1;
+                }
+                _ => self.l1_exits += 1,
+            }
+            d.safety.status
+        } else {
+            return;
+        };
+        self.proved_pure_targets += usize::from(status == ProofStatus::Proved);
+        self.conditional_tcb_targets += usize::from(status == ProofStatus::Conditional);
     }
 }
 
@@ -536,11 +608,49 @@ impl RustTarget {
             .cloned()
             .map(Assumption::Scheduling)
             .collect();
+        // Derive reasons only after checking and assigning the receipts.
+        // A failed postcondition alone leaves exit safety open.
+        dimensions.safety.explain(
+            "Safety",
+            if annotation.is_none() {
+                "No contract annotation"
+            } else {
+                "No checked exit proof"
+            },
+        );
+        dimensions.functional.explain(
+            "Functional",
+            match specification {
+                Specification::Pending => "No contract annotation",
+                Specification::Placeholder | Specification::Unwind => "No nontrivial postcondition",
+                Specification::Postcondition if auxiliary => {
+                    "The supporting lemma does not prove the postcondition"
+                }
+                Specification::Postcondition => "No checked postcondition proof",
+            },
+        );
+        dimensions
+            .progress
+            .explain("Progress", "No independent progress proof");
+        dimensions.specification_adequacy.explain(
+            "Specification adequacy",
+            "No independently approved requirement evidence",
+        );
+        dimensions.executable_preservation.explain(
+            "Executable preservation",
+            "No checked source-to-executable proof",
+        );
         Ok(Self {
             compiler_sha256,
             delegations,
             qualified_name: v.qualified_name.clone(),
             source_file: v.source_file.clone(),
+            domain: v.domain,
+            diagnostic: v
+                .diagnostic
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned(),
             specification,
             dimensions,
         })
@@ -945,6 +1055,7 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
                 features: build.features.clone(),
                 no_default_features: build.no_default_features,
                 target_count: build.target_ids.len(),
+                source: SourceSummary::default(),
                 counts: Dimensions::default(),
             };
             if builds
@@ -993,11 +1104,9 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
             )?;
             target.specification.record(&mut specifications);
             counts.record(&target.dimensions);
-            builds
-                .get_mut(digest)
-                .unwrap()
-                .counts
-                .record(&target.dimensions);
+            let build = builds.get_mut(digest).unwrap();
+            build.counts.record(&target.dimensions);
+            build.source.record(&target);
             targets.insert(verdict.target_id.clone(), target);
         }
         if let Some((id, _)) = inventory.first_key_value() {
@@ -1026,6 +1135,34 @@ pub(super) fn collect(reports: &[&Value]) -> Result<BTreeMap<String, RustProfile
     Ok(result)
 }
 
+// Both text formats use Markdown tables. Keep verifier text on one line,
+// including when a diagnostic contains a source excerpt or a rustc message.
+fn cell(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' | '|' | '`' | '*' | '[' | ']' | '~' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            ch if ch.is_control() => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn inline(value: &str) -> String {
+    if value.contains('`') || value.chars().any(char::is_control) {
+        cell(value)
+    } else {
+        format!("`{value}`")
+    }
+}
+
 fn render_counts(out: &mut String, counts: &Dimensions<Counts>) {
     out.push_str("Dimension | Proved | Conditional | Outstanding | Assumptions | Errors\n--- | ---: | ---: | ---: | ---: | ---:\n");
     for (label, count) in counts.entries() {
@@ -1042,8 +1179,10 @@ pub(super) fn render(card: &VerificationScorecard) -> String {
     for (name, profile) in &card.rust_profiles {
         let _ = writeln!(
             out,
-            "\nRust profile {name} ({} targets)\n\nReceipt `{}`\n",
-            profile.target_count, profile.receipt_sha256
+            "\nRust profile {} ({} targets)\n\nReceipt `{}`\n",
+            cell(name),
+            profile.target_count,
+            profile.receipt_sha256
         );
         render_counts(&mut out, &profile.counts);
         let deps = &profile.dependencies;
@@ -1056,19 +1195,36 @@ pub(super) fn render(card: &VerificationScorecard) -> String {
             deps.open_dispatch_targets, deps.unresolved_drop_targets);
 
         for (digest, build) in &profile.builds {
-            let _ = writeln!(out,
-                "\nBuild `{digest}` ({} targets)\n\n`{} {} {}` for crate `{}`, features `{}`, default features {}\n",
-                build.target_count, build.package, build.target.join(" "), build.cargo_profile, build.crate_name,
-                build.features.join(","), !build.no_default_features);
+            let invocation = format!(
+                "{} {} {}",
+                build.package,
+                build.target.join(" "),
+                build.cargo_profile
+            );
+            let _ = writeln!(
+                out,
+                "\nBuild `{digest}` ({} targets)\n\n{} for crate {}, features {}, default features {}\n",
+                build.target_count,
+                inline(&invocation),
+                inline(&build.crate_name),
+                inline(&build.features.join(",")),
+                !build.no_default_features
+            );
             render_counts(&mut out, &build.counts);
         }
         for (id, target) in &profile.targets {
             let _ = writeln!(
                 out,
-                "\n`{}` (`{}`, {})\n\nCompiler digest `{}`\n",
-                target.qualified_name, id, target.source_file, target.compiler_sha256
+                "\n{} ({}, {})\n\nCompiler digest `{}`\n",
+                inline(&target.qualified_name),
+                inline(id),
+                cell(&target.source_file),
+                target.compiler_sha256
             );
-            out.push_str("Dimension | Applicable | Status | Assumptions | Proofs\n--- | --- | --- | --- | ---\n");
+            if let Some(message) = &target.diagnostic {
+                let _ = writeln!(out, "**Target diagnostic** {}\n", cell(message));
+            }
+            out.push_str("Dimension | Applicable | Status | Assumptions | Proofs | Reason\n--- | --- | --- | --- | --- | ---\n");
             for (label, entry) in target.dimensions.entries() {
                 let assumptions = entry
                     .assumptions
@@ -1081,19 +1237,20 @@ pub(super) fn render(card: &VerificationScorecard) -> String {
                         ),
                     })
                     .collect::<Vec<_>>()
-                    .join(", ")
-                    .replace('|', "\\|")
-                    .replace(['\r', '\n'], " ");
+                    .join(", ");
                 let proofs = entry
                     .proofs
                     .iter()
-                    .map(|(digest, names)| format!("`{}` ({})", digest, names.join(", ")))
+                    .map(|(digest, names)| format!("`{digest}` ({})", cell(&names.join(", "))))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(
                     out,
-                    "{label} | {} | {} | {assumptions} | {proofs}",
-                    entry.applicable, entry.status
+                    "{label} | {} | {} | {} | {proofs} | {}",
+                    entry.applicable,
+                    entry.status,
+                    cell(&assumptions),
+                    cell(entry.reason.as_deref().unwrap_or_default())
                 );
             }
         }
@@ -1219,6 +1376,30 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_text_stays_inside_one_table_cell() {
+        assert_eq!(
+            cell("a|b\r\n[peek](file) <T> & `q`\\|\t*"),
+            r#"a\|b  \[peek\](file) &lt;T&gt; &amp; \`q\`\\\| \*"#
+        );
+    }
+
+    #[test]
+    fn an_error_reports_the_affected_check_instead_of_a_missing_proof() {
+        for (status, reason) in [
+            (ProofStatus::Violated, "Progress check failed"),
+            (ProofStatus::Unsupported, "Unsupported progress obligation"),
+            (ProofStatus::ToolError, "Progress checker error"),
+        ] {
+            let mut entry = Obligation {
+                status,
+                ..Obligation::default()
+            };
+            entry.explain("Progress", "No independent progress proof");
+            assert_eq!(entry.reason.as_deref(), Some(reason));
+        }
+    }
 
     #[test]
     fn library_lemmas_cannot_discharge_method_postconditions_or_exits() {

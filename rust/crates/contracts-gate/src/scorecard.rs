@@ -446,6 +446,7 @@ pub fn build_scorecard_from_reports(
             language,
         )?;
         card.rust_profiles = rust_profiles;
+        rust::baseline::reconcile(&card)?;
         card.fingerprint = canonical_json_sha256(&card)?;
         return Ok(card);
     }

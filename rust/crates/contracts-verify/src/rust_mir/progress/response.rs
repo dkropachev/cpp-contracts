@@ -16,7 +16,9 @@ pub const PREMISES: [&str; 3] = [
 
 // The scorecard distinguishes these from scheduling-only proofs and also
 // checks that an otherwise valid receipt belongs to this compiler target.
-pub fn theorems(target: &str) -> [String; 5] {
+pub const THEOREM_COUNT: usize = 2 + PREMISES.len();
+
+pub fn theorems(target: &str) -> [String; THEOREM_COUNT] {
     let suffix = contracts_schema::sha256_bytes(target.as_bytes());
     [
         format!("obligations.completed_or_cancelled_{suffix}"),

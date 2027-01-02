@@ -219,6 +219,17 @@ receipt digests and theorems. All five apply to every live definition.
 Source evidence provides no checked exemptions. An absent annotation or proof
 therefore leaves a gap in the denominator.
 
+Each outstanding dimension has a `reason` in JSON and a **Reason** column in
+the human reports. For example, a method with only `ensures(true)` can have a
+checked exit proof and still show `No nontrivial postcondition` under
+functional correctness. A violation, unsupported obligation or tool error
+identifies the affected check. Proved and conditional obligations omit
+`reason`. Their proof references and any assumptions remain visible.
+
+The optional target `diagnostic` preserves the original verifier message.
+It can describe several checks, so it appears once above the dimension rows.
+Only the checked receipts and recorded premises determine proof credit.
+
 | Dimension | Required evidence |
 | --- | --- |
 | Safety | A checked MIR safety or exit proof, or a scalar contract that also proves successful execution |
@@ -237,10 +248,21 @@ specification denominator. Only the explicitly named per-profile minima use
 the smallest count. A profile comparison checks unconditional coverage
 separately from the total with assumptions.
 
+Each build's `source` summary separates `proved_pure_targets` from
+`conditional_tcb_targets` and records L1 exit, ownership and safety
+counts. A definition with both safety and functional proofs contributes
+once to the source total. The primary verification domain determines the
+L1 category when a target has several safety proofs. The build's `tier2_protocols` counts
+conditional progress proofs that use a premise beyond the default
+scheduling assumptions. These two counts let the verifier check project
+totals even when the comparison baseline omits individual target rows.
+
 A general library identity or a specialization theorem that assumes the
 generic law provides no proof of the method's postcondition. The scorecard
 keeps that functional obligation open and counts any independently checked
-exit proof under safety.
+exit proof under safety. A structural theorem about restoring a future's
+state, forwarding a poll or selecting a concrete callee leaves the return
+value and progress of the caller open unless each has its own proof.
 
 The Rust `trust.overall_verdict` summarizes the source verification reports.
 Those reports carry neither independent human approvals nor executable
@@ -249,8 +271,19 @@ proofs. The last two dimensions remain unproved and both
 passing artifact accounting matrix. Comparison baselines can omit the detailed
 rows while retaining their digest, all build totals and all denominators.
 
-To exercise the cross-obligation controls, use an unfiltered production report
-that includes an async polling proof with checked exits and a functional proof.
+In the pinned proof image, run the same compiler-backed test as CI. It
+compares a fresh run with a warm replay and checks that removing a progress
+receipt or substituting an exit proof for a postcondition fails.
+
+```sh
+CPP_CONTRACTS_DRIVER_BIN=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
+  cargo test --manifest-path rust/Cargo.toml -p contracts-cli --test rust_replay \
+  -- --ignored reconcile_live_dimensions
+```
+
+To repeat the cross-obligation controls on production code, use an unfiltered
+report that includes an async polling proof with checked exits and a
+functional proof.
 
 ```sh
 CONTRACTS_RUST_REPORT=/absolute/path/to/verify.json cargo test \
