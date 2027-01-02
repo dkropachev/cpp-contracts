@@ -96,6 +96,47 @@ Direct calls require the resolved definition and provider from the same
 extraction. The proof includes both the callee and the continuation. A change
 to any expanded callee invalidates the caller's proof cache entry.
 
+For concrete calls in acyclic synchronous code, the extractor can also
+supply `mir_safety.finite_returns`. These graphs use drop-elaborated local
+MIR and the optimized MIR that rustc exposes for dependency items. The
+compiler resolves the instance and substitutes its arguments. Each graph
+records the definition, provider, substitution, compiler stage and MIR
+digest. The proof input includes this entire observation, including branch
+labels. The two kernels check the resulting return derivation. This relies
+on the pinned compiler for MIR extraction and instance selection.
+
+Each reachable switch arm needs a return proof. The only default that may
+be omitted is an empty `Unreachable` block after a fresh enum discriminant
+test whose explicit arms cover every declared tag. The checker compares the
+two sets and rejects missing or duplicate labels. An ordinary call can only reference
+an earlier graph whose entry already has a return proof. The definition,
+provider and substitution recorded at the call must match that graph.
+Every graph and every recorded block must be reachable from the selected
+entry.
+
+Unsigned saturating subtraction has a separate return rule. The compiler
+must identify the inherent unsigned operation and show that the pinned
+sysroot wrapper passes both inputs in order to the compiler intrinsic
+and returns its result directly, without an unwind successor. The graph
+records the wrapper's definition, provider, MIR digest and integer width.
+The rule models the intrinsic as truncated natural subtraction. Both kernels
+check that the result fits the unsigned width for all input pairs and that
+the caller's continuation returns. A diverging continuation still fails.
+
+Dependency MIR lacks source-level unsafe block markers. The extractor
+checks inlined function signatures as well as direct calls, even when the
+optimizer removed the call instruction. It examines typed projections and
+rejects raw dereferences, unions, unsafe fields, unchecked arithmetic,
+transmutation and unsupported intrinsics. These checks concern the MIR
+rustc supplies. They cannot establish that dependency source code contains
+no unsafe blocks.
+
+This analysis stops at 256 basic blocks or 12 active definitions. Unresolved
+calls, unavailable bodies, inline assembly, nontrivial destructors, asserts
+and cycles leave this rule unavailable. It cannot discharge an iterator
+rank, a recursive descent or an async progress contract. A normal-return
+proof in the MIR model supplies no memory safety or code generation proof.
+
 For a cyclic body, inspect `loop_progress.backedges` and `loop_progress.ranked`.
 The compiler follows local copies, an unsigned positive guard, and the value
 flow to the next iteration. It accepts the predecessor of a positive counter

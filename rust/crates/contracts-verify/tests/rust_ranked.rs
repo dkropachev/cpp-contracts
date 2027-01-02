@@ -263,4 +263,300 @@ cpp-contracts-macros = {{ path = {macros:?} }}
         assert!(error.to_string().contains("progress"), "{error}");
         cache.store(&key, &original).unwrap();
     }
+    finite_calls_need_all_branches_and_exact_callee_bodies(root, &pinned, &engine, &cache);
+}
+
+fn finite_calls_need_all_branches_and_exact_callee_bodies(
+    root: &Path,
+    pinned: &PinnedDriver,
+    engine: &VerificationEngine<AnTTRunner>,
+    cache: &RustMirProofCache,
+) {
+    // External items have optimized MIR without local HIR block markers.
+    // Exercise both a noninitial union field and a fully inlinable unsafe
+    // callee that leaves no raw pointer operation in its caller.
+    let package = root.join("support");
+    fs::create_dir_all(package.join("src")).unwrap();
+    fs::write(
+        package.join("Cargo.toml"),
+        r#"
+[package]
+name = "support"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("src/lib.rs"),
+        r#"
+pub union Cell { pub first: u32, pub second: u32 }
+pub struct Outer(pub Cell);
+#[inline(always)]
+pub fn read(value:&Outer) -> u32 { unsafe { value.0.second } }
+#[inline(always)]
+unsafe fn hidden(value: u32) -> u32 { value }
+#[inline(always)]
+pub fn wrapped(value: u32) -> u32 { unsafe { hidden(value) } }
+#[inline(always)]
+pub fn keep<T: Copy>(value:T) -> T { value }
+"#,
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut contents = fs::read_to_string(&manifest).unwrap();
+    contents.push_str("support = { path = \"support\" }\n");
+    fs::write(manifest, contents).unwrap();
+    assert!(Command::new("cargo")
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    let source = r#"
+use cpp_contracts_macros::contract;
+#[contract(ensures(true))]
+pub fn relay<T: Copy>(n:T, stop:bool) -> T { if stop { n } else { n } }
+#[contract(ensures(true))]
+pub fn route(input:Option<u16>, stop:bool)->u16 {
+    match input { Some(n) => relay(n, stop), None => 7 }
+}
+#[contract(ensures(true))]
+pub fn contains(input:&Option<u16>)->bool { input.is_some() }
+#[contract(ensures(true))]
+pub fn unknown(callback:fn()->u8)->u8 { callback() }
+#[contract(ensures(true))]
+pub fn local(n:u16) -> u16 { n }
+#[contract(ensures(true))]
+pub fn forwarded(n:u16) -> u16 { local(n) }
+#[contract(ensures(true), decreases(n))]
+pub fn named_rank(n:u16) -> u16 { local(n) }
+#[contract(exits(unwind))]
+pub fn allowed(input:&Option<u16>)->bool { input.is_some() }
+#[contract(ensures(true))]
+pub fn union_read(x:&support::Outer) -> u32 { support::read(x) }
+#[contract(ensures(true))]
+pub fn unsafe_chain(x:u32) -> u32 { support::wrapped(x) }
+#[contract(ensures(true))]
+pub fn dependency(x:u32) -> u32 { support::keep(x) }
+#[contract(ensures(true))]
+pub fn remaining(x:usize, used:usize) -> usize { x.saturating_sub(used) }
+#[contract(ensures(true))]
+pub fn double(x:u8, y:u8) -> u8 { x.saturating_sub(y).saturating_sub(1) }
+#[contract(ensures(true))]
+pub fn diverges(x:u16, y:u16) -> u16 {
+    let n = x.saturating_sub(y);
+    if n == 0 { loop {} } else { n }
+}
+"#;
+    let file = root.join("src/lib.rs");
+    for profile in ["dev", "release"] {
+        let name = format!("rust-{profile}");
+        let mut first = None;
+        for (i, expr) in ["n", "loop {}", "panic!()", "relay(n, stop)"]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(
+                &file,
+                source.replace("stop { n }", &format!("stop {{ {expr} }}")),
+            )
+            .unwrap();
+            let cfg = DriverConfig {
+                manifest_path: root.join("Cargo.toml"),
+                packages: vec!["descent".into()],
+                profile: profile.into(),
+                features: vec![],
+                no_default_features: false,
+                toolchain: Some(PINNED_NIGHTLY.into()),
+                target_dir: root.join(format!("target-{profile}-{i}")),
+                mode: DriverMode::Build,
+                target_kind: RustTargetKind::Lib,
+                extra_cfgs: vec![],
+                rustflags: vec![],
+            };
+            let plan = build_driver_plan(
+                &cfg,
+                pinned.clone(),
+                root.join(format!("result-{profile}-{i}.json")),
+                generate_random_nonce().unwrap(),
+            )
+            .unwrap();
+            let report = execute_driver_plan(&plan, profile).unwrap();
+            for (name, available) in [
+                ("dependency", true),
+                ("union_read", false),
+                ("unsafe_chain", false),
+            ] {
+                let raw = report
+                    .extraction
+                    .functions
+                    .iter()
+                    .find(|f| f.qualified_name == format!("descent::{name}"))
+                    .unwrap();
+                let graph = &raw.mir_safety["finite_returns"];
+                assert_eq!(graph.is_array(), available, "{profile} {name} {graph}");
+                if available {
+                    assert_eq!(graph[0]["stage"], "optimized_mir");
+                }
+            }
+            let run = |cache| {
+                verify_rust_extraction_report_with_cache(&report, engine, &name, None, cache)
+                    .unwrap()
+            };
+            let actual = run(Some(cache));
+            assert_eq!(actual.receipt_sha256, run(None).receipt_sha256);
+            assert_eq!(actual.receipt_sha256, run(Some(cache)).receipt_sha256);
+            let route = report
+                .units
+                .iter()
+                .find(|u| {
+                    report.extraction.functions[u.function_index].qualified_name == "descent::route"
+                })
+                .unwrap();
+            for (suffix, proved) in [
+                ("route", i == 0),
+                ("remaining", true),
+                ("double", true),
+                ("diverges", false),
+                ("contains", true),
+                ("forwarded", true),
+                ("named_rank", false),
+                ("unknown", false),
+                ("allowed", false),
+                ("union_read", false),
+                ("unsafe_chain", false),
+            ] {
+                let v = actual
+                    .verdicts
+                    .iter()
+                    .find(|v| v.qualified_name == format!("descent::{suffix}"))
+                    .unwrap();
+                assert_eq!(
+                    v.progress.outcome == ProofStatus::Proved,
+                    proved,
+                    "{name} {suffix} {expr} {:?} {:?}",
+                    v.proof_status,
+                    v.diagnostic
+                );
+                assert!(!v.progress.discharged_by_safety);
+                assert_eq!(
+                    v.conjunct_receipts
+                        .iter()
+                        .any(|r| r.dual_kernel.shown_theorems == [CFG_RETURNS]
+                            && r.dual_kernel.terminal_passed
+                            && !r.allow_axioms_used
+                            && !r.allow_holes_used),
+                    proved
+                );
+            }
+            let key = cache.compute_key(route, &report).unwrap();
+            let valid = cache.lookup(&key).unwrap().unwrap();
+            if i == 0 {
+                let remaining = report
+                    .units
+                    .iter()
+                    .find(|u| {
+                        report.extraction.functions[u.function_index].qualified_name
+                            == "descent::remaining"
+                    })
+                    .unwrap();
+                for key in ["mir", "provider", "definition", "width", "target"] {
+                    let mut damaged = report.clone();
+                    let raw = &mut damaged.extraction.functions[remaining.function_index];
+                    let op =
+                        &mut raw.mir_safety["finite_returns"][0]["blocks"][0][1]["SaturatingSub"];
+                    assert!(op[key].is_string() || op[key].is_number(), "{op}");
+                    op[key] = match key {
+                        "width" => 17.into(),
+                        "target" => 0.into(),
+                        _ => "".into(),
+                    };
+                    let bad = verify_rust_extraction_report_with_cache(
+                        &damaged,
+                        engine,
+                        &name,
+                        Some(&remaining.id),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        bad.verdicts[0].progress.outcome,
+                        ProofStatus::Unproved,
+                        "corrupt saturating subtraction {key}"
+                    );
+                }
+                // Damage the real extraction independently of the source
+                // mutations below. No stale receipt can repair a lost edge.
+                for damage in [
+                    "tag",
+                    "duplicate",
+                    "site",
+                    "callee",
+                    "substitution",
+                    "cycle",
+                    "continuation",
+                ] {
+                    let mut damaged = report.clone();
+                    let graphs = &mut damaged.extraction.functions[route.function_index].mir_safety
+                        ["finite_returns"];
+                    let [helper, caller] = graphs.as_array_mut().unwrap().as_mut_slice() else {
+                        panic!("unexpected graph {graphs}")
+                    };
+                    let rows = &mut caller["blocks"];
+                    match damage {
+                        "tag" => rows[0][1]["Switch"]["exhaustive"]["tags"][1] = "2".into(),
+                        "duplicate" => rows[0][1]["Switch"]["arms"][1][0] = "0".into(),
+                        "site" => {
+                            let call = rows
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find_map(|row| row[1].get_mut("Call"))
+                                .unwrap();
+                            call["provider"] = "wrong provider".into();
+                        }
+                        "callee" => helper["provider"] = "wrong provider".into(),
+                        "substitution" => helper["substitution"] = "wrong substitution".into(),
+                        "cycle" => helper["blocks"][0][1]["Switch"]["otherwise"] = 0.into(),
+                        _ => {
+                            rows.as_array_mut().unwrap().pop();
+                        }
+                    }
+                    let bad = verify_rust_extraction_report_with_cache(
+                        &damaged,
+                        engine,
+                        &name,
+                        Some(&route.id),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        bad.verdicts[0].progress.outcome,
+                        ProofStatus::Unproved,
+                        "{damage}"
+                    );
+                }
+                first = Some((key, valid));
+                continue;
+            }
+            // The source of the caller is unchanged. Replay must still
+            // check the changed helper even under the correct new key.
+            let (original_key, original) = first.as_ref().unwrap();
+            assert_ne!(original_key, &key);
+            let mut stale = original.clone();
+            stale.target_id = route.id.clone();
+            cache.store(&key, &stale).unwrap();
+            let error = verify_rust_extraction_report_with_cache(
+                &report,
+                engine,
+                &name,
+                Some(&route.id),
+                Some(cache),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("progress"), "{error}");
+            cache.store(&key, &valid).unwrap();
+        }
+    }
 }

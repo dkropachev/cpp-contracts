@@ -126,6 +126,26 @@ fn normalize_local_provider(mir: &mut Value, provider: &str) {
             }
         }
     }
+    // With a complete CFG, calls() already keys any finite fallback by
+    // its exact project. A local CFG proof does not use that fallback.
+    // Without a CFG the finite proof is selected later, so keep its
+    // provider identities intact here as well.
+    if mir["termination_cfg"].is_object() {
+        if let Some(Value::Array(bodies)) = mir.get_mut("finite_returns") {
+            for body in bodies {
+                if let Some(value) = body.get_mut("provider") {
+                    normalize(value, provider);
+                }
+                if let Some(Value::Array(blocks)) = body.get_mut("blocks") {
+                    for block in blocks {
+                        if let Some(value) = block.pointer_mut("/1/Call/provider") {
+                            normalize(value, provider);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for kind in ["closures", "coroutine_bodies"] {
         if let Some(Value::Array(children)) = mir.get_mut(kind) {
             for child in children {
@@ -133,4 +153,33 @@ fn normalize_local_provider(mir: &mut Value, provider: &str) {
             }
         }
     }
+}
+
+#[test]
+fn finite_key_preserves_external_providers_and_direct_proof_inputs() {
+    use serde_json::json;
+    let mut mir = json!({
+        "provider_hash": "local",
+        "finite_returns": [
+            {"provider": "dependency", "blocks": []},
+            {"provider": "local", "blocks": [
+                [0, {"Call": {"provider": "local"}}],
+                [1, {"Call": {"provider": "dependency"}}],
+                [2, {"SaturatingSub": {"provider": "core"}}]
+            ]}
+        ]
+    });
+    let mut direct = mir.clone();
+    normalize_local_provider(&mut direct, "local");
+    assert_eq!(direct["finite_returns"], mir["finite_returns"]);
+
+    mir["termination_cfg"] = json!({"calls": [0]});
+    normalize_local_provider(&mut mir, "local");
+    let bodies = &mir["finite_returns"];
+    assert_eq!(bodies[0]["provider"], "dependency");
+    assert_eq!(bodies[1]["provider"], Value::Null);
+    let blocks = &bodies[1]["blocks"];
+    assert_eq!(blocks[0][1]["Call"]["provider"], Value::Null);
+    assert_eq!(blocks[1][1]["Call"]["provider"], "dependency");
+    assert_eq!(blocks[2][1]["SaturatingSub"]["provider"], "core");
 }
