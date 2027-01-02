@@ -82,7 +82,13 @@ fn release_requires_coverage_of_every_project_profile_and_the_trusted_scope() {
         let result = run(stage).unwrap();
         assert!(result.gaps.iter().any(|g|g=="no expectations cover profile release"));
         assert!(result.gaps.iter().any(|g|g.contains("no accepted expectations")));
+        assert_eq!(result.results[0]["lifecycle"]["approval"],"unapproved");
     }
+    integration = self::integration(&"b".repeat(64));
+    fs::write(policy.path(),serde_json::to_vec(&integration).unwrap()).unwrap();
+    let stale = run(Stage::Approvals).unwrap();
+    assert_eq!(stale.results[0]["lifecycle"]["approval"],"stale");
+    assert_eq!(stale.adequacy.stale_approvals, 1);
     integration.repository="other/project".into();
     fs::write(policy.path(),serde_json::to_vec(&integration).unwrap()).unwrap();
     assert!(run(Stage::Verify).unwrap_err().contains("different repository"));
@@ -140,12 +146,23 @@ fn model_witnesses_are_distinct_from_source_proofs() {
     let checked = verify(Stage::Validate);
     assert!(checked.gaps.is_empty());
     assert_eq!(checked.adequacy.non_vacuous, 1);
+    let status = &checked.results[0]["lifecycle"];
+    assert_eq!(status["state"], "validated");
+    assert_eq!(status["approval"], "not-checked");
+    assert_eq!(status["proof"], "not-checked");
+    let requested = verify(Stage::Verify);
+    let status = &requested.results[0]["lifecycle"];
+    assert_eq!(status["state"], "validated");
+    assert_eq!(status["approval"], "missing-baseline");
+    assert_eq!(status["proof"], "incomplete");
+    assert_eq!(status["verification"], "blocked");
     assert_eq!(checked.adequacy.source_proved, 0);
     assert_eq!(verify(Stage::Prove).adequacy.unsupported, 1);
     inv.expectations[0].assumptions.push("!flag".into());
     fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
     let unreachable = verify(Stage::Validate);
     assert!(unreachable.gaps.iter().any(|g|g.contains("unreachable trigger")));
+    assert_eq!(unreachable.results[0]["lifecycle"]["validation"], "incomplete");
     let spec = &unreachable.results[0]["profiles"]["specification"];
     assert!(spec["premises"].is_object() && spec["trigger"].is_null());
     inv.expectations[0].assumptions.push("flag".into());
@@ -180,6 +197,11 @@ fn opposing_observations_block_validation() {
     .into();
     let result = assess(tmp.path(), &profiles, None, Stage::Validate).unwrap();
     assert_eq!(result.adequacy.conflicts, 1);
+    for (row, other) in result.results.iter().zip(["flip","retain"]) {
+        assert_eq!(row["lifecycle"]["conflicts"], json!([other]));
+        assert_eq!(row["lifecycle"]["validation"], "incomplete");
+        assert_eq!(row["lifecycle"]["state"], "formalized");
+    }
     assert!(result
         .gaps
         .iter()

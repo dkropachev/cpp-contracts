@@ -530,6 +530,9 @@ contracts expectations mutate --all-profiles
 contracts expectations verify
 ```
 
+Use `inventory --review-pr <NUMBER>` from the target PR head for a read-only
+GitHub review snapshot. Run with `--container never` where Git and an
+authenticated `gh` are available. The snapshot grants no approval credit.
 Use `--all-profiles` to require at least one expectation for every configured
 profile. With `--rust-coverage`, each expectation must cover every profile.
 Use `--format table` for inspection. Save the default JSON unchanged and use

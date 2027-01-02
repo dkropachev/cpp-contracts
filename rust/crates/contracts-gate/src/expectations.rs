@@ -1,4 +1,6 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
+mod lifecycle;
+pub use lifecycle::observe_pull;
 pub(crate) mod rust_boolean;
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
 use contracts_sidecar::expectations::ReviewBindings;
@@ -457,6 +459,9 @@ pub(crate) fn assess_inputs(
     };
     if !present {
         rust_boolean::discover(rust, &[], stage, &mut out);
+        for lead in &mut out.discovered {
+            lead["state"] = json!("discovered");
+        }
         out.gaps.push("missing expectation inventory".into());
         out.adequacy.stale_approvals = out.adequacy.accepted;
         inputs.verify_live()?;
@@ -535,11 +540,23 @@ pub(crate) fn assess_inputs(
         item["unmatched_profiles"] = json!(unmatched);
     }
     rust_boolean::discover(rust, &inv.expectations, stage, &mut out);
+    for lead in &mut out.discovered {
+        lead["state"] = json!(if lead["related_expectations"].as_array().is_some_and(|v| !v.is_empty()) {
+            "candidate"
+        } else {
+            "discovered"
+        });
+    }
     let m = &mut out.adequacy;
     m.candidates = inv.expectations.len();
     let conflicts = contracts_sidecar::expectations::conflicting_transitions(&inv)?;
     m.conflicts = conflicts.len();
-    out.gaps.extend(conflicts);
+    let mut opposites: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (left, right) in conflicts {
+        out.gaps.push(format!("conflicting observations {left} and {right}"));
+        opposites.entry(left.clone()).or_default().push(right.clone());
+        opposites.entry(right).or_default().push(left);
+    }
     if let Some(p) = &policy {
         for id in p.accepted.keys() {
             if !inv.expectations.iter().any(|e| &e.id == id) {
@@ -601,6 +618,8 @@ pub(crate) fn assess_inputs(
         }
     }
     for (e, (hash, identity)) in inv.expectations.iter().zip(hashes) {
+        let before = m.clone();
+        let first_gap = out.gaps.len();
         let mut outstanding = false;
         let mutate = matches!(stage, Stage::Verify | Stage::Mutate);
         out.conditional |= !e.assumptions.is_empty() || !e.exclusions.is_empty();
@@ -887,6 +906,20 @@ pub(crate) fn assess_inputs(
         let approval = policy.as_ref().and_then(|p| p.accepted.get(&e.id)).filter(|_| approved);
         let mut result = json!({"expectation":e,"configuration":declared,"review_digest":hash,
             "approved":approved,"approval":approval});
+        let approval_state = match &policy {
+            _ if approved => "accepted",
+            Some(policy) if policy.accepted.contains_key(&e.id) => "stale",
+            Some(_) => "unapproved",
+            None if release => "missing-baseline",
+            None => "not-checked",
+        };
+        result["lifecycle"] = lifecycle::Status {
+            stage,
+            approval: approval_state,
+            conflicts: opposites.get(&e.id).map(Vec::as_slice).unwrap_or_default(),
+            applicable: e.profiles.iter().all(|p| profiles.contains_key(p)),
+            gaps: &out.gaps[first_gap..],
+        }.report(&before, m);
         result["profiles"] = Value::Object(receipts.into_iter()
             .map(|(profile, receipt)| (profile.to_owned(), receipt)).collect());
         if stage == Stage::Inventory {

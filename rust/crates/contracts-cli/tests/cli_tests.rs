@@ -2227,6 +2227,17 @@ fn replay_requires_the_same_profile_scope_and_complete_inventory() {
     let (code, table, err) = check(&table_replay);
     assert_eq!(code, ExitCode::Pass, "{err}");
     assert!(table.contains("retain    cpp23-dev"));
+    assert!(table.contains("retain    validated    approval=not-checked"));
+    let (code, _, err) = check(&["--review-pr", "1"]);
+    assert_eq!(code, ExitCode::ToolOrIntegrityError);
+    assert!(err.contains("--review-pr requires expectations inventory"));
+    let (code, out, err) = run_args(&["contracts", "--root", root, "expectations", "inventory"]);
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    let inventory: Value = serde_json::from_str(&out).unwrap();
+    assert!(inventory.get("review_pr").is_none());
+    let status = &inventory["assessment"]["results"][0]["lifecycle"];
+    assert_eq!(status["state"], "formalized");
+    assert_eq!(status["validation"], "not-checked");
     assert_eq!(check(&replay[1..]).0, ExitCode::ToolOrIntegrityError);
     fs::write(&receipt, report.replacen('{', r#"{"stage":"Validate","#, 1)).unwrap();
     assert_eq!(check(&replay).0, ExitCode::ToolOrIntegrityError);

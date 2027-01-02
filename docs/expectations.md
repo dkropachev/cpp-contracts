@@ -18,7 +18,7 @@ Store the inventory in `contracts/expectations.json` in the target repository. S
 
 For a `function` binding, supply `kind`, `source`, `sidecar` and `target_id`. Use the exact source path and definition binding of a ready sidecar target. Keep scalar sidecars and project flags in the reviewed checkout. External contract overlays cannot establish this binding. The verifier resolves the configured compile database entry when present. Otherwise it applies the C++ project's common and mode flags when configured. It extracts the definition with Clang and lowers a fresh CFG. The supported fragment covers acyclic scalar functions with a normal result. A sidecar can omit the frame or declare `modifies nothing` for read-only control flow. With that explicit frame, the verifier rejects even local assignments because the lowered assignment alone cannot rule out a store to external state. Parameters must retain their entry values and cannot use the reserved name `result`. The internal gate uses the same per-profile compile databases as the enclosing verification run. The verifier rejects unsupported effects, ambiguous definitions and missing profiles.
 
-For a `transition` binding, supply `kind`, `variables` mapping names to `bool` or `integer`, `operations` and `fairness`. Validation searches for concrete valuations that satisfy and falsify the observation under the assumptions, fairness predicates and trigger. Failure to find either witness within the search budget blocks validation. These valuations describe the specification alone. Transition correspondence, temporal progress and executable preservation remain unsupported in the expectation gate. A requested proof of any of them blocks release.
+For a `transition` binding, supply `kind`, `variables` mapping names to `bool` or `integer`, `operations` and `fairness`. Validation searches for concrete valuations that satisfy and falsify the observation under the assumptions, fairness predicates and trigger. Failure to find either witness within the search budget blocks validation. These valuations describe the specification alone. Supported finite receiver operations and resource models also require a live correspondence proof. Response claims require a separate progress proof under the stated fairness conditions. The gate blocks unsupported transitions and missing executable preservation.
 
 When running `contracts gate` on saved reports, supply the original `--compile-commands` file or `--cmake-build-dir` tree if the database is outside the configured profile path. For scalar checks the gate verifies the database digest from each source report before and after assessment.
 
@@ -67,6 +67,42 @@ identity, arguments, dependency digest, database and Git provenance when
 available. The leads describe test intent only. Review the setup, trigger
 and observed outcome before proposing a property. Discovery confers no
 reachability, approval, mutation detection or release credit.
+
+## Reading an expectation record
+
+Each assessment reports the checks it performed for the current revision.
+The `lifecycle` field in each result separates validation, approval, source
+and implication proof, and verification. A check marked `not-checked`
+contributes no evidence. The table view shows these fields beside each ID.
+
+| State | Evidence available |
+| --- | --- |
+| `discovered` | An independent lead has no linked requirement in this inventory. |
+| `candidate` | A lead links to one or more proposed requirements. Inspect the related IDs and unmatched profiles. |
+| `formalized` | The manifest supplies a definition and scope. The current assessment has not established validation. |
+| `validated` | The specification checks found satisfying and non-vacuity witnesses with known profiles and no conflicting observation. |
+| `accepted` | The trusted baseline, merge and current independent review match. Check proof and verification separately. |
+| `verified` | The verify stage also passed the required checks for this entry and its declared profiles. The complete release gate applies project-wide checks separately. |
+
+The first two states belong to discovery records. Manifest results list
+conflicting IDs and gaps for the individual requirement. Inspect the overall
+gaps for removed expectations and missing project coverage. A stale approval,
+an absent approval in an existing baseline and a missing baseline are distinct.
+
+From the exact target PR head, use Git and an authenticated GitHub CLI to
+inspect review activity. Replace `123` with the target PR number.
+
+```sh
+contracts --container never expectations inventory --review-pr 123 > /tmp/inventory.json
+contracts --container never expectations inventory --review-pr 123 --replay /tmp/inventory.json
+```
+
+The command reads GitHub and compares the head, repository, manifest,
+project configuration and provenance files with the checkout. The `review_pr`
+section reports effective decisions by other GitHub user accounts on that
+head. It excludes bots, self-reviews and decisions on older commits.
+Reviewer authority remains unchecked. Only the trusted approval check below
+can grant acceptance. Omitting `--review-pr` keeps inventory inspection offline.
 
 ## Review and acceptance
 
