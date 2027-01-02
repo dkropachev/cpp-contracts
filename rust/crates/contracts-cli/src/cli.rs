@@ -176,6 +176,12 @@ pub enum Commands {
     Expectations {
         #[arg(value_enum)]
         stage: ExpectationStage,
+        /// Test translation unit for discover, relative to the checkout
+        #[arg(long, requires = "compilation_database")]
+        test_source: Option<String>,
+        /// Actual test compilation commands for discover
+        #[arg(long, requires = "test_source")]
+        compilation_database: Option<PathBuf>,
         /// Rebuild the exact rustc library units from this workspace inventory
         #[arg(long)]
         rust_coverage: Option<PathBuf>,
@@ -1496,6 +1502,8 @@ pub struct VerifyMacrosArgs {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum ExpectationStage {
+    /// Extract test assertions for review from a C or C++ compilation database
+    Discover,
     Inventory,
     Validate,
     Approvals,

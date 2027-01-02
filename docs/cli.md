@@ -497,6 +497,7 @@ measure the generic test suite and confer no production proof credit.
 ### `expectations`
 
 ```sh
+contracts expectations discover --test-source tests/check.cpp --compilation-database build/compile_commands.json
 contracts expectations inventory
 contracts expectations validate
 contracts expectations approvals
