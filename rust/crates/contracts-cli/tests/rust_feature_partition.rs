@@ -1,24 +1,40 @@
 //! Compile every spelling and repeat certification from the live workspace.
 //! A replay may not inherit coverage from an old or incomplete certificate.
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 
-fn run(root: &Path, extra: &[&str], expected: i32) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_contracts"))
+const CERTIFY: [&str; 8] = [
+    "--container",
+    "never",
+    "--format",
+    "json",
+    "features",
+    "certify",
+    "--profile",
+    "checked",
+];
+
+fn retain(name: &str, evidence: impl FnOnce() -> Value) {
+    if let Some(dir) = std::env::var_os("CONTRACTS_RUST_INVENTORY_EVIDENCE") {
+        fs::write(
+            Path::new(&dir).join(name),
+            serde_json::to_vec_pretty(&evidence()).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn invoke(root: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_contracts"))
         .current_dir(root)
-        .args([
-            "--container",
-            "never",
-            "--format",
-            "json",
-            "features",
-            "certify",
-            "--profile",
-            "checked",
-        ])
+        .args(CERTIFY)
         .args(extra)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn run(root: &Path, extra: &[&str], expected: i32) -> Value {
+    let result = invoke(root, extra);
     let error = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(expected), "{error}");
     if expected == 2 && result.stdout.is_empty() {
@@ -188,7 +204,8 @@ fn compiled_partition_detects_cfg_dependency_and_witness_changes() {
     assert_eq!(short["configuration_coverage_complete"], false);
     let replay = ["--expected", "first.json"];
     fs::write(root.join("first.json"), serde_json::to_vec(&clean).unwrap()).unwrap();
-    assert_eq!(run(root, &replay, 0), clean);
+    let warm = run(root, &replay, 0);
+    assert_eq!(warm, clean);
 
     fs::write(
         root.join("src/selected.rs"),
@@ -196,6 +213,10 @@ fn compiled_partition_detects_cfg_dependency_and_witness_changes() {
     )
     .unwrap();
     let cfg_error = run(root, &replay, 2);
+    assert!(cfg_error
+        .as_str()
+        .unwrap()
+        .contains("missing or changed class witness"));
     assert!(cfg_error
         .as_str()
         .unwrap()
@@ -207,6 +228,10 @@ fn compiled_partition_detects_cfg_dependency_and_witness_changes() {
     )
     .unwrap();
     let dep_error = run(root, &replay, 2);
+    assert!(dep_error
+        .as_str()
+        .unwrap()
+        .contains("missing or changed class witness"));
     assert!(dep_error
         .as_str()
         .unwrap()
@@ -224,6 +249,18 @@ fn compiled_partition_detects_cfg_dependency_and_witness_changes() {
     .unwrap();
     let missing_error = run(root, &replay, 2);
     assert!(missing_error.as_str().unwrap().contains("selector::echo"));
+    retain("partition.json", || {
+        json!({
+            "command": CERTIFY, "replay": replay, "exit_code": 0,
+            "partition": clean,
+            "replayed_sha256": contracts_schema::canonical_json_sha256(&warm).unwrap(),
+            "mutations": {
+                "nested_cfg": {"exit_code": 2, "diagnostic": cfg_error},
+                "transitive_dependency": {"exit_code": 2, "diagnostic": dep_error},
+                "missing_class": {"exit_code": 2, "diagnostic": missing_error},
+            }
+        })
+    });
 
     // Rejections are unexplained unless an independent proof excludes them.
     fs::write(
@@ -280,16 +317,20 @@ fn large_domain_and_mixed_harnesses_cannot_shrink_the_denominator() {
     let root = tmp.path();
     create_workspace(root);
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    let axes = (0..45).map(|i| format!("more{i}=[]\n")).collect::<String>();
+    let axes = (0..44).map(|i| format!("more{i}=[]\n")).collect::<String>();
     fs::write(
         root.join("Cargo.toml"),
-        manifest.replace("[features]", &format!("[features]\n{axes}")),
+        manifest.replace(
+            "[features]",
+            &format!("[features]\n{axes}top=[\"alternate\"]"),
+        ),
     )
     .unwrap();
     let large = run(root, &[], 1);
     assert_eq!(large["universe"]["requests"], 1u64 << 47);
     assert_eq!(large["uncovered"], 1u64 << 47);
     assert_eq!(large["examined"], 0);
+    check_sparse_requests(root);
 
     fs::write(
         root.join("Cargo.toml"),
@@ -323,6 +364,79 @@ harness=false
             selected + 1
         );
     }
+}
+
+fn check_sparse_requests(root: &Path) {
+    let high = 1u64 << 46;
+    let total = high * 2;
+    for (input, reason) in [
+        (
+            format!("{high},0,{high}"),
+            "duplicate feature request index",
+        ),
+        (format!("0,{total}"), "out of range"),
+    ] {
+        let rejected = invoke(root, &["--request-index", &input]);
+        let diagnostic = String::from_utf8(rejected.stderr).unwrap();
+        assert_eq!(rejected.status.code(), Some(2), "{diagnostic}");
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert!(rejected.stdout.is_empty());
+    }
+    let indices = format!("{},0", high + 1);
+    let top = high.to_string();
+    let args = ["--request-index", &indices, "--request-index", &top];
+    let sparse = run(root, &args, 1);
+    assert_eq!(sparse["universe"]["requests"], total);
+    assert_eq!(sparse["universe"]["axes"][45], "selector/top");
+    assert_eq!(sparse["examined"], 3);
+    assert_eq!(sparse["directly_proved"], 3);
+    assert_eq!(sparse["uncovered"], total - 3);
+    assert_eq!(sparse["unexamined"], total - 3);
+    assert_eq!(sparse["configuration_coverage_complete"], false);
+
+    let rows = sparse["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["index"], 0);
+    assert_ne!(rows[0]["class"], rows[1]["class"]);
+    let key = rows[1]["class"].as_str().unwrap();
+    for (offset, row) in rows[1..].iter().enumerate() {
+        assert_eq!(row["index"], high + offset as u64);
+        assert_eq!(row["selection"]["features"], json!(["selector/top"]));
+        assert_eq!(row["selection"]["defaults"], offset == 1);
+        assert_eq!(row["class"], key);
+    }
+    let class = &sparse["classes"][key];
+    assert_eq!(class["representative"], high);
+    assert_eq!(class["members"], json!([high, high + 1]));
+    assert_eq!(
+        class["witness"]["receipt"]["verdicts"][0]["qualified_name"],
+        "selector::selected::result_of"
+    );
+    let file = root.join("sparse.json");
+    fs::write(&file, serde_json::to_vec(&sparse).unwrap()).unwrap();
+    let ordered = format!("0,{high},{}", high + 1);
+    let replay = ["--request-index", &ordered, "--expected", "sparse.json"];
+    let warm = run(root, &replay, 1);
+    assert_eq!(warm, sparse);
+
+    // A class keyed by the local row number would incorrectly refer to
+    // request 1 here. Replay must identify the actual high-bit request.
+    let mut changed = sparse.clone();
+    changed["classes"][key]["members"][1] = json!(2);
+    fs::write(file, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let error = run(root, &replay, 2);
+    assert!(error
+        .as_str()
+        .unwrap()
+        .contains(&format!("feature request {} ", high + 1)));
+    retain("sparse.json", || {
+        json!({
+            "command": CERTIFY, "selection": args, "replay": replay, "exit_code": 1,
+            "partition": sparse,
+            "replayed_sha256": contracts_schema::canonical_json_sha256(&warm).unwrap(),
+            "renumbered_member": {"exit_code": 2, "diagnostic": error},
+        })
+    });
 }
 
 #[test]

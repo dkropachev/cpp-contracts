@@ -310,6 +310,20 @@ fn build_test_feature_space() -> FeatureSpace {
 }
 
 #[test]
+fn raw_request_indices_match_certification_order() {
+    let space = build_test_feature_space();
+    let all = enumerate_requests(&space, false);
+    for (index, row) in all.iter().enumerate() {
+        assert_eq!(space.request_at(index).as_ref(), Some(row));
+        assert_eq!(row.defaults, index % 2 == 1);
+        for (i, axis) in space.axes.iter().enumerate() {
+            assert_eq!(row.features.contains(axis), index & (2 << i) != 0);
+        }
+    }
+    assert_eq!(space.request_at(space.requests), None);
+}
+
+#[test]
 fn feature_185_partition_and_equivalence_justification_positive_and_negative() {
     let space = build_test_feature_space();
     // Stable axes: driver-core/default, driver-core/full, driver-core/std, driver-tls/openssl (4 axes)

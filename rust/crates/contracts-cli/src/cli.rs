@@ -392,6 +392,10 @@ pub enum FeaturesCommand {
         /// Bound the number of raw requests to build. Omitted requests remain uncovered.
         #[arg(long)]
         max_requests: Option<usize>,
+
+        /// Select zero-based raw request indices, repeated or comma-separated.
+        #[arg(long, value_delimiter = ',', conflicts_with = "max_requests")]
+        request_index: Vec<usize>,
     },
 
     /// Reconcile a complete set of Cargo feature shards against the workspace

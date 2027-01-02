@@ -49,8 +49,29 @@ The checker keeps a conservative denominator. Declared incompatibilities,
 failed builds and unknown combinations cannot remove requests. If the raw
 count exceeds `max_builds_per_profile`, the command first reports the full
 gap without compiling any request. Use `--max-requests 2` to check a bounded
-prefix within that budget, starting with defaults off and on. Repeat the
-same bound when replaying that evidence.
+prefix within that budget, starting with defaults off and on.
+
+Use `--request-index` to check specific combinations anywhere in the
+declared space. Read the ordered list in `universe.axes` from the JSON
+report. Bit 0 enables Cargo defaults. Bit `i + 1` enables the feature at
+zero-based position `i` in that list. For a workspace with at least
+three axes, requests 8 and 9 enable the third axis without and with
+defaults. The following commands also check the empty request.
+
+```sh
+contracts --format json --output build/selected features certify --profile rust-dev \
+  --request-index 8,9 --request-index 0
+contracts --format json features certify --profile rust-dev \
+  --request-index 0,8,9 --expected build/selected/feature-partition.json
+```
+
+Both runs return 1 if the selection leaves a gap. The verifier sorts
+the indices and rejects duplicates, out-of-range indices, selections
+over the build budget and combinations with `--max-requests`. Each row's
+`index`, the class representative and member IDs refer to the full space.
+Only the selected rows appear in `requests`. Check the universe again
+when the dependency graph changes. Replay requires the same selection
+and universe. Regenerate older certificates that lack request indices.
 
 For each examined selection the command builds from scratch with pinned
 Cargo and a fresh rustc extraction. The report records the invocation,
@@ -74,6 +95,19 @@ build stops enumeration and leaves that selection and the rest uncovered.
 The per-class scorecard tracks adequacy and executable preservation
 separately. Neither artifact identity nor configuration coverage grants
 those claims or supplies independent human approval.
+
+The `rust-replay` CI artifact contains two compiler-backed checks in
+`rust-inventory`. In `partition.json`, four requests form two classes.
+The recorded replays reject a nested code change, a transitive feature
+change and a missing class. In `sparse.json`, three requests exercise
+both ends of a 47-bit space. The replay rejects a member renumbered
+to its position in the output. Each file retains the compiled witnesses,
+replay digest, arguments and rejection diagnostics for its test workspace.
+
+In Rust, `FeatureSpace::request_at(index)` selects the same
+request without materializing earlier rows. Full enumeration with
+`enumerate_requests(space, false)` now follows this order too. Recompute
+old numeric positions that used the highest bit for defaults.
 
 ## Enumerate requests
 

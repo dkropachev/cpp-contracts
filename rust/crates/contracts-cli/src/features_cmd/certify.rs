@@ -32,18 +32,40 @@ struct Context<'a> {
     check_warm: bool,
 }
 
-// Interleave both settings of defaults even on a bounded run. Never allocate
-// the entire power set or shrink the denominator to the scheduler's budget.
-fn request(space: &FeatureSpace, index: usize) -> FeatureRequest {
-    FeatureRequest {
-        defaults: index & 1 != 0,
-        features: space
-            .axes
-            .iter()
-            .enumerate()
-            .filter_map(|(bit, axis)| (index & (2usize << bit) != 0).then_some(axis.clone()))
-            .collect(),
+// Validate the entire selection before the first build. The prefix stays
+// lazy even for a very large budget. Sparse runs only store requested indices.
+fn request_indices(
+    total: usize,
+    max: usize,
+    limit: Option<usize>,
+    selected: &[usize],
+) -> Result<impl Iterator<Item = usize>, String> {
+    let prefix = if selected.is_empty() {
+        // Avoid starting a partial run unless the caller explicitly asks.
+        limit
+            .unwrap_or(if total <= max { total } else { 0 })
+            .min(total)
+    } else {
+        0
+    };
+    let count = prefix + selected.len();
+    if count > max {
+        return Err(format!(
+            "requested {count} builds exceed max_builds_per_profile={max}"
+        ));
     }
+    let mut sparse = BTreeSet::new();
+    for &index in selected {
+        if index >= total {
+            return Err(format!(
+                "feature request index {index} is out of range for {total} raw requests"
+            ));
+        }
+        if !sparse.insert(index) {
+            return Err(format!("duplicate feature request index {index}"));
+        }
+    }
+    Ok((0..prefix).chain(sparse))
 }
 
 #[derive(Serialize)]
@@ -153,6 +175,51 @@ impl Context<'_> {
     }
 }
 
+// Report omissions by raw index before considering positions. Losing one
+// request must not blame every subsequent row or its class representative.
+fn index_changes(
+    expected: &Value,
+    actual: &Value,
+    index: fn(&Value) -> Option<u64>,
+) -> Option<String> {
+    let old = expected.as_array().map(Vec::as_slice).unwrap_or_default();
+    let live = actual.as_array()?.as_slice();
+    if old.iter().map(index).eq(live.iter().map(index)) {
+        return None;
+    }
+    let mut saved = BTreeSet::new();
+    let mut changes = Vec::new();
+    for (position, row) in old.iter().enumerate() {
+        let Some(i) = index(row) else {
+            changes.push(format!(
+                "invalid saved request index at position {position}"
+            ));
+            continue;
+        };
+        if !saved.insert(i) {
+            changes.push(format!("feature request {i} repeated in saved evidence"));
+        }
+    }
+    for i in live.iter().filter_map(index) {
+        if !saved.remove(&i) {
+            changes.push(format!("feature request {i} missing from saved evidence"));
+        }
+    }
+    changes.extend(
+        saved
+            .into_iter()
+            .map(|i| format!("feature request {i} missing from replay")),
+    );
+    if changes.is_empty() {
+        for (a, b) in old.iter().zip(live) {
+            if index(a) != index(b) {
+                changes.push(format!("feature request {} reordered", index(b)?));
+            }
+        }
+    }
+    Some(changes.join(", "))
+}
+
 fn compare(expected: &Value, actual: &Value) -> Result<(), String> {
     if actual == expected {
         return Ok(());
@@ -160,17 +227,33 @@ fn compare(expected: &Value, actual: &Value) -> Result<(), String> {
     let requests = actual["requests"]
         .as_array()
         .ok_or("missing request inventory")?;
-    for (index, request) in requests.iter().enumerate() {
+    if let Some(changes) = index_changes(&expected["requests"], &actual["requests"], |r| {
+        r["index"].as_u64()
+    }) {
+        return Err(format!("different class witness inventory: {changes}"));
+    }
+    let mut checked = BTreeSet::new();
+    for (position, request) in requests.iter().enumerate() {
+        let index = request["index"].as_u64().ok_or("missing request index")?;
         let key = request["class"].as_str().ok_or("missing request class")?;
-        if expected["requests"][index] != *request
-            || expected["classes"][key] != actual["classes"][key]
-        {
-            let affected = actual["classes"][key]["witness"]["receipt"]["verdicts"]
+        let old = &expected["classes"][key];
+        let live = &actual["classes"][key];
+        if expected["requests"][position] != *request || (checked.insert(key) && old != live) {
+            let affected = live["witness"]["receipt"]["verdicts"]
                 .as_array()
                 .ok_or("missing obligations")?
                 .iter()
                 .filter_map(|v| v["qualified_name"].as_str())
                 .collect::<Vec<_>>();
+            // Changed code can move a request to a new class without
+            // removing the request from the saved inventory.
+            if old.is_object() && expected["requests"][position] == *request {
+                if let Some(changes) =
+                    index_changes(&old["members"], &live["members"], Value::as_u64)
+                {
+                    return Err(format!("class witness {key} for {affected:?}: {changes}"));
+                }
+            }
             return Err(format!(
                 "feature request {index} ({}) has missing or changed class witness {key} for {affected:?}",
                 request["selection"]
@@ -186,6 +269,7 @@ pub(super) fn run(
     name: &str,
     expected: Option<&Path>,
     limit: Option<usize>,
+    selected: &[usize],
     out: &mut impl Write,
 ) -> Result<bool, String> {
     let config = load_config_optional(cli, root)?
@@ -228,21 +312,13 @@ pub(super) fn run(
             ));
         }
     }
-    let max = settings.max_builds_per_profile;
-    // Do not accidentally run dozens of whole-workspace builds when a
-    // complete partition is already known to exceed the budget.
-    let count = limit
-        .unwrap_or(if space.requests <= max {
-            space.requests
-        } else {
-            0
-        })
-        .min(space.requests);
-    if count > max {
-        return Err(format!(
-            "requested {count} builds exceed max_builds_per_profile={max}"
-        ));
-    }
+    let mut indices = request_indices(
+        space.requests,
+        settings.max_builds_per_profile,
+        limit,
+        selected,
+    )?
+    .peekable();
     let mut requests = Vec::new();
     let mut classes: BTreeMap<String, Class> = BTreeMap::new();
     let mut direct = 0usize;
@@ -256,7 +332,7 @@ pub(super) fn run(
             .map_err(|e| format!("cannot resolve source root {source}: {e}"))?;
         unseen.insert(source.clone(), path);
     }
-    if count > 0 {
+    if indices.peek().is_some() {
         let path = resolve_rust_driver_binary(None, root)?;
         let driver = PinnedDriver::locate_and_pin(&path, None).map_err(|e| e.to_string())?;
         let mut env = verify_driver_toolchain_match(&driver, &tc).map_err(|e| e.to_string())?;
@@ -290,8 +366,10 @@ pub(super) fn run(
             scratch_name: format!("contracts-features-{}", digest(&(root, name))?),
             check_warm: expected.is_some(),
         };
-        for index in 0..count {
-            let selection = request(space, index);
+        for index in indices {
+            let selection = space
+                .request_at(index)
+                .ok_or_else(|| format!("missing feature request {index}"))?;
             let (status, witness, invocation) =
                 match context.witness(name, &selection, &make_engine()?, &mut unseen) {
                     Ok(result) => result,
@@ -301,9 +379,10 @@ pub(super) fn run(
                     }
                 };
             let key = digest(&witness)?;
-            requests.push(
-                json!({"selection":selection,"class":key, "status":status,"invocation":invocation}),
-            );
+            requests.push(json!({
+                "index": index, "selection": selection, "class": key,
+                "status": status, "invocation": invocation,
+            }));
             match classes.entry(key) {
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     if entry.get().witness != witness {
@@ -375,4 +454,92 @@ pub(super) fn run(
         return Err(error);
     }
     Ok(complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::Commands;
+    use clap::Parser;
+
+    #[test]
+    fn sparse_indices_are_canonical_and_exclude_a_prefix() {
+        let args = [
+            "contracts",
+            "features",
+            "certify",
+            "--profile",
+            "dev",
+            "--request-index",
+            "7,0",
+            "--request-index",
+            "3",
+        ];
+        let Commands::Features(FeaturesArgs {
+            command: FeaturesCommand::Certify { request_index, .. },
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected features certify");
+        };
+        assert!(request_indices(8, 3, None, &request_index)
+            .unwrap()
+            .eq([0, 3, 7]));
+        let conflict = Cli::try_parse_from(args.into_iter().chain(["--max-requests", "1"]));
+        assert_eq!(
+            conflict.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
+    fn validate_before_enumerating_requests() {
+        assert!(request_indices(8, 3, None, &[1, 2, 1]).is_err());
+        assert!(request_indices(8, 3, None, &[1, 8]).is_err());
+        assert!(request_indices(8, 2, None, &[1, 2, 3]).is_err());
+        assert!(request_indices(8, 2, None, &[]).unwrap().next().is_none());
+        assert!(request_indices(8, 2, Some(2), &[]).unwrap().eq([0, 1]));
+        assert!(request_indices(8, 8, Some(usize::MAX), &[])
+            .unwrap()
+            .eq(0..8));
+        assert!(request_indices(usize::MAX, 2, Some(usize::MAX), &[]).is_err());
+        let high = usize::MAX - 1;
+        assert!(request_indices(usize::MAX, 2, None, &[high, 0])
+            .unwrap()
+            .eq([0, high]));
+    }
+
+    #[test]
+    fn mismatch_names_missing_or_reordered_raw_requests() {
+        let rows = |indices: &[u64]| {
+            let requests: Vec<_> = indices.iter().map(|i| json!({"index": i})).collect();
+            json!({"requests": requests})
+        };
+        let full = rows(&[0, 8, 12]);
+        let short = rows(&[0, 12]);
+        for (saved, live) in [(&full, &short), (&short, &full)] {
+            let error = compare(saved, live).unwrap_err();
+            assert!(error.contains("feature request 8 "), "{error}");
+            assert!(!error.contains("feature request 12 "), "{error}");
+        }
+        let error = compare(&rows(&[0, 12, 8]), &full).unwrap_err();
+        assert!(error.contains("feature request 8 reordered"), "{error}");
+        assert!(error.contains("feature request 12 reordered"), "{error}");
+    }
+
+    #[test]
+    fn mismatch_names_the_changed_class_member() {
+        let high = 1u64 << 46;
+        let mut saved = json!([high, high + 1]);
+        let live = saved.clone();
+        saved[1] = json!(1);
+        let error = index_changes(&saved, &live, Value::as_u64).unwrap();
+        assert!(
+            error.contains(&format!("feature request {} ", high + 1)),
+            "{error}"
+        );
+        assert!(
+            !error.contains(&format!("feature request {high} ")),
+            "{error}"
+        );
+    }
 }

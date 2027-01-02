@@ -267,6 +267,8 @@ jobs:
                       --test rust_replay --test rust_call_closure --test rust_specializations --test rust_feature_partition --test rust_memory -- --ignored
                   test -s /workspace/build/ci/proof/rust-inventory/inventory.json
                   test -s /workspace/build/ci/proof/rust-inventory/limits.json
+                  test -s /workspace/build/ci/proof/rust-inventory/partition.json
+                  test -s /workspace/build/ci/proof/rust-inventory/sparse.json
                   ;;
                 rust-protocols)
                   RUSTC_RECEIPT_DRIVER=/workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
