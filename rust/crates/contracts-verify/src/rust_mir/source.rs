@@ -836,6 +836,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 pub struct LibraryReplay {
     observations: std::collections::BTreeMap<String, CompilerItem>,
     scalars: std::collections::BTreeMap<String, contracts_frontend_rust::SharedVerificationUnit>,
+    transactions: std::collections::BTreeMap<String, super::functional::Rollback>,
     nested: nested::NestedProofs,
     receipt: VerificationReceipt,
     registry_sha256: String,
@@ -849,9 +850,11 @@ impl LibraryReplay {
     ) -> Result<Self, VerifyError> {
         let mut verdicts = Vec::new();
         let mut scalars = std::collections::BTreeMap::new();
+        let mut transactions = std::collections::BTreeMap::new();
         let mut observations = std::collections::BTreeMap::new();
         let nested = Mutex::new(nested::NestedProofs::default());
         for unit in units {
+            let inputs = CacheInputs::new(unit);
             for item in &unit.extraction.compiler_items {
                 if !item.observed() {
                     continue;
@@ -870,16 +873,53 @@ impl LibraryReplay {
                 }
             }
             for def in &unit.units {
+                let raw = unit.extraction.functions.get(def.function_index).ok_or_else(|| {
+                    VerifyError::RustMir(format!("missing function {}", def.id))
+                })?;
                 if let Translation::Shared { unit: scalar } = &def.translation {
-                    if matches!(
-                        scalar.return_type,
-                        contracts_frontend_rust::SharedType::Bool { .. }
-                    ) && scalars
-                        .insert(def.id.clone(), scalar.as_ref().clone())
-                        .is_some()
+                    // A lowered projection or erased parameter does not describe
+                    // the actual set of machine arguments at a call boundary.
+                    if !raw.projections.is_empty() || raw.parameters.len() != scalar.parameters.len()
+                        || !matches!(scalar.return_type,
+                            contracts_frontend_rust::SharedType::Bool { .. }
+                            | contracts_frontend_rust::SharedType::Integer {
+                                bits: 8 | 16 | 32 | 64, signed: false, ..
+                            })
                     {
+                        continue;
+                    }
+                    // Keep the original, nonce-bound extraction for verification.
+                    // A scratch build path can change the entire crate hash.
+                    // Use the same definition and dependency digest as fresh
+                    // cache lookups, including exact external providers.
+                    let mut observed = scalar.as_ref().clone();
+                    super::cache::normalize_scalar(&mut observed, def, unit, raw)?;
+                    observed.lifetime_extensions.insert(
+                        "rustc_function_sha256".into(),
+                        serde_json::Value::String(inputs.digest(def.function_index)?),
+                    );
+                    if raw.parameters.len() == 2
+                        && matches!(scalar.return_type, contracts_frontend_rust::SharedType::Bool { .. })
+                    {
+                        if let Some(program) = super::progress::termination::project(raw, None)
+                            .and_then(|mut p| p.files.remove("src/Lib.antt"))
+                        {
+                            observed.lifetime_extensions.insert(
+                                "rustc_returns_sha256".into(),
+                                serde_json::Value::String(contracts_schema::sha256_bytes(program.as_bytes())),
+                            );
+                        }
+                    }
+                    if scalars.insert(def.id.clone(), observed.seal()?).is_some() {
                         return Err(VerifyError::RustMir(format!(
                             "duplicate scalar target {}",
+                            def.id
+                        )));
+                    }
+                } else if let Some(tx) = super::functional::Rollback::capture(raw, def)? {
+                    if transactions.insert(def.id.clone(), tx).is_some() {
+                        return Err(VerifyError::RustMir(format!(
+                            "duplicate transaction {}",
                             def.id
                         )));
                     }
@@ -900,6 +940,7 @@ impl LibraryReplay {
         Ok(Self {
             observations,
             scalars,
+            transactions,
             nested: nested.into_inner().unwrap(),
             receipt,
             registry_sha256: engine.boundary_registry_sha256()?,
@@ -910,10 +951,14 @@ impl LibraryReplay {
         &self.observations
     }
 
-    pub fn boolean_units(
+    pub fn scalar_units(
         &self,
     ) -> &std::collections::BTreeMap<String, contracts_frontend_rust::SharedVerificationUnit> {
         &self.scalars
+    }
+
+    pub fn transaction(&self, target: &str) -> Option<&super::functional::Rollback> {
+        self.transactions.get(target)
     }
 
     pub fn nested_bodies(&self) -> &std::collections::BTreeMap<String, NestedBody> {

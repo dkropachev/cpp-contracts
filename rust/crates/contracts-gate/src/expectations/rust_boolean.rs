@@ -1,4 +1,4 @@
-//! Exhaustive observations of pure Boolean functions from joint rustc builds.
+//! Scalar and transactional observations from joint rustc builds.
 //! The proof of the attached contract must already have passed both kernels.
 use super::*;
 use contracts_frontend_rust::{
@@ -9,7 +9,64 @@ use contracts_frontend_rust::{
 use contracts_schema::{canonical_json_sha256, ProofStatus};
 use contracts_verify::{evaluate_contract_clause, evaluate_shared_expr, expectations::ScalarCheck};
 
-pub(crate) type Units = BTreeMap<String, BTreeMap<String, (SharedVerificationUnit, ProofStatus)>>;
+#[derive(Clone, Debug)]
+pub(crate) struct LiveScalar {
+    pub unit: SharedVerificationUnit,
+    pub status: ProofStatus,
+    pub termination: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveDefinitions {
+    pub inventory: String,
+    pub targets: BTreeMap<String, (String, String, ProofStatus)>,
+    pub scalars: BTreeMap<String, LiveScalar>,
+    pub transactions: BTreeMap<String, contracts_verify::rust_mir::functional::Rollback>,
+}
+
+pub(crate) type Units = BTreeMap<String, LiveDefinitions>;
+
+/// The candidate inventory must not define its own denominator. Include
+/// unannotated and unsupported Rust bodies observed by the compiler too.
+pub(super) fn discover(
+    units: Option<&Units>,
+    candidates: &[Expectation],
+    stage: Stage,
+    out: &mut Assessment,
+) {
+    let Some(units) = units.filter(|_| matches!(stage, Stage::Inventory | Stage::Verify)) else {
+        return;
+    };
+    for (profile, defs) in units {
+        let mut links = BTreeMap::<_, Vec<_>>::new();
+        for e in candidates {
+            let targets = match &e.binding {
+                Binding::RustBoolean { targets, .. }
+                | Binding::RustScalar { targets, .. }
+                | Binding::RustRollback { targets, .. } => targets,
+                _ => continue,
+            };
+            if let Some(id) = targets.get(profile) {
+                links.entry(id).or_default().push(&e.id);
+            }
+        }
+        for (target, (name, file, status)) in &defs.targets {
+            let related = links.get(target).map_or(&[][..], Vec::as_slice);
+            let available =
+                defs.scalars.contains_key(target) || defs.transactions.contains_key(target);
+            out.discovered.push(json!({
+                "kind":"rust-definition","profile":profile,"target":target,
+                "qualified_name":name,"source":file,"source_status":status,
+                "inventory_sha256":defs.inventory,"related_expectations":related,
+                "has_checked_input":available
+            }));
+            if stage == Stage::Verify && related.is_empty() {
+                out.gaps
+                    .push(format!("{profile} {target} {name} has no Rust expectation"));
+            }
+        }
+    }
+}
 
 /// Replacing each distinct integer by its rank preserves every accepted
 /// integer comparison, and therefore every Boolean expression built from
@@ -206,22 +263,56 @@ pub(super) fn check(
     mutate: bool,
     table: Option<&contracts_schema::config::RustPredicateTable>,
 ) -> Result<(ScalarCheck, bool, usize, usize), String> {
-    let Binding::RustBoolean {
-        source,
-        qualified_name,
-        parameters,
-        targets,
-    } = &e.binding
-    else {
-        return Err("missing Rust binding".into());
+    let definitions = units.and_then(|all| all.get(profile))
+        .ok_or("requires a passing live Rust library proof of the exact Boolean or integer definition or transaction")?;
+    let inventory = &definitions.inventory;
+    if let Binding::RustRollback { targets, .. } = &e.binding {
+        if table.is_some() {
+            return Err("a rollback binding cannot replace a required Boolean table".into());
+        }
+        let target = targets
+            .get(profile)
+            .ok_or("missing reviewed rustc identity")?;
+        let tx = definitions.transactions.get(target).ok_or_else(|| {
+            format!("requires checked Rust rollback and termination proofs for {target}")
+        })?;
+        let checked = tx.verify(root, e, profile, inventory, prove, mutate)?;
+        let controls = if mutate { 2 } else { 0 };
+        return Ok((checked, false, controls, controls));
+    }
+    let (source, qualified_name, parameters, targets, activation) = match &e.binding {
+        Binding::RustBoolean {
+            source,
+            qualified_name,
+            parameters,
+            targets,
+        } => (source, qualified_name, parameters, targets, None),
+        Binding::RustScalar {
+            source,
+            qualified_name,
+            parameters,
+            targets,
+            activation,
+            ..
+        } => (
+            source,
+            qualified_name,
+            parameters,
+            targets,
+            Some(activation),
+        ),
+        _ => return Err("missing Rust binding".into()),
     };
     let target = targets
         .get(profile)
         .ok_or("missing reviewed rustc identity")?;
-    let (unit, status) = units
-        .and_then(|all| all.get(profile))
-        .and_then(|m| m.get(target))
-        .ok_or("requires a passing live Rust library proof of the exact Boolean definition")?;
+    let LiveScalar {
+        unit,
+        status,
+        termination,
+    } = definitions.scalars.get(target).ok_or(
+        "requires a passing live Rust library proof of the exact Boolean or integer definition",
+    )?;
     unit.validate().map_err(|e| e.to_string())?;
     let body = unit.body.as_ref().ok_or("missing Rust body")?;
     let mut zero = false;
@@ -229,10 +320,16 @@ pub(super) fn check(
         || unit.id != *target
         || unit.qualified_name != *qualified_name
         || unit.source.begin.file != *source
+        || unit.parameters.iter().any(|p| match &p.ty {
+            SharedType::Bool { .. } => p.source_type != "bool",
+            SharedType::Integer {
+                source_type: Some(ty),
+                ..
+            } => ty != &p.source_type,
+            _ => true,
+        })
         || parameters.len() > 10
         || !unit.parameters.iter().map(|p| &p.name).eq(parameters)
-        || !matches!(unit.return_type, SharedType::Bool { .. })
-        || !boolean_body(body, &mut zero)
         || !unit.contract.modifies.is_empty()
         || !unit.contract.invariants.is_empty()
         || !unit.contract.assumptions.is_empty()
@@ -249,6 +346,60 @@ pub(super) fn check(
         .is_some_and(|text| contracts_schema::sha256_bytes(text) == unit.source_sha256)
     {
         return Err("Rust source bytes changed or declaration span is not direct".into());
+    }
+    let response = matches!(
+        e.binding,
+        Binding::RustScalar {
+            response: Some(_),
+            ..
+        }
+    );
+    let conditional =
+        *status == ProofStatus::Conditional || !unit.contract.requires.is_empty() || response;
+    let check = |inputs| {
+        use contracts_verify::shared_scalar::expectation::{verify, Build};
+        verify(
+            unit,
+            e,
+            Build {
+                profile,
+                inventory,
+                termination: termination.as_deref(),
+            },
+            inputs,
+            prove,
+            mutate,
+        )
+    };
+    if let Some(activation) = activation {
+        if table.is_some() {
+            return Err("a scalar binding cannot replace a required Boolean table".into());
+        }
+        let inputs = activation
+            .iter()
+            .map(|(k, v)| (k.clone(), i128::from(*v)))
+            .collect();
+        let obs = check(&inputs)?;
+        let verified = obs.witnesses_proved;
+        let result = ScalarCheck {
+            satisfiable: verified,
+            non_vacuous: verified,
+            implication_proved: obs.implication_proved,
+            source_proved: prove,
+            gaps: obs.gaps,
+            evidence: json!({"target":target,"source_sha256":unit.source_sha256,
+                "status":status, "contract":unit.contract, "observation":obs.evidence}),
+            ..Default::default()
+        };
+        return Ok((
+            result,
+            conditional,
+            usize::from(mutate) * (1 + usize::from(response)),
+            usize::from(obs.mutation_detected) + usize::from(obs.transition_detected),
+        ));
+    }
+    if !matches!(unit.return_type, SharedType::Bool { .. }) || !boolean_body(body, &mut zero) {
+        return Err("unsupported Rust Boolean body".into());
     }
     let types = ContractTypeEnv::from_shared_signature(&unit.parameters, &unit.return_type, None)
         .map_err(|err| err.to_string())?;
@@ -270,7 +421,7 @@ pub(super) fn check(
     let mut rows = vec![];
     let mut controls = vec![];
     let mut detected = 0;
-    let mut non_vacuous = false;
+    let mut witness = None;
     let domain = Inputs::new(&unit.parameters)?;
     if let Some(table) = table {
         if domain.integers != table.integer_rank_parameters || zero != table.zero_anchored {
@@ -330,7 +481,9 @@ pub(super) fn check(
         if table.is_some() && !seen.insert(env.clone()) {
             return Err(format!("duplicate table input {env:?}"));
         }
-        non_vacuous |= rejected;
+        if rejected && witness.is_none() {
+            witness = Some(env.clone());
+        }
         rows.push(json!({"input":env,"result":actual}));
         if mutate {
             // Each possible single-row change in the triggered truth table
@@ -342,9 +495,7 @@ pub(super) fn check(
     if rows.is_empty() {
         return Err("unreachable Rust trigger".into());
     }
-    if !non_vacuous {
-        return Err("vacuous Rust observation".into());
-    }
+    let witness = witness.ok_or("vacuous Rust observation")?;
     if let Some(table) = table {
         if rows.len() != table.rows || controls.len() != table.rows {
             return Err(format!(
@@ -357,21 +508,18 @@ pub(super) fn check(
     }
     let body_hash = canonical_json_sha256(body).map_err(|err| err.to_string())?;
     let required = controls.len();
+    let obs = check(&witness)?;
     let check = ScalarCheck {
-        satisfiable: true,
-        non_vacuous,
-        implication_proved: prove,
+        satisfiable: obs.witnesses_proved,
+        non_vacuous: obs.witnesses_proved,
+        implication_proved: obs.implication_proved,
         source_proved: prove,
-        evidence: json!({"target":target,"source_sha256":unit.source_sha256,"body_sha256":body_hash,
+        gaps: obs.gaps,
+        evidence: json!({"observation":obs.evidence, "target":target,"source_sha256":unit.source_sha256,"body_sha256":body_hash,
             "status":status, "contract":unit.contract, "integer_rank_parameters":domain.integers, "zero_anchored":zero, "rows":rows,"single_row_controls":controls}),
         ..Default::default()
     };
-    Ok((
-        check,
-        *status == ProofStatus::Conditional,
-        required,
-        detected,
-    ))
+    Ok((check, conditional, required, detected))
 }
 
 #[cfg(test)]

@@ -16,6 +16,26 @@ pub(super) struct LiveProofs {
     pub(super) nested: BTreeMap<String, BTreeMap<String, NestedBody>>,
 }
 
+// The theorem name is shared by every synchronous function. Check its
+// generated graph against this exact definition before admitting a response.
+fn scalar_termination(
+    unit: &contracts_frontend_rust::SharedVerificationUnit,
+    verdict: &TargetVerdict,
+) -> Option<String> {
+    let input = unit
+        .lifetime_extensions
+        .get("rustc_returns_sha256")?
+        .as_str()?;
+    let receipt = verdict.conjunct_receipts.iter().find(|r| {
+        r.dual_kernel.terminal_passed
+            && r.dual_kernel.shown_theorems == ["obligations.mir_cfg_returns"]
+            && r.input_digests
+                .get("src/Lib.antt")
+                .is_some_and(|digest| digest == input)
+    })?;
+    Some(receipt.receipt_sha256.clone())
+}
+
 impl CoverageGateRequest {
     pub fn assess_rust_expectations(
         &self,
@@ -89,10 +109,28 @@ impl CoverageGateRequest {
                     "invalid Rust replay for {pid}"
                 )));
             }
-            let mut scalar_units = BTreeMap::new();
+            let mut definitions = crate::expectations::rust_boolean::LiveDefinitions {
+                inventory: inventory.fingerprint.clone(),
+                ..Default::default()
+            };
             let mut functions = Vec::new();
             let mut terminating = BTreeSet::new();
             for verdict in &receipt.verdicts {
+                let observed = (
+                    verdict.qualified_name.clone(),
+                    verdict.source_file.clone(),
+                    verdict.proof_status,
+                );
+                if definitions
+                    .targets
+                    .insert(verdict.target_id.clone(), observed)
+                    .is_some()
+                {
+                    return Err(GateError::Integrity(format!(
+                        "duplicate Rust target {}",
+                        verdict.target_id
+                    )));
+                }
                 if verdict.proof_status.is_discharged()
                     && !verdict.antt_receipt.as_ref().is_some_and(|r| {
                         r.dual_kernel.terminal_passed && !r.allow_axioms_used && !r.allow_holes_used
@@ -120,7 +158,7 @@ impl CoverageGateRequest {
                     )
                     && verdict.unlowered_clause_count == 0
                 {
-                    if let Some(unit) = proof.boolean_units().get(&verdict.target_id) {
+                    if let Some(unit) = proof.scalar_units().get(&verdict.target_id) {
                         if unit.qualified_name != verdict.qualified_name
                             || unit.source.begin.file != verdict.source_file
                         {
@@ -128,10 +166,25 @@ impl CoverageGateRequest {
                                 "Rust scalar identity mismatch".into(),
                             ));
                         }
-                        scalar_units.insert(
+                        definitions.scalars.insert(
                             verdict.target_id.clone(),
-                            (unit.clone(), verdict.proof_status),
+                            crate::expectations::rust_boolean::LiveScalar {
+                                unit: unit.clone(),
+                                status: verdict.proof_status,
+                                termination: if terminating.contains(&verdict.target_id) {
+                                    scalar_termination(unit, verdict)
+                                } else {
+                                    None
+                                },
+                            },
                         );
+                    } else if let Some(tx) = proof
+                        .transaction(&verdict.target_id)
+                        .filter(|tx| tx.checked(verdict))
+                    {
+                        definitions
+                            .transactions
+                            .insert(verdict.target_id.clone(), tx.clone());
                     }
                 }
                 functions.push(project(verdict, &registry));
@@ -170,7 +223,7 @@ impl CoverageGateRequest {
             let (items, slots) = declarations(coverage, &registry, &owners, &proof)?;
             observations.insert(pid.clone(), items);
             interfaces.insert(pid.clone(), slots);
-            scalars.insert(pid.clone(), scalar_units);
+            scalars.insert(pid.clone(), definitions);
             nested.insert(pid.clone(), children);
             termination.insert(pid.clone(), terminating);
             profiles.push(ProfileReportInput {

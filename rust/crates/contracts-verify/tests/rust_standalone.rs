@@ -262,6 +262,51 @@ impl Config {
 
 #[test]
 #[ignore = "requires RUSTC_RECEIPT_DRIVER and both AnTT kernels"]
+fn scalar_observations_track_the_body_across_fresh_build_directories() {
+    use contracts_verify::rust_mir::source::LibraryReplay;
+    let bin = std::env::var("RUSTC_RECEIPT_DRIVER").unwrap();
+    let pinned = PinnedDriver::locate_and_pin(Path::new(&bin), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("build.rs"), "fn main() {}").unwrap();
+    let source = r#"
+pub const BUILD_PATH: &str = env!("OUT_DIR");
+#[cpp_contracts_macros::contract(ensures(result == (a && b)))]
+pub fn both(a: bool, b: bool) -> bool { a && b }
+"#;
+    let mut cfg = test_crate(root, source);
+    let engine = VerificationEngine::new(AnTTRunner::new(AnTTToolchain::discover().unwrap()));
+    let mut observe = |run: &str| {
+        cfg.target_dir = root.join(run);
+        let plan = build_driver_plan(
+            &cfg,
+            pinned.clone(),
+            root.join(format!("{run}.json")),
+            generate_random_nonce().unwrap(),
+        )
+        .unwrap();
+        let report = execute_driver_plan(&plan, "dev").unwrap();
+        let provider = report.extraction.functions[0].mir_safety["provider_hash"].clone();
+        let proof = LibraryReplay::run(&[report], &engine, "rust-dev").unwrap();
+        assert_eq!(proof.receipt().proved_count, 1);
+        assert_eq!(proof.scalar_units().len(), 1);
+        let unit = proof.scalar_units().values().next().unwrap();
+        (provider, unit.fingerprint.clone())
+    };
+    let (before, original) = observe("first");
+    let (after, repeat) = observe("second");
+    assert_ne!(before, after);
+    assert_eq!(original, repeat);
+    fs::write(
+        root.join("src/lib.rs"),
+        source.replace("{ a && b }", "{ b && a }"),
+    )
+    .unwrap();
+    assert_ne!(original, observe("edited").1);
+}
+
+#[test]
+#[ignore = "requires RUSTC_RECEIPT_DRIVER and both AnTT kernels"]
 fn fresh_scalar_extractions_reuse_only_unchanged_proofs() {
     let bin = std::env::var("RUSTC_RECEIPT_DRIVER").unwrap();
     let pinned = PinnedDriver::locate_and_pin(Path::new(&bin), None).unwrap();

@@ -388,6 +388,13 @@ pub(crate) fn assess_inputs(
     if stage == Stage::Inventory || (present && configured) {
         let text = live.read_input(root, "contracts.toml")?;
         let config = contracts_schema::parse_config_str(&text).map_err(|e| e.to_string())?;
+        if stage == Stage::Verify
+            && rust.is_none()
+            && config.project.language == contracts_schema::ProjectLanguage::Rust
+        {
+            out.gaps
+                .push("missing live Rust library scope for expectation verification".into());
+        }
         if profiles
             .iter()
             .any(|(id, cfg)| config.profiles.get(id) != Some(cfg))
@@ -449,6 +456,7 @@ pub(crate) fn assess_inputs(
         None
     };
     if !present {
+        rust_boolean::discover(rust, &[], stage, &mut out);
         out.gaps.push("missing expectation inventory".into());
         out.adequacy.stale_approvals = out.adequacy.accepted;
         inputs.verify_live()?;
@@ -526,6 +534,7 @@ pub(crate) fn assess_inputs(
         item["related_expectations"] = json!(related);
         item["unmatched_profiles"] = json!(unmatched);
     }
+    rust_boolean::discover(rust, &inv.expectations, stage, &mut out);
     let m = &mut out.adequacy;
     m.candidates = inv.expectations.len();
     let conflicts = contracts_sidecar::expectations::conflicting_transitions(&inv)?;
@@ -754,7 +763,12 @@ pub(crate) fn assess_inputs(
                 if stage == Stage::Approvals {
                     continue;
                 }
-                if matches!(e.binding, Binding::RustBoolean { .. }) {
+                if matches!(
+                    e.binding,
+                    Binding::RustBoolean { .. }
+                        | Binding::RustScalar { .. }
+                        | Binding::RustRollback { .. }
+                ) {
                     match rust_boolean::check(
                         root,
                         rust,
@@ -766,6 +780,9 @@ pub(crate) fn assess_inputs(
                     ) {
                         Ok((mut checked, conditional, required, detected)) => {
                             out.conditional |= conditional;
+                            unsupported |= checked.unsupported;
+                            out.gaps.extend(checked.gaps.iter()
+                                .map(|reason| format!("{} {profile} {reason}", e.id)));
                             m.required_mutations += required;
                             m.detected_mutations += detected;
                             outstanding |= mutate && (required == 0 || required != detected);

@@ -931,11 +931,15 @@ pub struct VerifyArgs {
 #[derive(Debug, Args)]
 pub struct MutateArgs {
     /// Build the ordinary Cargo package, then check the declared cfg variant.
-    #[arg(long, conflicts_with_all = ["suite", "target", "seed"])]
+    #[arg(long, group = "rust_controls", conflicts_with_all = ["suite", "target", "seed"])]
     pub rust_group: Option<String>,
 
+    /// Check declared Rust source edits in an isolated copy of the workspace.
+    #[arg(long, group = "rust_controls", conflicts_with_all = ["suite", "target", "seed"])]
+    pub rust_edits: Option<PathBuf>,
+
     /// Require an earlier Rust control report to equal fresh compiler replay.
-    #[arg(long, requires = "rust_group")]
+    #[arg(long, requires = "rust_controls")]
     pub replay: Option<PathBuf>,
 
     /// Mutation suite name

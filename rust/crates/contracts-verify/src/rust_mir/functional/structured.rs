@@ -57,6 +57,10 @@ impl StructuredObligation {
         }
     }
 
+    pub(super) fn is_transaction(&self) -> bool {
+        matches!(self.kind, Kind::Transaction { .. })
+    }
+
     pub fn checks_exits(&self) -> bool {
         matches!(
             self.kind,

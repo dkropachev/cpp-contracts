@@ -1,6 +1,7 @@
 //! `contracts mutate` — run systematic negative-control mutation suite and fail
 //! closed if ANY mutant survives.
 
+mod edits;
 mod rust;
 
 use contracts_antt::AnTTRunner;
@@ -49,8 +50,13 @@ pub fn build_delegated_mutate_args(
         sub.push(map_path_to_container(out_path, repo_root, "--output")?);
     }
     sub.push("mutate".to_string());
-    if let Some(group) = &args.rust_group {
-        sub.extend(["--rust-group".into(), group.clone()]);
+    if args.rust_group.is_some() || args.rust_edits.is_some() {
+        if let Some(group) = &args.rust_group {
+            sub.extend(["--rust-group".into(), group.clone()]);
+        }
+        if let Some(path) = &args.rust_edits {
+            sub.extend(["--rust-edits".into(), map_path_to_container(path, repo_root, "--rust-edits")?]);
+        }
         if let Some(path) = &args.replay {
             sub.extend(["--replay".into(), map_path_to_container(path, repo_root, "--replay")?]);
         }
@@ -170,12 +176,17 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    if let Some(group) = &args.rust_group {
-        return match rust::run(cli, args, &root, group, &toolchain, out) {
+    let control = if let Some(path) = &args.rust_edits {
+        Some(edits::run(cli, args, &root, path, &toolchain, out))
+    } else {
+        args.rust_group.as_ref().map(|group| rust::run(cli, args, &root, group, &toolchain, out))
+    };
+    if let Some(result) = control {
+        return match result {
             Ok(true) => ExitCode::Pass,
             Ok(false) => ExitCode::GateFailed,
             Err(reason) => {
-                let _ = writeln!(err, "rust_mutations.{group}: {reason}");
+                let _ = writeln!(err, "Rust mutation controls: {reason}");
                 ExitCode::ToolOrIntegrityError
             }
         };

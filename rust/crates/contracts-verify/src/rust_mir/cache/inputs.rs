@@ -61,7 +61,7 @@ impl<'a> CacheInputs<'a> {
         Self { functions, nodes }
     }
 
-    pub(super) fn digest(&self, root: usize) -> Result<String, VerifyError> {
+    pub(in crate::rust_mir) fn digest(&self, root: usize) -> Result<String, VerifyError> {
         // A set handles recursion without a depth limit. Each node's full
         // compiler record is hashed at most once across parallel requests.
         let mut seen = BTreeSet::new();

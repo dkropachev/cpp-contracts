@@ -2,6 +2,7 @@
 //! and in the MIR switches. Generate one quantified equality, with an open
 //! suffix on the last case. A concrete execution can only *refute* it.
 use super::*;
+pub(super) mod rollback;
 use crate::vc::{ConcreteCounterexample, ConcreteValue, VcKind};
 use contracts_ir::BlockId;
 use serde::Deserialize;
@@ -519,16 +520,19 @@ pub(super) fn plan(
     })
 }
 
-pub(super) fn source(name: &str, equation: &str, depth: usize) -> String {
-    let mut source = format!(
-        "pub mod Structured\n\
-         from Prim.Native.Nat use ℕ\n\
+fn exit_prelude(imports: &str) -> String {
+    format!("pub mod Structured\n\
+         {imports}from Prim.Native.Nat use ℕ\n\
          from std.Bool use Bool, cond, true, false\n\
          from std.Path use refl, ◌≡◌\n\
          from obligations.Structured use Cells, empty, push, within, read_cell, write_cell, remaining\n\n\
-         pub data Exit : Type 0 where\n  ended : Bool → Bool → ℕ → ℕ → Cells → Cells → Exit\n\n\
-         pub {name} : (input : Cells) → (env : ℕ → ℕ) → {equation}\n"
-    );
+         pub data Exit : Type 0 where\n  ended : Bool → Bool → ℕ → ℕ → Cells → Cells → Exit\n\n")
+}
+
+pub(super) fn source(name: &str, equation: &str, depth: usize) -> String {
+    let prelude = exit_prelude("");
+    let mut source =
+        format!("{prelude}pub {name} : (input : Cells) → (env : ℕ → ℕ) → {equation}\n");
     for n in 0..=depth {
         let pattern = cells(
             (0..n).map(|i| format!("x{i}")),

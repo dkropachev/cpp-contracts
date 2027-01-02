@@ -68,6 +68,71 @@ reject() {
     test "$rc" = 2
     grep -F "$reason" failure.log
 }
+# Neither a surviving source edit nor a different definition is evidence.
+mkdir -p build/controls
+cat > build/controls/edits.toml <<PLAN
+schema_version=1
+profile="rust-dev"
+package="policy"
+[[edit]]
+id="expression"
+file="src/lib.rs"
+definition="policy::both"
+target_id="$(jq -er '.verdicts | select(length == 1) | .[0].target_id' workspace.json)"
+before="{a && b}"
+after="{a || b}"
+expect="source"
+PLAN
+edits=("${cli[@]}" mutate --rust-edits build/controls/edits.toml)
+"${edits[@]}" > build/controls/verified.json
+jq -e '.passed and (.controls|length==1) and (.controls[0]|
+  .observed=="violated" and .baseline_receipt==.restored_receipt
+  and .compiler_sha256!=.modified_compiler_sha256)' build/controls/verified.json
+"${edits[@]}" --replay build/controls/verified.json > build/controls/replayed.json
+cmp build/controls/verified.json build/controls/replayed.json
+sed -i 's/after="{a || b}"/after="{b \&\& a}"/' build/controls/edits.toml
+rc=0
+"${edits[@]}" > build/controls/survivor.json || rc=$?
+test "$rc" = 1
+jq -e '(.passed|not) and .controls[0].observed=="proved"' build/controls/survivor.json
+reject 'differs from fresh replay' "${edits[@]}" --replay build/controls/verified.json
+sed -i 's/policy::both/policy::another/' build/controls/edits.toml
+reject 'exactly one compiler-bound definition' "${edits[@]}"
+sed -i 's/before="{a \&\& b}"/before="absent"/' build/controls/edits.toml
+reject 'one unambiguous' "${edits[@]}"
+git diff --exit-code -- src/lib.rs
+# A target-only check would leave this caller conditional even on clean
+# input. Retain the callee proof and invalidate it on the recursive edit.
+cat >> src/lib.rs <<'R'
+#[cpp_contracts_macros::contract(ensures(true))]
+fn next(x: u8) -> u8 { x }
+#[cpp_contracts_macros::contract(ensures(true))]
+pub fn forward(x: u8) -> u8 { next(x) }
+R
+"${cli[@]}" verify --manifest-path "$work/Cargo.toml" --all-targets --cargo-check \
+  --check-error-sources --profile rust-dev > build/controls/caller.json
+cat > build/controls/edits.toml <<PLAN
+schema_version=1
+profile="rust-dev"
+package="policy"
+[[edit]]
+id="caller"
+file="src/lib.rs"
+definition="policy::forward"
+target_id="$(jq -er '.verdicts[]|select(.qualified_name=="policy::forward").target_id' build/controls/caller.json)"
+before="fn next(x: u8) -> u8 { x }"
+after="fn next(x: u8) -> u8 { if x == 0 { x } else { next(x) } }"
+expect="progress"
+recursive_callee="$(jq -er '.verdicts[]|select(.qualified_name=="policy::next").target_id' build/controls/caller.json)"
+PLAN
+"${edits[@]}" > build/controls/caller-edit.json
+jq -e '.passed and (.controls[0]|.baseline=="proved" and .progress.outcome=="unproved"
+  and (.progress.discharged_by_safety|not) and (.original_callee.recursive|not)
+  and .modified_callee.recursive)' build/controls/caller-edit.json
+sed -i 's/next(x) } }/x } }/' build/controls/edits.toml
+reject 'missing compiler evidence for direct call' "${edits[@]}"
+git restore src/lib.rs
+# End isolated edits
 reject 'expected --matrix packages' "${scorecard[@]}"
 printf '\n[profiles.rust-release]\ncargo_profile="release"\n' >>contracts.toml
 reject 'requires certified default builds for profiles' "${scorecard[@]}" --matrix artifact.json
@@ -401,3 +466,137 @@ test "$rc" = 1
 jq -e '.passed == false and any(.failures[]; contains("expected progress violation=true"))' rejected.json
 sed -i 's/-> bool { a }/-> bool { !a }/' src/lib.rs
 reject 'invalid control baseline' "${controls[@]}"
+
+# Exercise independent arithmetic requirements and conditional response on
+# real compiler units. Each negative control has a valid source proof.
+git restore contracts.toml
+sed -i '/^\[rust_checks.expectations/,$d' contracts.toml
+cat >src/lib.rs <<'R'
+#[cpp_contracts_macros::contract(requires(x < 12), ensures(result == x + 1))]
+pub fn step(x: u8) -> u8 { x + 1 }
+#[cpp_contracts_macros::contract(requires(x < 12), ensures(result <= 12))]
+pub fn weaker(x: u8) -> u8 { x + 1 }
+#[cpp_contracts_macros::contract(ensures(result == (waiting && !notify)))]
+pub fn wake(waiting: bool, notify: bool) -> bool { waiting && !notify }
+#[cpp_contracts_macros::contract(ensures(result == waiting))]
+pub fn stuck(waiting: bool, notify: bool) -> bool { waiting }
+R
+printf '%s\n' 'Every count below twelve advances by one.' >counter.md
+printf '%s\n' 'A notification clears a wait. With recurring notifications each wait ends.' >wait.md
+git add src/lib.rs contracts.toml counter.md wait.md
+git -c user.name=test -c user.email=test@example.invalid commit -qm observations
+"${cli[@]}" inventory --driver "$CPP_CONTRACTS_DRIVER_BIN" --workspace-coverage "$work/target.json" >/dev/null
+"${cli[@]}" --output observed.json verify --manifest-path "$work/Cargo.toml" --profile rust-dev \
+    --library-inventory "$work/target.json" --json >/dev/null
+target() {
+    jq -er --arg fn "policy::$1" '.verdicts[] | select(.qualified_name == $fn) | .target_id' observed.json
+}
+cat >contracts/expectations.json <<JSON
+{"repository":"example/demo","expectations":[
+ {"id":"counter","behavior":"Advance by one","profiles":["rust-dev"],"evidence":["counter.md"],
+  "assumptions":[],"trigger":"x <= 11","property":"result == 1 + x","exclusions":[],
+  "binding":{"kind":"rust-scalar","source":"src/lib.rs","qualified_name":"policy::step",
+  "parameters":["x"],"targets":{"rust-dev":"$(target step)"},"activation":{"x":11}},
+  "require_executable":false},
+ {"id":"notification","behavior":"End a wait","profiles":["rust-dev"],"evidence":["wait.md"],
+  "assumptions":[],"trigger":"true","property":"result == (!notify && waiting)","exclusions":[],
+  "binding":{"kind":"rust-scalar","source":"src/lib.rs","qualified_name":"policy::wake",
+  "parameters":["waiting","notify"],"targets":{"rust-dev":"$(target wake)"},
+  "activation":{"waiting":1,"notify":1},"response":{"state":"waiting","recurring":"notify","goal":false}},
+  "require_executable":false}]}
+JSON
+cp contracts/expectations.json original.json
+"${campaign[@]}" >scalars.json || { jq '.assessment.gaps' scalars.json; exit 1; }
+jq -e --slurpfile inventory target.json '
+  def checked: .verdict == "passed" and .dual_kernel.terminal_passed and
+    (.allow_axioms_used or .allow_holes_used | not) and
+    all(.oantt_digests[]; .axioms_count == 0 and .holes_count == 0 and .refused_count == 0);
+  .assessment as $a |
+  $a.gaps == [] and $a.adequacy.approvals == 0 and $a.conditional and
+  $a.adequacy.implication_proved == 2 and $a.adequacy.non_vacuous == 2 and
+  $a.adequacy.required_mutations == 3 and $a.adequacy.detected_mutations == 3 and
+  all($a.results[].profiles["rust-dev"].observation;
+      .inventory_sha256 == $inventory[0].fingerprint and
+      (.witness_receipt | checked) and (.receipt | checked) and (.output_mutation.receipt | checked)) and
+  $a.results[0].profiles["rust-dev"].observation.witness.result == 12 and
+  ($a.results[1].profiles["rust-dev"].observation.response |
+    .recurring == "notify" and (.receipt | checked) and .missing_transition.detected and
+    (.termination_receipt_sha256 | length == 64))' scalars.json
+# Two other rustc definitions have no candidate. Standalone release checks
+# must keep them in scope even though the targeted mutation campaign passes.
+"${cli[@]}" expectations inventory --all-profiles --rust-coverage "$work/target.json" >scope.json
+jq -e --slurpfile live observed.json '
+  [.assessment.discovered[] | select(.kind == "rust-definition")] as $defs |
+  ($defs | map(.target) | sort) == ($live[0].verdicts | map(.target_id) | sort) and
+  ([$defs[] | select(.related_expectations == []) | .qualified_name] | sort)
+    == ["policy::stuck","policy::weaker"]' scope.json
+rc=0
+"${cli[@]}" expectations verify --all-profiles --rust-coverage "$work/target.json" >unapproved.json || rc=$?
+test "$rc" = 1
+jq -e --arg weak "$(target weaker)" --arg stuck "$(target stuck)" '
+  .assessment | .adequacy.approvals == 0 and
+  (.gaps | any(contains($weak) and contains("has no Rust expectation"))) and
+  (.gaps | any(contains($stuck) and contains("has no Rust expectation")))' unapproved.json
+"${campaign[@]}" --replay scalars.json >again.json
+cmp scalars.json again.json
+sed 's/"result":12/"result":10/' scalars.json >altered.json
+reject 'expectations differ from fresh replay' "${campaign[@]}" --replay altered.json
+check_gap '.expectations = [.expectations[0]] | .expectations[0].trigger = "x > 11 && x < 12"' 'does not reach'
+check_gap '.expectations = [.expectations[0]] | .expectations[0].trigger = "x <= 12"' 'trigger domain unproved'
+check_gap '.expectations = [.expectations[0]] | .expectations[0].property = "result <= x + 1"' 'output mutation unproved'
+jq -e '.assessment.adequacy | .implication_proved == 1 and .detected_mutations == 0' rejected.json
+check_gap ".expectations = [.expectations[0]] | .expectations[0].binding |=
+    (.qualified_name = \"policy::weaker\" | .targets[\"rust-dev\"] = \"$(target weaker)\")" 'contract implication unproved'
+jq -e '.assessment.adequacy | .satisfiable == 1 and .non_vacuous == 1 and .implication_proved == 0' rejected.json
+check_gap ".expectations = [.expectations[1]] | .expectations[0] |=
+    (.property = \"result == waiting\" | .binding.qualified_name = \"policy::stuck\" |
+     .binding.targets[\"rust-dev\"] = \"$(target stuck)\")" 'response unproved'
+check_gap '.expectations = [.expectations[1]] | .expectations[0].binding.response.recurring = "waiting"' 'exact state and service'
+
+# A transaction writes before the second read, then restores both buffers
+# if the input ends early. Check each independently specified error code.
+cat >src/lib.rs <<'R'
+#[cpp_contracts_macros::contract(modifies(bytes), modifies(out),
+    ensures((old(bytes.len()) == 0 ==> result == err(4) && bytes == old(bytes) && out == old(out)) &&
+    (old(bytes.len()) == 1 ==> result == err(7) && bytes == old(bytes) && out == old(out)) &&
+    (old(bytes.len()) >= 2 ==> result == ok(old(bytes[1])) && bytes == old(bytes.tail().tail()) && out[0] == old(bytes[0]))))]
+pub fn read(bytes: &mut &[u8], out: &mut [u8; 1]) -> Result<u8, u8> {
+    let before = *out;
+    let start = *bytes;
+    let [first, rest @ ..] = *bytes else { return Err(4) };
+    *bytes = rest;
+    out[0] = *first;
+    let [second, tail @ ..] = *bytes else {
+        *out = before;
+        *bytes = start;
+        return Err(7);
+    };
+    *bytes = tail;
+    Ok(*second)
+}
+R
+printf '%s\n' 'Keep both buffers on failure. Use code 4 for empty input and 7 for a single byte.' >error.md
+git add src/lib.rs error.md
+git -c user.name=test -c user.email=test@example.invalid commit -qm rollback
+"${cli[@]}" inventory --driver "$CPP_CONTRACTS_DRIVER_BIN" --workspace-coverage "$work/target.json" >/dev/null
+"${cli[@]}" --output observed.json verify --manifest-path "$work/Cargo.toml" --profile rust-dev \
+    --library-inventory "$work/target.json" --json >/dev/null
+cat >contracts/expectations.json <<JSON
+{"repository":"example/demo","expectations":[
+ {"id":"short","behavior":"Report a partial read and restore both buffers","profiles":["rust-dev"],
+  "evidence":["error.md"],"assumptions":[],"exclusions":[],"trigger":"bytes.len() == 1",
+  "property":"result == err(7) && bytes == old(bytes) && out == old(out)",
+  "binding":{"kind":"rust-rollback","source":"src/lib.rs","qualified_name":"policy::read",
+  "parameters":["bytes","out"],"targets":{"rust-dev":"$(target read)"}},"require_executable":false}]}
+JSON
+cp contracts/expectations.json original.json
+"${campaign[@]}" >rollback.json || { jq '.assessment.gaps' rollback.json; exit 1; }
+jq -e '.assessment | .gaps == [] and .adequacy.approvals == 0 and .adequacy.implication_proved == 1 and
+  .adequacy.detected_mutations == 2 and .adequacy.required_mutations == 2 and
+  (.results[0].profiles["rust-dev"] | .receipt.dual_kernel.terminal_passed and
+    .activation.input == [0] and .property.error == 7 and .property.unchanged_output)' rollback.json
+"${campaign[@]}" --replay rollback.json >again.json
+cmp rollback.json again.json
+check_gap '.expectations[0].property |= sub("7";"4")' 'contract permits'
+check_gap '.expectations[0].trigger = "bytes.len() == 0"' 'contract permits'
+check_gap '.expectations[0].property = "result == err(7) && bytes == old(bytes)"' 'unchanged input and output'
